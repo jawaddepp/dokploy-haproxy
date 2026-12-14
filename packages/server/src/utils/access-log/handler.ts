@@ -10,6 +10,7 @@ import { quote } from "shell-quote";
 import { execAsync } from "../process/execAsync";
 
 const LOG_CLEANUP_JOB_NAME = "access-log-cleanup";
+let cleanupInFlight = false;
 
 export const startLogCleanup = async (
 	cronExpression = "0 0 * * *",
@@ -20,11 +21,13 @@ export const startLogCleanup = async (
 			existingJob.cancel();
 		}
 
-		scheduleJob(LOG_CLEANUP_JOB_NAME, cronExpression, async () => {
+		const job = scheduleJob(LOG_CLEANUP_JOB_NAME, cronExpression, async () => {
+			if (cleanupInFlight) return;
+			cleanupInFlight = true;
+			const { DYNAMIC_TRAEFIK_PATH } = paths();
+			const accessLogPath = path.join(DYNAMIC_TRAEFIK_PATH, "access.log");
+			const tmpPath = `${accessLogPath}.${process.pid}.${Date.now()}.tmp`;
 			try {
-				const { DYNAMIC_TRAEFIK_PATH } = paths();
-				const accessLogPath = path.join(DYNAMIC_TRAEFIK_PATH, "access.log");
-
 				if (!fs.existsSync(accessLogPath)) {
 					console.error("Access log file does not exist");
 					return;
@@ -32,14 +35,16 @@ export const startLogCleanup = async (
 
 				// In-place rewrite: `mv` changes the inode and breaks file bind mounts.
 				const quotedLog = quote([accessLogPath]);
-				const quotedTmp = quote([`${accessLogPath}.tmp`]);
+				const quotedTmp = quote([tmpPath]);
 				await execAsync(
-					`tail -n 1000 ${quotedLog} > ${quotedTmp} && cat ${quotedTmp} > ${quotedLog} && rm -f ${quotedTmp}`,
+					`(tail -n 1000 ${quotedLog} > ${quotedTmp} && cat ${quotedTmp} > ${quotedLog}); rc=$?; rm -f ${quotedTmp}; exit $rc`,
+					{ timeout: 30_000 },
 				);
 
 				// Proxy can run as dokploy-haproxy or legacy dokploy-traefik (standalone or swarm task).
 				const { stdout: containerId } = await execAsync(
 					'docker ps -q --filter "name=^/?dokploy-haproxy(\\.|$)" --filter "status=running" | head -n 1; docker ps -q --filter "name=^/?dokploy-traefik(\\.|$)" --filter "status=running" | head -n 1',
+					{ timeout: 15_000 },
 				);
 				const proxyContainerId = containerId.trim().split("\n")[0]?.trim();
 				if (!proxyContainerId) {
@@ -48,11 +53,18 @@ export const startLogCleanup = async (
 				}
 				await execAsync(
 					`docker kill --signal=USR1 ${quote([proxyContainerId])}`,
+					{ timeout: 15_000 },
 				);
 			} catch (error) {
 				console.error("Error during log cleanup:", error);
+			} finally {
+				cleanupInFlight = false;
 			}
 		});
+
+		if (!job) {
+			return false;
+		}
 
 		await updateWebServerSettings({
 			logCleanupCron: cronExpression,

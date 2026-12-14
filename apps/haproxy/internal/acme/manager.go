@@ -14,10 +14,13 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"fmt"
+	"io"
 	"log"
 	"math/big"
 	"net"
+	"net/http"
 	"os"
 	"path/filepath"
 	"sort"
@@ -196,8 +199,8 @@ func (m *Manager) SyncStaticAndCustom(static *config.StaticConfig, dynamic *conf
 		if defStore := dynamic.TLS.Stores["default"]; defStore != nil && defStore.DefaultCertificate != nil {
 			ref := defStore.DefaultCertificate
 			if ref.CertFile != "" && ref.KeyFile != "" {
-				certPEM, err1 := os.ReadFile(ref.CertFile)
-				keyPEM, err2 := os.ReadFile(ref.KeyFile)
+				certPEM, err1 := readJailedCertFile(ref.CertFile)
+				keyPEM, err2 := readJailedCertFile(ref.KeyFile)
 				if err1 == nil && err2 == nil {
 					if _, kpErr := tls.X509KeyPair(certPEM, keyPEM); kpErr == nil {
 						combined := combinePEM(certPEM, keyPEM)
@@ -221,8 +224,8 @@ func (m *Manager) SyncStaticAndCustom(static *config.StaticConfig, dynamic *conf
 			if ref.CertFile == "" || ref.KeyFile == "" {
 				continue
 			}
-			certPEM, err1 := os.ReadFile(ref.CertFile)
-			keyPEM, err2 := os.ReadFile(ref.KeyFile)
+			certPEM, err1 := readJailedCertFile(ref.CertFile)
+			keyPEM, err2 := readJailedCertFile(ref.KeyFile)
 			if err1 != nil || err2 != nil {
 				continue
 			}
@@ -332,14 +335,35 @@ func (m *Manager) SyncStaticAndCustom(static *config.StaticConfig, dynamic *conf
 			}
 		}
 	}
+	// Also prune writtenHashes entries for files removed externally
+	for p := range m.writtenHashes {
+		if !activeCertFiles[filepath.Base(p)] {
+			delete(m.writtenHashes, p)
+		}
+	}
 
 	// 3. Collect desired ACME domains from HTTP routers, TCP routers, entrypoints, and defaultGeneratedCert
 	desired := collectDesiredCerts(static, dynamic, customCoveredDomains)
 	m.desired = desired
+	// Prune backoff entries for removed/deleted domains to avoid unbounded map growth.
+	activeMains := make(map[string]bool, len(desired))
+	for _, dc := range desired {
+		activeMains[dc.main] = true
+	}
+	for dom := range m.backoff {
+		if !activeMains[dom] {
+			delete(m.backoff, dom)
+		}
+	}
 
 	sort.Strings(dynamicEntries)
 	crtLines := make([]string, 0, 1+len(dynamicEntries))
-	crtLines = append(crtLines, defaultEntry)
+	// Pin fallback default.pem to an unroutable .invalid SNI so `strict-sni` never serves it on SNI=localhost.
+	if defaultEntry == m.defaultCert {
+		crtLines = append(crtLines, defaultEntry+" default.invalid")
+	} else {
+		crtLines = append(crtLines, defaultEntry)
+	}
 	crtLines = append(crtLines, dynamicEntries...)
 
 	sort.Strings(activeDomains)
@@ -497,6 +521,13 @@ func (m *Manager) obtainAndInstallCert(ctx context.Context, resolverName string,
 	}
 
 	legoCfg := lego.NewConfig(user)
+	if legoCfg.HTTPClient != nil {
+		if tr, ok := legoCfg.HTTPClient.Transport.(*http.Transport); ok {
+			tr.IdleConnTimeout = 30 * time.Second
+			tr.MaxIdleConns = 16
+		}
+		defer legoCfg.HTTPClient.CloseIdleConnections()
+	}
 	if acmeCfg.CAServer != "" {
 		legoCfg.CADirURL = acmeCfg.CAServer
 	} else {
@@ -694,11 +725,49 @@ func (m *Manager) appendCrtListEntry(certPath string, sniNames []string) {
 
 func (m *Manager) acmeCertFilePath(resolver, mainDomain string) string {
 	sum := sha256.Sum256([]byte(resolver + "|" + strings.ToLower(mainDomain)))
-	safe := strings.NewReplacer("*", "wild", ".", "_", ":", "_").Replace(strings.ToLower(mainDomain))
+	raw := strings.ReplaceAll(strings.ToLower(mainDomain), "*", "wild")
+	var sb strings.Builder
+	for i := 0; i < len(raw); i++ {
+		c := raw[i]
+		if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_' {
+			sb.WriteByte(c)
+		} else {
+			sb.WriteByte('_')
+		}
+	}
+	safe := sb.String()
 	if len(safe) > 40 {
 		safe = safe[:40]
 	}
+	if safe == "" {
+		safe = "cert"
+	}
 	return filepath.Join(m.certsDir, fmt.Sprintf("acme-%s-%s.pem", safe, hex.EncodeToString(sum[:4])))
+}
+
+const maxCertFileBytes = 1 * 1024 * 1024
+
+func readJailedCertFile(rawPath string) ([]byte, error) {
+	clean := filepath.Clean(strings.TrimSpace(rawPath))
+	if clean == "" || !filepath.IsAbs(clean) {
+		return nil, fmt.Errorf("certificate path must be absolute")
+	}
+	lfi, err := os.Lstat(clean)
+	if err != nil {
+		return nil, err
+	}
+	if lfi.Mode()&os.ModeSymlink != 0 || !lfi.Mode().IsRegular() {
+		return nil, fmt.Errorf("certificate path must be a regular non-symlink file")
+	}
+	if lfi.Size() > maxCertFileBytes {
+		return nil, fmt.Errorf("certificate file exceeds 1 MiB limit")
+	}
+	f, err := os.Open(clean)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	return io.ReadAll(io.LimitReader(f, maxCertFileBytes+1))
 }
 
 func (m *Manager) ensureDefaultCertLocked() error {
@@ -712,12 +781,12 @@ func (m *Manager) ensureDefaultCertLocked() error {
 	serial, _ := rand.Int(rand.Reader, new(big.Int).Lsh(big.NewInt(1), 128))
 	tmpl := &x509.Certificate{
 		SerialNumber: serial,
-		Subject:      pkix.Name{CommonName: "localhost"},
+		Subject:      pkix.Name{CommonName: "default.invalid"},
 		NotBefore:    time.Now().Add(-1 * time.Hour),
 		NotAfter:     time.Now().Add(10 * 365 * 24 * time.Hour),
 		KeyUsage:     x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment,
 		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
-		DNSNames:     []string{"localhost"},
+		DNSNames:     []string{"default.invalid"},
 	}
 	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
 	if err != nil {
@@ -895,8 +964,22 @@ func withAcmeStoreLock(storePath string, fn func() error) error {
 		return fn()
 	}
 	defer lockFile.Close()
-	if err := syscall.Flock(int(lockFile.Fd()), syscall.LOCK_EX); err != nil {
-		return fn()
+	// Non-blocking flock with bounded 10s deadline so an external lock holder can never deadlock reconcile.
+	deadline := time.Now().Add(10 * time.Second)
+	locked := false
+	for time.Now().Before(deadline) {
+		flockErr := syscall.Flock(int(lockFile.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
+		if flockErr == nil {
+			locked = true
+			break
+		}
+		if !errors.Is(flockErr, syscall.EWOULDBLOCK) && !errors.Is(flockErr, syscall.EAGAIN) {
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if !locked {
+		return fmt.Errorf("timed out waiting for acme lock on %s", storePath)
 	}
 	defer func() { _ = syscall.Flock(int(lockFile.Fd()), syscall.LOCK_UN) }()
 	return fn()
@@ -1156,7 +1239,11 @@ func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
 		_ = os.Remove(tmpPath)
 		return err
 	}
-	return os.Rename(tmpPath, path)
+	if err := os.Rename(tmpPath, path); err != nil {
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	return nil
 }
 
 func combinePEM(certPEM, keyPEM []byte) []byte {

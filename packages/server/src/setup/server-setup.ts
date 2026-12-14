@@ -27,6 +27,7 @@ import {
 import slug from "slugify";
 import { Client } from "ssh2";
 import { recreateDirectory } from "../utils/filesystem/directory";
+import { sshKeepalive } from "../utils/process/execAsync";
 import { setupMonitoring } from "./monitoring-setup";
 
 const generateToken = () => {
@@ -322,19 +323,34 @@ const installRequirements = async (
 	const isBuildServer = server.serverType === "build";
 
 	return new Promise<void>((resolve, reject) => {
+		let settled = false;
+		const finish = (fn: () => void) => {
+			if (settled) return;
+			settled = true;
+			fn();
+		};
 		client
 			.once("ready", () => {
 				const command = server.command || defaultCommand(isBuildServer);
 				client.exec(command, (err, stream) => {
 					if (err) {
+						client.end();
 						onData?.(err.message);
-						reject(err);
+						finish(() => reject(err));
 						return;
 					}
 					stream
-						.on("close", () => {
+						.on("close", (code: number | null, signal: string | null) => {
 							client.end();
-							resolve();
+							if (code === 0) {
+								finish(() => resolve());
+							} else {
+								const reason = signal
+									? `Server setup terminated by signal ${signal}`
+									: `Server setup failed with exit code ${code ?? "unknown"}`;
+								onData?.(`\n❌ ${reason}\n`);
+								finish(() => reject(new Error(reason)));
+							}
 						})
 						.on("data", (data: string) => {
 							onData?.(data.toString());
@@ -362,9 +378,11 @@ const installRequirements = async (
 						"  • Make sure to follow the instructions on the Setup Server Button on the SSH Keys tab",
 					].join("\n");
 					onData?.(friendlyMessage);
-					reject(
-						new Error(
-							`Authentication failed: Invalid SSH private key. ${technicalDetail}`,
+					finish(() =>
+						reject(
+							new Error(
+								`Authentication failed: Invalid SSH private key. ${technicalDetail}`,
+							),
 						),
 					);
 				} else {
@@ -383,14 +401,25 @@ const installRequirements = async (
 						"  • Make sure the SSH port (usually 22) is open and the SSH service is running on the server.",
 					].join("\n");
 					onData?.(friendlyMessage);
-					reject(new Error(`SSH connection error: ${technicalDetail}`));
+					finish(() =>
+						reject(new Error(`SSH connection error: ${technicalDetail}`)),
+					);
 				}
+			})
+			.on("close", () => {
+				finish(() =>
+					reject(
+						new Error("SSH connection closed before server setup completed"),
+					),
+				);
 			})
 			.connect({
 				host: server.ipAddress,
 				port: server.port,
 				username: server.username,
 				privateKey: server.sshKey?.privateKey,
+				readyTimeout: 30_000,
+				...sshKeepalive,
 			});
 	});
 };
@@ -812,7 +841,12 @@ export const createTraefikInstance = () => {
 		}
 
 		if $SUDO_CMD docker container inspect ${proxyName} > /dev/null 2>&1; then
-			echo "${proxyLabel} already exists ✅"
+			if [ "$($SUDO_CMD docker container inspect -f '{{.State.Running}}' ${proxyName} 2>/dev/null)" != "true" ]; then
+				$SUDO_CMD docker start ${proxyName}
+				echo "${proxyLabel} started ✅"
+			else
+				echo "${proxyLabel} already exists ✅"
+			fi
 		else
 			# Create the ${proxyName} container directly on dokploy-network with both proxy aliases
 			$SUDO_CMD docker run -d \

@@ -172,6 +172,9 @@ export const removeUserById = async (userId: string) => {
 		.then((res) => res[0]);
 };
 
+const formatIpHost = (ip: string): string =>
+	ip.includes(":") && !ip.startsWith("[") ? `[${ip}]` : ip;
+
 export const getDokployUrl = async () => {
 	if (IS_CLOUD) {
 		return "https://app.dokploy.com";
@@ -182,21 +185,27 @@ export const getDokployUrl = async () => {
 		const protocol = settings?.https ? "https" : "http";
 		return `${protocol}://${settings?.host}`;
 	}
-	const ip = settings?.serverIp || process.env.DOKPLOY_PUBLIC_IP;
+	const ip = settings?.serverIp || process.env.DOKPLOY_PUBLIC_IP || "localhost";
+	const host = formatIpHost(ip.trim());
 	if (
 		process.env.DOKPLOY_ENTRY_PATH?.trim() ||
 		process.env.DOKPLOY_ENTRY_PATH_FILE?.trim()
 	) {
-		return `http://${ip}`;
+		return `http://${host}`;
 	}
-	return `http://${ip}:${process.env.PORT}`;
+	return `http://${host}:${process.env.PORT || "3000"}`;
 };
 
 const TRUSTED_ORIGINS_CACHE_TTL_MS = 30 * 60_000;
+const SELF_HOSTED_TRUSTED_ORIGINS_TTL_MS = 30_000;
 let trustedOriginsCache: { data: string[]; expiresAt: number } | null = null;
+let trustedOriginsVersion = 0;
+
+export const getTrustedOriginsVersion = () => trustedOriginsVersion;
 
 export const invalidateTrustedOriginsCache = () => {
 	trustedOriginsCache = null;
+	trustedOriginsVersion++;
 };
 
 export const getTrustedOrigins = async () => {
@@ -209,16 +218,20 @@ export const getTrustedOrigins = async () => {
 		return Array.from(new Set(rows.flatMap((r) => r.trustedOrigins ?? [])));
 	};
 
-	if (IS_CLOUD) {
+	const useCache = !process.env.VITEST && process.env.NODE_ENV !== "test";
+	if (useCache) {
 		const now = Date.now();
 		if (trustedOriginsCache && now < trustedOriginsCache.expiresAt) {
 			return trustedOriginsCache.data;
 		}
 		try {
 			const trustedOrigins = await runQuery();
+			const ttl = IS_CLOUD
+				? TRUSTED_ORIGINS_CACHE_TTL_MS
+				: SELF_HOSTED_TRUSTED_ORIGINS_TTL_MS;
 			trustedOriginsCache = {
 				data: trustedOrigins,
-				expiresAt: now + TRUSTED_ORIGINS_CACHE_TTL_MS,
+				expiresAt: now + ttl,
 			};
 			return trustedOrigins;
 		} catch (error) {

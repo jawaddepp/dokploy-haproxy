@@ -102,9 +102,12 @@ func NewServerWithToken(addr, internalToken string) *Server {
 	noRedirect := func(*http.Request, []*http.Request) error {
 		return http.ErrUseLastResponse
 	}
-	semSize := runtime.NumCPU()
+	semSize := runtime.GOMAXPROCS(0)
 	if semSize < 2 {
 		semSize = 2
+	}
+	if semSize > 8 {
+		semSize = 8
 	}
 	s := &Server{
 		addr:            addr,
@@ -237,6 +240,28 @@ func (s *Server) UpdateMiddlewares(dyn *config.DynamicConfig) {
 		s.cache = make(map[string]cacheEntry)
 		s.basicAuthsDigest = digest
 	}
+	// Prune cached usersFiles no longer referenced by any active middleware.
+	if len(s.usersFileCache) > 0 {
+		referenced := make(map[string]bool, len(basic))
+		for _, bm := range basic {
+			if bm.UsersFile != "" {
+				if resolved, rErr := filepath.EvalSymlinks(bm.UsersFile); rErr == nil {
+					referenced[resolved] = true
+				}
+			}
+		}
+		for p := range s.usersFileCache {
+			if !referenced[p] {
+				delete(s.usersFileCache, p)
+			}
+		}
+	}
+	s.mu.Unlock()
+}
+
+func (s *Server) SetAllowedUsersDir(dir string) {
+	s.mu.Lock()
+	s.AllowedUsersDir = dir
 	s.mu.Unlock()
 }
 
@@ -294,6 +319,10 @@ func (s *Server) requireInternalToken(next http.HandlerFunc) http.HandlerFunc {
 }
 
 func (s *Server) Start() error {
+	ln, err := net.Listen("tcp", s.addr)
+	if err != nil {
+		return fmt.Errorf("auth server listen %s: %w", s.addr, err)
+	}
 	s.srv = &http.Server{
 		Addr:              s.addr,
 		Handler:           s.Handler(),
@@ -303,7 +332,7 @@ func (s *Server) Start() error {
 		IdleTimeout:       60 * time.Second,
 	}
 	go func() {
-		_ = s.srv.ListenAndServe()
+		_ = s.srv.Serve(ln)
 	}()
 	return nil
 }
@@ -451,7 +480,9 @@ func (s *Server) collectBasicAuthUsers(mw *config.BasicAuthMW) []string {
 }
 
 func (s *Server) readJailedUsersFile(rawPath string) []string {
+	s.mu.RLock()
 	baseDir := s.AllowedUsersDir
+	s.mu.RUnlock()
 	if baseDir == "" {
 		return nil
 	}
@@ -495,7 +526,7 @@ func (s *Server) readJailedUsersFile(rawPath string) []string {
 	}
 
 	s.mu.Lock()
-	if len(s.usersFileCache) > 256 {
+	if len(s.usersFileCache) >= 16 {
 		s.usersFileCache = make(map[string]cachedUsersFile)
 	}
 	s.usersFileCache[resolvedPath] = cachedUsersFile{

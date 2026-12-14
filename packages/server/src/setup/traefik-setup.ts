@@ -68,10 +68,17 @@ export const initializeStandaloneTraefik = (options: TraefikOptions = {}) =>
 const runQueued = (serverId: string | undefined, task: () => Promise<void>) => {
 	const key = serverId ?? "local";
 	const run = (recreateQueue.get(key) ?? Promise.resolve()).then(task);
-	// So a hung Docker call can't block later recreates.
-	const settled = Promise.race([run.catch(() => {}), sleep(5 * 60_000)]).then(
-		() => {},
-	);
+	// So a hung Docker call can't block later recreates without leaking a 5m timer.
+	let timer: ReturnType<typeof setTimeout> | undefined;
+	const timeout = new Promise<void>((resolve) => {
+		timer = setTimeout(resolve, 5 * 60_000);
+		timer.unref();
+	});
+	const settled = Promise.race([run.catch(() => {}), timeout])
+		.finally(() => {
+			if (timer) clearTimeout(timer);
+		})
+		.then(() => {});
 	recreateQueue.set(key, settled);
 	void settled.then(() => {
 		if (recreateQueue.get(key) === settled) {
@@ -233,7 +240,7 @@ const recreateStandaloneTraefik = async ({
 };
 
 // Undoes an update interrupted by a Dokploy restart.
-const restoreBackupTraefik = async (serverId?: string) => {
+export const restoreBackupTraefik = async (serverId?: string) => {
 	const docker = await getRemoteDocker(serverId);
 	const inspect = (name: string) =>
 		docker
@@ -246,7 +253,11 @@ const restoreBackupTraefik = async (serverId?: string) => {
 		return;
 	}
 	let currentInfo = await inspect(PROXY_CONTAINER_NAME);
-	if (currentInfo?.State.Status === "created" && backupInfo) {
+	if (
+		currentInfo &&
+		backupInfo &&
+		(!currentInfo.State.Running || currentInfo.State.Restarting)
+	) {
 		await docker.getContainer(currentInfo.Id).remove({ force: true });
 		currentInfo = null;
 	}
@@ -373,6 +384,24 @@ export const initializeTraefikService = async ({
 						Source: "/var/run/docker.sock",
 						Target: "/var/run/docker.sock",
 					},
+					...(!serverId &&
+					existsSync("/etc/dokploy/entry-path") &&
+					existsSync("/etc/dokploy/.better_auth_secret")
+						? [
+								{
+									Type: "bind" as const,
+									Source: "/etc/dokploy/entry-path",
+									Target: "/etc/dokploy/entry-path",
+									ReadOnly: true,
+								},
+								{
+									Type: "bind" as const,
+									Source: "/etc/dokploy/.better_auth_secret",
+									Target: "/etc/dokploy/.better_auth_secret",
+									ReadOnly: true,
+								},
+							]
+						: []),
 				],
 			},
 			Networks: [
@@ -589,7 +618,7 @@ export const getDefaultTraefikConfig = () => {
 			},
 		},
 		api: {
-			insecure: true,
+			insecure: false,
 		},
 		...(process.env.NODE_ENV === "production" && {
 			certificatesResolvers: {
@@ -647,7 +676,7 @@ export const getDefaultServerTraefikConfig = (withSwarmProvider = true) => {
 			},
 		},
 		api: {
-			insecure: true,
+			insecure: false,
 		},
 		certificatesResolvers: {
 			letsencrypt: {

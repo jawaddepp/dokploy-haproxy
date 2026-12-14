@@ -28,12 +28,16 @@ export const initializeNetwork = async () => {
 	if (networkInitialized) {
 		console.log("Network is already initialized");
 	} else {
-		docker.createNetwork({
-			Attachable: true,
-			Name: "dokploy-network",
-			Driver: "overlay",
-		});
-		console.log("Network was initialized");
+		try {
+			await docker.createNetwork({
+				Attachable: true,
+				Name: "dokploy-network",
+				Driver: "overlay",
+			});
+			console.log("Network was initialized");
+		} catch (error) {
+			console.error("Failed to initialize dokploy-network:", error);
+		}
 	}
 };
 

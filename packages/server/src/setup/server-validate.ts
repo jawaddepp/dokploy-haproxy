@@ -1,5 +1,6 @@
 import { Client } from "ssh2";
 import { findServerById } from "../services/server";
+import { sshKeepalive } from "../utils/process/execAsync";
 
 export const validateDocker = () => `
   if command_exists docker; then
@@ -136,6 +137,12 @@ export const serverValidate = async (serverId: string) => {
 	}
 
 	return new Promise<string>((resolve, reject) => {
+		let settled = false;
+		const finish = (fn: () => void) => {
+			if (settled) return;
+			settled = true;
+			fn();
+		};
 		client
 			.once("ready", () => {
 				const bashCommand = `
@@ -179,7 +186,8 @@ export const serverValidate = async (serverId: string) => {
         `;
 				client.exec(bashCommand, (err, stream) => {
 					if (err) {
-						reject(err);
+						client.end();
+						finish(() => reject(err));
 						return;
 					}
 					let output = "";
@@ -188,11 +196,13 @@ export const serverValidate = async (serverId: string) => {
 							client.end();
 							try {
 								const result = JSON.parse(output.trim());
-								resolve(result);
+								finish(() => resolve(result));
 							} catch (parseError) {
-								reject(
-									new Error(
-										`Failed to parse output: ${parseError instanceof Error ? parseError.message : parseError}`,
+								finish(() =>
+									reject(
+										new Error(
+											`Failed to parse output: ${parseError instanceof Error ? parseError.message : parseError}`,
+										),
 									),
 								);
 							}
@@ -206,20 +216,33 @@ export const serverValidate = async (serverId: string) => {
 			.on("error", (err) => {
 				client.end();
 				if (err.level === "client-authentication") {
-					reject(
-						new Error(
-							`Authentication failed: Invalid SSH private key. ❌ Error: ${err.message} ${err.level}`,
+					finish(() =>
+						reject(
+							new Error(
+								`Authentication failed: Invalid SSH private key. ❌ Error: ${err.message} ${err.level}`,
+							),
 						),
 					);
 				} else {
-					reject(new Error(`SSH connection error: ${err.message}`));
+					finish(() =>
+						reject(new Error(`SSH connection error: ${err.message}`)),
+					);
 				}
+			})
+			.on("close", () => {
+				finish(() =>
+					reject(
+						new Error("SSH connection closed before validation completed"),
+					),
+				);
 			})
 			.connect({
 				host: server.ipAddress,
 				port: server.port,
 				username: server.username,
 				privateKey: server.sshKey?.privateKey,
+				readyTimeout: 30_000,
+				...sshKeepalive,
 			});
 	});
 };

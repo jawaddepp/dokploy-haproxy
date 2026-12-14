@@ -10,8 +10,8 @@ import {
 	isInstanceOwner,
 	listTransferRecipients,
 } from "@dokploy/server";
+import { verifyPassword } from "@dokploy/server/lib/password";
 import { TRPCError } from "@trpc/server";
-import * as bcrypt from "bcrypt";
 import { audit } from "@/server/api/utils/audit";
 import { apiCreateOwnershipTransfer } from "@/server/db/schema";
 import {
@@ -52,7 +52,7 @@ export const ownershipTransferRouter = createTRPCRouter({
 						"Your account has no password. Run the transfer-ownership command on the server instead.",
 				});
 			}
-			if (!bcrypt.compareSync(input.password, credential.password)) {
+			if (!(await verifyPassword(input.password, credential.password))) {
 				throw new TRPCError({
 					code: "BAD_REQUEST",
 					message: "The password is incorrect",

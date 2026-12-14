@@ -23,6 +23,10 @@ export const getWebServerSettings = async () => {
 	return settings;
 };
 
+let webServerSettingsVersion = 0;
+
+export const getWebServerSettingsVersion = () => webServerSettingsVersion;
+
 /**
  * Update web server settings
  */
@@ -40,6 +44,7 @@ export const updateWebServerSettings = async (
 		.where(eq(webServerSettings.id, current?.id ?? ""))
 		.returning();
 
+	webServerSettingsVersion++;
 	return updated;
 };
 

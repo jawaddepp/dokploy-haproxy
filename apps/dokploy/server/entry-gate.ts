@@ -100,23 +100,51 @@ const safeEqual = (a: string, b: string): boolean => {
 	return crypto.timingSafeEqual(bufA, bufB);
 };
 
-const extractCookieValue = (
+const extractCookieValues = (
 	cookieHeader: string | string[] | undefined,
 	name: string,
-): string | null => {
-	if (!cookieHeader) return null;
+): string[] => {
+	if (!cookieHeader) return [];
 	const raw = Array.isArray(cookieHeader)
 		? cookieHeader.join("; ")
 		: cookieHeader;
+	const values: string[] = [];
 	for (const part of raw.split(";")) {
 		const idx = part.indexOf("=");
 		if (idx <= 0) continue;
 		const key = part.slice(0, idx).trim();
 		if (key === name) {
-			return part.slice(idx + 1).trim();
+			const val = part.slice(idx + 1).trim();
+			if (val) values.push(val);
 		}
 	}
-	return null;
+	return values;
+};
+
+const VALID_DEPLOY_WEBHOOK_RE =
+	/^\/api\/deploy\/(?:compose\/)?[A-Za-z0-9._~-]+$/;
+
+const computeGateToken = (secret: string, entryPath: string): string => {
+	const payload = `dokploy-entry-gate:v1:${entryPath}`;
+	const bunCrypto = (
+		globalThis as unknown as {
+			Bun?: {
+				CryptoHasher?: new (
+					algorithm: string,
+					key: string,
+				) => {
+					update: (data: string) => { digest: (enc: "base64url") => string };
+				};
+			};
+		}
+	).Bun?.CryptoHasher;
+	if (bunCrypto) {
+		return new bunCrypto("sha256", secret).update(payload).digest("base64url");
+	}
+	return crypto
+		.createHmac("sha256", secret)
+		.update(payload)
+		.digest("base64url");
 };
 
 const isWebhookBypass = (
@@ -133,10 +161,7 @@ const isWebhookBypass = (
 		return true;
 	}
 	// Per-app/compose random refresh-token deploy webhooks
-	if (
-		pathname.startsWith("/api/deploy/") &&
-		pathname.length > "/api/deploy/".length
-	) {
+	if (VALID_DEPLOY_WEBHOOK_RE.test(pathname)) {
 		return true;
 	}
 	return false;
@@ -182,18 +207,21 @@ export const createEntryGate = (options: {
 	const entryPath = validateEntryPath(options.entryPath);
 	const expectedPath = `/${entryPath}`;
 	const expectedPathSlash = `/${entryPath}/`;
-	const cookieValue = crypto
-		.createHmac("sha256", options.secret)
-		.update(`dokploy-entry-gate:v1:${entryPath}`)
-		.digest("base64url");
+	const cookieValue = computeGateToken(options.secret, entryPath);
 
 	const hasValidCookie = (req: http.IncomingMessage): boolean => {
-		const presented = extractCookieValue(
+		const presented = extractCookieValues(
 			req.headers.cookie,
 			ENTRY_GATE_COOKIE_NAME,
 		);
-		if (!presented) return false;
-		return safeEqual(presented, cookieValue);
+		if (presented.length === 0) return false;
+		let matched = false;
+		for (const candidate of presented) {
+			if (safeEqual(candidate, cookieValue)) {
+				matched = true;
+			}
+		}
+		return matched;
 	};
 
 	return {
@@ -247,11 +275,14 @@ export const createEntryGate = (options: {
 	};
 };
 
+const installedUpgradeGateServers = new WeakSet<http.Server>();
+
 export const installEntryGateOnUpgrade = (
 	server: http.Server,
 	gate: EntryGate,
 ) => {
-	if (!gate.enabled) return;
+	if (!gate.enabled || installedUpgradeGateServers.has(server)) return;
+	installedUpgradeGateServers.add(server);
 	const originalEmit = server.emit.bind(server) as (
 		event: string | symbol,
 		...args: unknown[]
@@ -262,10 +293,17 @@ export const installEntryGateOnUpgrade = (
 			const socket = args[1] as Duplex | undefined;
 			if (!req || !gate.isUpgradeAllowed(req)) {
 				if (socket && !socket.destroyed) {
-					socket.write(
-						"HTTP/1.1 404 Not Found\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: 9\r\nConnection: close\r\n\r\nNot Found",
-					);
-					socket.destroy();
+					const payload =
+						"HTTP/1.1 404 Not Found\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: 9\r\nConnection: close\r\n\r\nNot Found";
+					if (socket.writable) {
+						socket.end(payload);
+						const timer = setTimeout(() => {
+							if (!socket.destroyed) socket.destroy();
+						}, 200);
+						timer.unref();
+					} else {
+						socket.destroy();
+					}
 				}
 				return true;
 			}

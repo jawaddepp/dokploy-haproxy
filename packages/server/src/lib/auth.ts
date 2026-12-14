@@ -3,7 +3,6 @@ import { apiKey } from "@better-auth/api-key";
 import { passkey } from "@better-auth/passkey";
 import { scim } from "@better-auth/scim";
 import { sso } from "@better-auth/sso";
-import * as bcrypt from "bcrypt";
 import { betterAuth } from "better-auth";
 import { drizzleAdapter } from "better-auth/adapters/drizzle";
 import {
@@ -23,6 +22,7 @@ import { db } from "../db";
 import * as schema from "../db/schema";
 import {
 	getTrustedOrigins,
+	getTrustedOriginsVersion,
 	getTrustedProviders,
 	getUserByToken,
 } from "../services/admin";
@@ -43,6 +43,7 @@ import {
 } from "../services/sign-in-requirement";
 import {
 	getWebServerSettings,
+	getWebServerSettingsVersion,
 	updateWebServerSettings,
 } from "../services/web-server-settings";
 import {
@@ -68,6 +69,7 @@ import {
 	requestNetworkFields,
 } from "./audit-stream";
 import { betterAuthSecret } from "./auth-secret";
+import { hashPassword, verifyPassword } from "./password";
 
 const hasEntryPathGate = () =>
 	Boolean(
@@ -75,20 +77,49 @@ const hasEntryPathGate = () =>
 			process.env.DOKPLOY_ENTRY_PATH_FILE?.trim(),
 	);
 
+const formatIpLiteral = (ip: string): string => {
+	const cleaned = ip.trim();
+	return cleaned.includes(":") && !cleaned.startsWith("[")
+		? `[${cleaned}]`
+		: cleaned;
+};
+
 const buildIpOrigins = (ip: string | null | undefined): string[] => {
 	const cleaned = ip?.trim();
 	if (!cleaned) return [];
-	const host =
-		cleaned.includes(":") && !cleaned.startsWith("[")
-			? `[${cleaned}]`
-			: cleaned;
+	const host = formatIpLiteral(cleaned);
 	return [`http://${host}:3000`, `http://${host}`, `https://${host}`];
+};
+
+const RESOLVED_ORIGINS_TTL_MS = 15_000;
+let resolvedOriginsCache: {
+	data: string[];
+	expiresAt: number;
+	originsVersion: number;
+	settingsVersion: number;
+} | null = null;
+
+export const invalidateResolvedOriginsCache = () => {
+	resolvedOriginsCache = null;
 };
 
 const resolveTrustedOrigins = async () => {
 	try {
 		if (IS_CLOUD) {
 			return await getTrustedOrigins();
+		}
+		const useCache = !process.env.VITEST && process.env.NODE_ENV !== "test";
+		const now = Date.now();
+		const originsVersion = getTrustedOriginsVersion();
+		const settingsVersion = getWebServerSettingsVersion();
+		if (
+			useCache &&
+			resolvedOriginsCache &&
+			now < resolvedOriginsCache.expiresAt &&
+			resolvedOriginsCache.originsVersion === originsVersion &&
+			resolvedOriginsCache.settingsVersion === settingsVersion
+		) {
+			return resolvedOriginsCache.data;
 		}
 		const [trustedOrigins, settings] = await Promise.all([
 			getTrustedOrigins(),
@@ -111,7 +142,7 @@ const resolveTrustedOrigins = async () => {
 						: []),
 				]
 			: [];
-		return Array.from(
+		const merged = Array.from(
 			new Set([
 				...settingsOrigins,
 				...envIpOrigins,
@@ -119,9 +150,18 @@ const resolveTrustedOrigins = async () => {
 				...trustedOrigins,
 			]),
 		);
+		if (useCache) {
+			resolvedOriginsCache = {
+				data: merged,
+				expiresAt: now + RESOLVED_ORIGINS_TTL_MS,
+				originsVersion,
+				settingsVersion,
+			};
+		}
+		return merged;
 	} catch (error) {
 		console.error("Failed to resolve trusted origins:", error);
-		return [];
+		return resolvedOriginsCache?.data ?? [];
 	}
 };
 
@@ -133,12 +173,13 @@ const rewriteToCanonicalOrigin = async (url: string): Promise<string> => {
 			const settings = await getWebServerSettings();
 			const fallbackIp =
 				settings?.serverIp || process.env.DOKPLOY_PUBLIC_IP || null;
+			const fallbackHost = fallbackIp ? formatIpLiteral(fallbackIp) : null;
 			origin = settings?.host
 				? `${settings.https ? "https" : "http"}://${settings.host}`
-				: fallbackIp
+				: fallbackHost
 					? hasEntryPathGate()
-						? `http://${fallbackIp}`
-						: `http://${fallbackIp}:3000`
+						? `http://${fallbackHost}`
+						: `http://${fallbackHost}:3000`
 					: null;
 		}
 		if (!origin) return url;
@@ -476,12 +517,14 @@ const createBetterAuth = () =>
 		hooks: {
 			before: createAuthMiddleware(
 				auditRejections(async (ctx) => {
-					ctx.context.trustedOrigins = [
-						...(ctx.context.baseURL
-							? [new URL(ctx.context.baseURL).origin]
-							: []),
-						...(await resolveTrustedOrigins()),
-					].filter(Boolean);
+					if (ctx.request) {
+						ctx.context.trustedOrigins = [
+							...(ctx.context.baseURL
+								? [new URL(ctx.context.baseURL).origin]
+								: []),
+							...(await resolveTrustedOrigins()),
+						].filter(Boolean);
+					}
 
 					await enforceSignInRequirementOnAuthPath(ctx);
 
@@ -593,10 +636,10 @@ const createBetterAuth = () =>
 				IS_CLOUD && process.env.NODE_ENV === "production",
 			password: {
 				async hash(password) {
-					return bcrypt.hashSync(password, 10);
+					return hashPassword(password, 10);
 				},
 				async verify({ hash, password }) {
-					return bcrypt.compareSync(password, hash);
+					return verifyPassword(password, hash);
 				},
 			},
 			sendResetPassword: async ({ user, url }) => {

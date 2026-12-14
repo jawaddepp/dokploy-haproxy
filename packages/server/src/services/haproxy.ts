@@ -1,10 +1,4 @@
-import {
-	existsSync,
-	mkdirSync,
-	readFileSync,
-	renameSync,
-	writeFileSync,
-} from "node:fs";
+import fsp from "node:fs/promises";
 import path from "node:path";
 import { quote } from "shell-quote";
 import { parse, stringify } from "yaml";
@@ -38,6 +32,24 @@ const ALLOWED_HTTP_REUSE_MODES = new Set([
 	"safe",
 	"aggressive",
 	"always",
+]);
+
+const ALLOWED_RETRY_ON_TOKENS = new Set([
+	"none",
+	"conn-failure",
+	"empty-response",
+	"junk-response",
+	"response-timeout",
+	"0rtt-rejected",
+	"all-retryable-errors",
+	"404",
+	"408",
+	"425",
+	"500",
+	"501",
+	"502",
+	"503",
+	"504",
 ]);
 
 const ALLOWED_BALANCE_MODES = new Set([
@@ -153,10 +165,21 @@ export const isSafeHaproxyCustomDirective = (line: string): boolean => {
 	if (ALLOWED_NUMERIC_DIRECTIVES.has(first)) {
 		return parts.length === 2 && POSITIVE_INT_REGEX.test(parts[1] ?? "");
 	}
+	if (first === "hard-stop-after") {
+		return parts.length === 2 && DURATION_REGEX.test(parts[1] ?? "");
+	}
 	if (first === "http-reuse") {
 		return (
 			parts.length === 2 &&
 			ALLOWED_HTTP_REUSE_MODES.has((parts[1] ?? "").toLowerCase())
+		);
+	}
+	if (first === "retry-on") {
+		return (
+			parts.length >= 2 &&
+			parts
+				.slice(1)
+				.every((tok) => ALLOWED_RETRY_ON_TOKENS.has(tok.toLowerCase()))
 		);
 	}
 	if (first === "balance") {
@@ -276,8 +299,12 @@ export const readHaproxyTuning = async (
 			`cat ${quote([file])} 2>/dev/null || true`,
 		);
 		raw = stdout;
-	} else if (existsSync(file)) {
-		raw = readFileSync(file, "utf8");
+	} else {
+		try {
+			raw = await fsp.readFile(file, "utf8");
+		} catch {
+			raw = "";
+		}
 	}
 	if (!raw.trim()) {
 		return { ...DEFAULT_HAPROXY_TUNING };
@@ -307,24 +334,47 @@ export const writeHaproxyTuning = async (
 		const dir = path.dirname(file);
 		await execAsyncRemote(
 			serverId,
-			`mkdir -p ${quote([dir])} && cat > ${quote([tmp])} && mv ${quote([tmp])} ${quote([file])}`,
+			`mkdir -p ${quote([dir])} && (cat > ${quote([tmp])} && mv ${quote([tmp])} ${quote([file])}) || (rm -f ${quote([tmp])}; exit 1)`,
 			undefined,
 			yamlStr,
 		);
 		return validated;
 	}
 
-	mkdirSync(path.dirname(file), { recursive: true });
-	writeFileSync(tmp, yamlStr, "utf8");
-	renameSync(tmp, file);
+	await fsp.mkdir(path.dirname(file), { recursive: true });
+	try {
+		await fsp.writeFile(tmp, yamlStr, "utf8");
+		await fsp.rename(tmp, file);
+	} catch (error) {
+		await fsp.unlink(tmp).catch(() => {});
+		throw error;
+	}
 	return validated;
 };
 
 export const resolveActiveProxyContainerName = async (
 	serverId?: string,
 ): Promise<string> => {
+	const candidates = Array.from(
+		new Set([
+			PROXY_CONTAINER_NAME,
+			HAPROXY_CONTAINER_NAME,
+			LEGACY_TRAEFIK_CONTAINER_NAME,
+		]),
+	).join(" ");
 	const cmd = `
-for name in ${PROXY_CONTAINER_NAME} ${HAPROXY_CONTAINER_NAME} ${LEGACY_TRAEFIK_CONTAINER_NAME}; do
+for name in ${candidates}; do
+	if docker service inspect "$name" >/dev/null 2>&1; then
+		if [ -n "$(docker service ps "$name" --filter desired-state=running --format '{{.CurrentState}}' 2>/dev/null | grep -i '^Running')" ]; then
+			echo "$name"
+			exit 0
+		fi
+	elif [ "$(docker container inspect -f '{{.State.Running}}' "$name" 2>/dev/null)" = "true" ]; then
+		echo "$name"
+		exit 0
+	fi
+done
+for name in ${candidates}; do
 	if docker service inspect "$name" >/dev/null 2>&1 || docker container inspect "$name" >/dev/null 2>&1; then
 		echo "$name"
 		exit 0
@@ -333,8 +383,10 @@ done
 echo "${PROXY_CONTAINER_NAME}"`;
 	try {
 		const { stdout } = serverId
-			? await execAsyncRemote(serverId, cmd)
-			: await execAsync(cmd);
+			? await execAsyncRemote(serverId, cmd, undefined, undefined, {
+					timeoutMs: 15_000,
+				})
+			: await execAsync(cmd, { timeout: 15_000 });
 		return stdout.trim() || PROXY_CONTAINER_NAME;
 	} catch {
 		return PROXY_CONTAINER_NAME;
@@ -352,25 +404,31 @@ if [ -z "$cid" ]; then
 	exit 0
 fi
 docker exec "$cid" sh -c ${quote([innerCmd])}`;
-	let timer: ReturnType<typeof setTimeout> | undefined;
 	try {
-		const execPromise = serverId
-			? execAsyncRemote(serverId, cmd)
-			: execAsync(cmd);
-		const timeoutPromise = new Promise<never>((_, reject) => {
-			timer = setTimeout(
-				() => reject(new Error("Proxy command timed out")),
-				15_000,
-			);
-		});
-		const { stdout } = await Promise.race([execPromise, timeoutPromise]);
+		const { stdout } = serverId
+			? await execAsyncRemote(serverId, cmd, undefined, undefined, {
+					timeoutMs: 15_000,
+				})
+			: await execAsync(cmd, {
+					timeout: 15_000,
+					maxBuffer: 16 * 1024 * 1024,
+				});
 		return stdout;
 	} catch {
 		return "__UNAVAILABLE__";
-	} finally {
-		if (timer) clearTimeout(timer);
 	}
 };
+
+const redactStealthTokensInConfig = (cfg: string): string =>
+	cfg.replace(
+		/^([ \t]*acl[ \t]+(?:__stealth_magic_path|__stealth_valid_cookie)\b.*)$/gm,
+		(line) => {
+			const match = line.match(
+				/^([ \t]*acl[ \t]+(?:__stealth_magic_path|__stealth_valid_cookie)[ \t]+[^\s]+(?:[ \t]+-[a-zA-Z]+)*)[ \t]+.+$/,
+			);
+			return match ? `${match[1]} [REDACTED]` : line;
+		},
+	);
 
 export const getHaproxyRuntimeStatus = async (
 	serverId?: string,
@@ -409,5 +467,5 @@ export const readGeneratedHaproxyConfig = async (
 	) {
 		return null;
 	}
-	return out;
+	return redactStealthTokensInConfig(out);
 };

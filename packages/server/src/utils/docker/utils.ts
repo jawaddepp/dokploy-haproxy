@@ -85,13 +85,13 @@ export const pullRemoteImage = async (
 
 					remoteDocker.modem.followProgress(
 						stream as Readable,
-						(err: Error | null, res) => {
-							if (!err) {
-								resolve(res);
+						(err: Error | null, res: { error?: string }[] = []) => {
+							const failed = res?.find((event) => event?.error);
+							if (err || failed) {
+								reject(err ?? new Error(failed?.error ?? "Docker pull failed"));
+								return;
 							}
-							if (err) {
-								reject(err);
-							}
+							resolve(res);
 						},
 						(event) => {
 							onData?.(event);
@@ -405,32 +405,25 @@ export const cleanupAll = async (serverId?: string) => {
 	}
 };
 
+const cleanupInFlight = new Set<string>();
+
 export const cleanupAllBackground = async (serverId?: string) => {
-	Promise.allSettled(
-		(
-			Object.entries(cleanupCommands) as [
-				keyof typeof cleanupCommands,
-				string,
-			][]
-		)
-			.filter(([key]) => !excludedCleanupAllCommands.includes(key))
-			.map(async ([, command]) => {
-				if (serverId) {
-					await execAsyncRemote(serverId, dockerSafeExec(command));
-				} else {
-					await execAsync(dockerSafeExec(command));
-				}
-			}),
-	)
-		.then((results) => {
-			const failed = results.filter((r) => r.status === "rejected");
-			if (failed.length > 0) {
-				console.error(`Docker cleanup: ${failed.length} operations failed`);
-			} else {
-				console.log("Docker cleanup completed successfully");
-			}
+	const key = serverId ?? "local";
+	if (cleanupInFlight.has(key)) {
+		return {
+			status: "scheduled",
+			message: "Docker cleanup is already running in the background",
+		};
+	}
+	cleanupInFlight.add(key);
+	void cleanupAll(serverId)
+		.then(() => {
+			console.log("Docker cleanup completed successfully");
 		})
-		.catch((error) => console.error("Error in cleanup:", error));
+		.catch((error) => console.error("Error in cleanup:", error))
+		.finally(() => {
+			cleanupInFlight.delete(key);
+		});
 
 	return {
 		status: "scheduled",
@@ -1093,13 +1086,16 @@ export const waitForSwarmServiceConvergence = async (
 			currentTasks[0]?.Status?.State ??
 			lastState;
 
-		if (Date.now() >= deadline) {
+		const remaining = deadline - Date.now();
+		if (remaining <= 0) {
 			throw new ServiceConvergenceError(
 				`Service ${appName} did not converge within ${timeoutMs}ms: ${runningTasksCount}/${desiredTasksCount} tasks running (last state: ${lastState})`,
 			);
 		}
 
-		await new Promise((resolve) => setTimeout(resolve, intervalMs));
+		await new Promise((resolve) =>
+			setTimeout(resolve, Math.min(intervalMs, remaining)),
+		);
 	}
 };
 
@@ -1123,12 +1119,28 @@ export const checkPostgresHealth = async (): Promise<ServiceHealthStatus> => {
 		});
 		const stream = await exec.start({});
 
-		const output = await new Promise<string>((resolve) => {
+		const output = await new Promise<string>((resolve, reject) => {
 			let data = "";
+			let settled = false;
+			const finish = (fn: () => void) => {
+				if (settled) return;
+				settled = true;
+				clearTimeout(timer);
+				fn();
+			};
+			const timer = setTimeout(() => {
+				if ("destroy" in stream && typeof stream.destroy === "function") {
+					stream.destroy();
+				}
+				finish(() => reject(new Error("PostgreSQL health check timed out")));
+			}, 10_000);
+			timer.unref();
 			stream.on("data", (chunk: Buffer) => {
 				data += chunk.toString();
 			});
-			stream.on("end", () => resolve(data));
+			stream.on("end", () => finish(() => resolve(data)));
+			stream.on("close", () => finish(() => resolve(data)));
+			stream.on("error", (err: Error) => finish(() => reject(err)));
 		});
 
 		const inspectResult = await exec.inspect();

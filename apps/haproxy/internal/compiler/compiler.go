@@ -30,9 +30,11 @@ type Options struct {
 	RunGroup             string // optional non-root worker group, e.g. "haproxy"
 	ChrootAuto           bool   // enable HAProxy 3.4+ `chroot auto` worker isolation
 	SNISocketPrefix      string // per-boot prefix for internal abns@ SNI passthrough sockets
+	ServerStateFile      string // optional server-state-file path for instant DNS-less reloads
 	StealthEntryPath     string // single-segment secret path that unlocks Dokploy panel
 	StealthGateCookie    string // expected HMAC-SHA256 base64url token for __dokploy_gate cookie
 	StealthDropUnmatched bool   // silent-drop unmatched HTTP hosts & enforce strict-sni on TLS
+	StealthAllowWebhooks bool   // opt-in POST webhook bypass on Dokploy panel backend
 }
 
 type CompileResult struct {
@@ -126,8 +128,11 @@ func Compile(static *config.StaticConfig, dynamic *config.DynamicConfig, tuning 
 	if opts.ChrootAuto {
 		sb.WriteString("    chroot auto\n")
 	}
-	sb.WriteString("    hard-stop-after 30s\n")
+	sb.WriteString("    hard-stop-after 5m\n")
 	sb.WriteString("    maxcompcpuusage 85\n")
+	if opts.ServerStateFile != "" {
+		fmt.Fprintf(&sb, "    server-state-file %s\n", opts.ServerStateFile)
+	}
 	if opts.RunUser != "" {
 		fmt.Fprintf(&sb, "    stats socket %s mode 600 user root group root level admin expose-fd listeners\n", opts.AdminSocketPath)
 	} else {
@@ -139,6 +144,7 @@ func Compile(static *config.StaticConfig, dynamic *config.DynamicConfig, tuning 
 	}
 	if res.UsesLua && opts.LuaAuthPath != "" {
 		sb.WriteString("    tune.lua.bool-sample-conversion normal\n")
+		sb.WriteString("    tune.lua.session-timeout 12s\n")
 		// Per-thread Lua eliminates the global Lua execution lock across worker threads.
 		fmt.Fprintf(&sb, "    lua-load-per-thread %s\n", opts.LuaAuthPath)
 	}
@@ -196,12 +202,15 @@ func Compile(static *config.StaticConfig, dynamic *config.DynamicConfig, tuning 
 	sb.WriteString("    log global\n")
 	sb.WriteString("    option dontlognull\n")
 	sb.WriteString("    option http-keep-alive\n")
-	sb.WriteString("    http-reuse aggressive\n")
+	sb.WriteString("    http-reuse safe\n")
 	sb.WriteString("    option splice-auto\n")
 	sb.WriteString("    option tcpka\n")
 	sb.WriteString("    option redispatch\n")
-	sb.WriteString("    retry-on conn-failure empty-response\n")
+	sb.WriteString("    retry-on conn-failure\n")
 	sb.WriteString("    retries 2\n")
+	if opts.ServerStateFile != "" {
+		sb.WriteString("    load-server-state-from-file global\n")
+	}
 	sb.WriteString("    default-server pool-max-conn 64 pool-low-conn 8 pool-purge-delay 20s\n")
 	fmt.Fprintf(&sb, "    timeout connect %s\n", SanitizeDuration(tuning.TimeoutConnect, "5s"))
 	fmt.Fprintf(&sb, "    timeout client %s\n", SanitizeDuration(tuning.TimeoutClient, "60s"))
@@ -211,6 +220,12 @@ func Compile(static *config.StaticConfig, dynamic *config.DynamicConfig, tuning 
 	fmt.Fprintf(&sb, "    timeout http-keep-alive %s\n", SanitizeDuration(tuning.TimeoutHTTPKeepAlive, "15s"))
 	sb.WriteString("    timeout client-fin 15s\n")
 	sb.WriteString("    timeout server-fin 15s\n")
+	if opts.StealthDropUnmatched {
+		// Suppress HAProxy's built-in 400/408 HTML error pages on malformed/idle scanner probes.
+		sb.WriteString("    option http-ignore-probes\n")
+		sb.WriteString("    errorfile 400 /dev/null\n")
+		sb.WriteString("    errorfile 408 /dev/null\n")
+	}
 	if tuning.CompressionEnabled() {
 		// Stateless libslz gzip with 1KB floor avoids wasting CPU on tiny JSON/API payloads
 		// while preserving pre-compressed Brotli (.br) responses from Next.js/Nginx backends.
@@ -275,7 +290,7 @@ func Compile(static *config.StaticConfig, dynamic *config.DynamicConfig, tuning 
 		acceptProxy := false
 		if isHTTPS && hasTCPPassthrough {
 			sniSock := fmt.Sprintf("abns@%s_%s", opts.SNISocketPrefix, SafeID("sni", epName))
-			writeSNIMultiplexFrontend(&sb, &backendBlocks, compiledBackends, epName, bindAddr, sniSock, epTCP, dynamic, res)
+			writeSNIMultiplexFrontend(&sb, &backendBlocks, compiledBackends, epName, bindAddr, sniSock, epTCP, dynamic, opts, res)
 			httpBindAddr = sniSock
 			acceptProxy = true
 		}
@@ -319,7 +334,9 @@ func Compile(static *config.StaticConfig, dynamic *config.DynamicConfig, tuning 
 					advPort = portNum
 				}
 				quicAddr := strings.Replace(bindAddr, "*:", "quic4@*:", 1)
-				if !strings.HasPrefix(quicAddr, "quic4@") {
+				if strings.HasPrefix(bindAddr, "[") {
+					quicAddr = "quic6@" + bindAddr
+				} else if !strings.HasPrefix(quicAddr, "quic4@") && !strings.HasPrefix(quicAddr, "quic6@") {
 					quicAddr = "quic4@" + quicAddr
 				}
 				fmt.Fprintf(&sb, "    bind %s ssl crt-list %s%s alpn h3 quic-cc-algo bbr\n", quicAddr, opts.CrtListPath, strictSNIOpt)
@@ -411,14 +428,26 @@ func Compile(static *config.StaticConfig, dynamic *config.DynamicConfig, tuning 
 		}
 
 		// Intercept ACME HTTP-01 challenges strictly on GET/HEAD + valid token path before redirects.
+		// In Ghost Mode, restrict HTTP-01 to configured non-IP domain hosts so IP/scanner probes silent-drop.
 		if !isHTTPS {
-			sb.WriteString("    acl is_acme_http01 method GET HEAD\n")
-			sb.WriteString("    acl is_acme_path path_reg ^/\\.well-known/acme-challenge/[A-Za-z0-9_-]{1,256}$\n")
-			sb.WriteString("    use_backend be_acme_http01 if is_acme_http01 is_acme_path\n")
+			if opts.StealthDropUnmatched {
+				acmeHosts := collectConfiguredDomainHosts(dynamic)
+				if len(acmeHosts) > 0 {
+					sb.WriteString("    acl is_acme_http01 method GET HEAD\n")
+					sb.WriteString("    acl is_acme_path path_reg ^/\\.well-known/acme-challenge/[A-Za-z0-9_-]{1,256}$\n")
+					fmt.Fprintf(&sb, "    acl is_acme_host req.hdr(host),field(1,:),lower -m str -- %s\n", strings.Join(acmeHosts, " "))
+					sb.WriteString("    use_backend be_acme_http01 if is_acme_http01 is_acme_path is_acme_host\n")
+				}
+			} else {
+				sb.WriteString("    acl is_acme_http01 method GET HEAD\n")
+				sb.WriteString("    acl is_acme_path path_reg ^/\\.well-known/acme-challenge/[A-Za-z0-9_-]{1,256}$\n")
+				sb.WriteString("    use_backend be_acme_http01 if is_acme_http01 is_acme_path\n")
+			}
 		}
 
 		// Entrypoint-level redirection (supports both `scheme` and `to` target entrypoint/port).
-		if !isHTTPS && ep.HTTP != nil && ep.HTTP.Redirections != nil && ep.HTTP.Redirections.EntryPoint != nil {
+		// In Ghost Mode, skip global entrypoint redirect so unknown hosts fall through to silent-drop.
+		if !isHTTPS && !opts.StealthDropUnmatched && ep.HTTP != nil && ep.HTTP.Redirections != nil && ep.HTTP.Redirections.EntryPoint != nil {
 			red := ep.HTTP.Redirections.EntryPoint
 			targetScheme, targetPort := resolveEntryPointRedirectTarget(red, static)
 			if targetScheme == "https" || targetScheme == "http" {
@@ -485,6 +514,40 @@ func Compile(static *config.StaticConfig, dynamic *config.DynamicConfig, tuning 
 			tailMapHosts = make(map[string]bool)
 		}
 
+		// Collect panel hosts owned by trusted @file Dokploy routers so untrusted docker/swarm routers
+		// can never preempt or hijack Dokploy panel entrypoints.
+		reservedPanelHosts := make(map[string]bool)
+		if opts.StealthEntryPath != "" {
+			for _, sr := range epHTTP {
+				if sr.router.Provider != "" && sr.router.Provider != "file" {
+					continue
+				}
+				svcKey, svc, _ := config.ResolveServiceRef(dynamic.HTTP.Services, sr.router.Service, sr.router.Provider)
+				if svcKey == "" {
+					svcKey = sr.router.Service
+				}
+				if isDokployPanelBackend(svcKey, svc) {
+					for _, h := range rule.ExtractHosts(sr.router.Rule) {
+						if norm := NormalizeHostASCII(h); norm != "" {
+							reservedPanelHosts[norm] = true
+						}
+					}
+				}
+			}
+			// Sort trusted @file panel routers ahead of untrusted docker/swarm routers so catch-all
+			// PathPrefix("/") from an untrusted container can never shadow the panel.
+			sort.SliceStable(epHTTP, func(i, j int) bool {
+				iPanel := (epHTTP[i].router.Provider == "" || epHTTP[i].router.Provider == "file") &&
+					isDokployPanelBackend(epHTTP[i].router.Service, dynamic.HTTP.Services[epHTTP[i].router.Service])
+				jPanel := (epHTTP[j].router.Provider == "" || epHTTP[j].router.Provider == "file") &&
+					isDokployPanelBackend(epHTTP[j].router.Service, dynamic.HTTP.Services[epHTTP[j].router.Service])
+				if iPanel != jPanel {
+					return iPanel
+				}
+				return false
+			})
+		}
+
 		for idx, sr := range epHTTP {
 			// A router with explicit TLS config must never be served in plaintext on a non-TLS entrypoint.
 			if !isHTTPS && sr.router.TLS != nil {
@@ -497,7 +560,22 @@ func Compile(static *config.StaticConfig, dynamic *config.DynamicConfig, tuning 
 				continue
 			}
 
-			beID, sharedScheme, sharedCode := resolveBackendID(sr.name, epName, sr.router, ep, isHTTPS, dynamic, accessLogEnabled)
+			// Block untrusted docker/swarm routers from claiming reserved Dokploy panel hosts.
+			if len(reservedPanelHosts) > 0 && (sr.router.Provider == "docker" || sr.router.Provider == "swarm") {
+				hijacksPanel := false
+				for _, h := range rule.ExtractHosts(sr.router.Rule) {
+					if reservedPanelHosts[NormalizeHostASCII(h)] {
+						hijacksPanel = true
+						break
+					}
+				}
+				if hijacksPanel {
+					res.Warnings = append(res.Warnings, fmt.Sprintf("router %s (%s) skipped: cannot claim reserved Dokploy panel host", sr.name, sr.router.Provider))
+					continue
+				}
+			}
+
+			beID, sharedScheme, sharedCode := resolveBackendID(sr.name, epName, sr.router, ep, isHTTPS, dynamic, accessLogEnabled, opts.StealthEntryPath != "")
 			ensureBackend := func() error {
 				if compiledBackends[beID] {
 					return nil
@@ -539,6 +617,7 @@ func Compile(static *config.StaticConfig, dynamic *config.DynamicConfig, tuning 
 					}
 				} else {
 					for _, h := range pureHosts {
+						blockedHosts[h] = true
 						if !hoistedHosts[h] && !tailMapHosts[h] {
 							tailMapHosts[h] = true
 							tailMap = append(tailMap, mapEntry{host: h, beID: beID})
@@ -612,6 +691,12 @@ func Compile(static *config.StaticConfig, dynamic *config.DynamicConfig, tuning 
 	}
 
 	sb.WriteString("backend be_acme_http01\n")
+	if opts.StealthDropUnmatched {
+		sb.WriteString("    http-response silent-drop unless { status 200 }\n")
+		sb.WriteString("    errorfile 502 /dev/null\n")
+		sb.WriteString("    errorfile 503 /dev/null\n")
+		sb.WriteString("    errorfile 504 /dev/null\n")
+	}
 	fmt.Fprintf(&sb, "    server acme_ctrl %s maxconn 200\n\n", opts.AuthServerAddr)
 
 	sb.WriteString("backend be_default_404\n")
@@ -648,10 +733,20 @@ func resolveBackendID(
 	epIsHTTPS bool,
 	dynamic *config.DynamicConfig,
 	accessLogEnabled bool,
+	stealthEnabled bool,
 ) (beID, sharedScheme string, sharedCode int) {
 	defaultID := SafeID("be", routerName+"_"+epName)
 	if accessLogEnabled || epIsHTTPS || (rt.HAProxy != nil && rt.HAProxy.RateLimitRate > 0) {
 		return defaultID, "", 0
+	}
+	if stealthEnabled {
+		svcKey, svc, _ := config.ResolveServiceRef(dynamic.HTTP.Services, rt.Service, rt.Provider)
+		if svcKey == "" {
+			svcKey = rt.Service
+		}
+		if isDokployPanelBackend(svcKey, svc) {
+			return defaultID, "", 0
+		}
 	}
 	if ep != nil && ep.ForwardedHeaders != nil && (ep.ForwardedHeaders.Insecure || len(ep.ForwardedHeaders.TrustedIPs) > 0) {
 		return defaultID, "", 0
@@ -710,11 +805,12 @@ func compileHTTPBackend(
 		}
 	}
 
-	// Support Traefik built-in @internal services (api@internal, ping@internal, noop@internal).
+	// Support Traefik built-in @internal services strictly for trusted @file routers (never untrusted container labels).
 	internalSvc := strings.ToLower(strings.TrimSpace(rt.Service))
-	isInternalSvc := internalSvc == "api@internal" || internalSvc == "ping@internal" || internalSvc == "noop@internal"
+	isTrustedProvider := rt.Provider == "" || rt.Provider == "file"
+	isInternalSvc := isTrustedProvider && (internalSvc == "api@internal" || internalSvc == "ping@internal" || internalSvc == "noop@internal")
 
-	svcKey, svc, hasSvc := config.ResolveRef(dynamic.HTTP.Services, rt.Service, rt.Provider)
+	svcKey, svc, hasSvc := config.ResolveServiceRef(dynamic.HTTP.Services, rt.Service, rt.Provider)
 	if !hasSvc && !hasRedirectScheme && !isInternalSvc {
 		return fmt.Errorf("service %q not found", rt.Service)
 	}
@@ -729,7 +825,14 @@ func compileHTTPBackend(
 		fmt.Fprintf(sb, "    acl __stealth_magic_path path -m str -- /%s /%s/\n", opts.StealthEntryPath, opts.StealthEntryPath)
 		sb.WriteString("    acl __stealth_magic_method method GET HEAD\n")
 		fmt.Fprintf(sb, "    acl __stealth_valid_cookie req.cook(__dokploy_gate) -m str -- %s\n", opts.StealthGateCookie)
-		sb.WriteString("    http-request silent-drop unless __stealth_magic_path __stealth_magic_method || __stealth_valid_cookie\n")
+		if opts.StealthAllowWebhooks {
+			sb.WriteString("    acl __stealth_wh_method method POST\n")
+			sb.WriteString("    acl __stealth_wh_path path -m str -- /api/deploy/github /api/providers/github/webhook /api/stripe/webhook\n")
+			sb.WriteString("    acl __stealth_wh_deploy path_beg /api/deploy/\n")
+			sb.WriteString("    http-request silent-drop unless __stealth_magic_path __stealth_magic_method || __stealth_valid_cookie || __stealth_wh_method __stealth_wh_path || __stealth_wh_method __stealth_wh_deploy\n")
+		} else {
+			sb.WriteString("    http-request silent-drop unless __stealth_magic_path __stealth_magic_method || __stealth_valid_cookie\n")
+		}
 	}
 	if accessLogEnabled {
 		fmt.Fprintf(sb, "    http-request set-var(txn.router) str(%s)\n", safeFetchStr(routerName))
@@ -949,7 +1052,11 @@ func compileHTTPBackend(
 		}
 		line := fmt.Sprintf("    server %s %s:%d", srvName, addrHost, srv.port)
 		if !IsIPLiteral(srv.host) {
-			line += " resolvers docker init-addr libc,none resolve-prefer ipv4"
+			if opts.ServerStateFile != "" {
+				line += " resolvers docker init-addr last,none resolve-prefer ipv4"
+			} else {
+				line += " resolvers docker init-addr libc,none resolve-prefer ipv4"
+			}
 		}
 		if srv.scheme == "https" {
 			if insecureBackendTLS {
@@ -1477,7 +1584,11 @@ func writeTCPFrontend(
 	sb.WriteString("    mode tcp\n")
 	sb.WriteString("    no log\n")
 	if terminatesTLS {
-		fmt.Fprintf(sb, "    bind %s ssl crt-list %s\n", bindAddr, opts.CrtListPath)
+		strictSNIOpt := ""
+		if opts.StealthDropUnmatched && !hasExplicitDefaultCert(dynamic) {
+			strictSNIOpt = " strict-sni"
+		}
+		fmt.Fprintf(sb, "    bind %s ssl crt-list %s%s\n", bindAddr, opts.CrtListPath, strictSNIOpt)
 	} else {
 		fmt.Fprintf(sb, "    bind %s\n", bindAddr)
 		if needsSNIInspect {
@@ -1500,7 +1611,7 @@ func writeTCPFrontend(
 		}
 		beID := SafeID("be_tcp", tr.name+"_"+epName)
 		if !compiled[beID] {
-			if err := compileTCPBackend(backends, beID, tr.router, dynamic); err != nil {
+			if err := compileTCPBackend(backends, beID, tr.router, dynamic, opts); err != nil {
 				res.Warnings = append(res.Warnings, fmt.Sprintf("tcp router %s: %v", tr.name, err))
 				continue
 			}
@@ -1534,6 +1645,7 @@ func writeSNIMultiplexFrontend(
 	epName, bindAddr, internalSockAddr string,
 	routers []sortedTCPRouter,
 	dynamic *config.DynamicConfig,
+	opts Options,
 	res *CompileResult,
 ) {
 	feID := SafeID("fe_sni", epName)
@@ -1544,9 +1656,41 @@ func writeSNIMultiplexFrontend(
 	sb.WriteString("    tcp-request inspect-delay 5s\n")
 	sb.WriteString("    tcp-request content accept if { req_ssl_hello_type 1 }\n")
 
+	// Collect all @file hostnames so untrusted docker/swarm TCP passthrough routers cannot hijack them.
+	fileHosts := make(map[string]bool)
+	if dynamic != nil && dynamic.HTTP != nil {
+		for _, rt := range dynamic.HTTP.Routers {
+			if rt != nil && (rt.Provider == "" || rt.Provider == "file") {
+				for _, h := range rule.ExtractHosts(rt.Rule) {
+					if norm := NormalizeHostASCII(h); norm != "" {
+						fileHosts[norm] = true
+					}
+				}
+			}
+		}
+	}
+
 	for idx, tr := range routers {
 		if tr.router.TLS == nil || !tr.router.TLS.Passthrough {
 			continue
+		}
+		// Prevent untrusted docker/swarm containers from hijacking :443 via HostSNIRegexp or @file host SNIs.
+		if tr.router.Provider == "docker" || tr.router.Provider == "swarm" {
+			if strings.Contains(strings.ToLower(tr.router.Rule), "hostsniregexp") {
+				res.Warnings = append(res.Warnings, fmt.Sprintf("tcp passthrough %s skipped: HostSNIRegexp not permitted from %s provider", tr.name, tr.router.Provider))
+				continue
+			}
+			hijacksFile := false
+			for _, h := range rule.ExtractHosts(tr.router.Rule) {
+				if fileHosts[NormalizeHostASCII(h)] {
+					hijacksFile = true
+					break
+				}
+			}
+			if hijacksFile {
+				res.Warnings = append(res.Warnings, fmt.Sprintf("tcp passthrough %s skipped: cannot claim @file host SNI", tr.name))
+				continue
+			}
 		}
 		node, err := rule.Parse(tr.router.Rule)
 		if err != nil {
@@ -1558,7 +1702,7 @@ func writeSNIMultiplexFrontend(
 		}
 		beID := SafeID("be_tcp", tr.name+"_"+epName)
 		if !compiled[beID] {
-			if err := compileTCPBackend(backends, beID, tr.router, dynamic); err != nil {
+			if err := compileTCPBackend(backends, beID, tr.router, dynamic, opts); err != nil {
 				res.Warnings = append(res.Warnings, fmt.Sprintf("tcp passthrough %s: %v", tr.name, err))
 				continue
 			}
@@ -1584,8 +1728,8 @@ func writeSNIMultiplexFrontend(
 	fmt.Fprintf(backends, "    server https_term %s send-proxy-v2\n\n", internalSockAddr)
 }
 
-func compileTCPBackend(sb *strings.Builder, beID string, rt *config.TCPRouter, dynamic *config.DynamicConfig) error {
-	_, svc, ok := config.ResolveRef(dynamic.TCP.Services, rt.Service, rt.Provider)
+func compileTCPBackend(sb *strings.Builder, beID string, rt *config.TCPRouter, dynamic *config.DynamicConfig, opts Options) error {
+	_, svc, ok := config.ResolveServiceRef(dynamic.TCP.Services, rt.Service, rt.Provider)
 	if !ok || svc == nil || svc.LoadBalancer == nil || len(svc.LoadBalancer.Servers) == 0 {
 		return fmt.Errorf("tcp service %q has no servers", rt.Service)
 	}
@@ -1610,7 +1754,11 @@ func compileTCPBackend(sb *strings.Builder, beID string, rt *config.TCPRouter, d
 		}
 		line := fmt.Sprintf("    server s%d %s:%d", i, addrHost, port)
 		if !IsIPLiteral(host) {
-			line += " resolvers docker init-addr libc,none resolve-prefer ipv4"
+			if opts.ServerStateFile != "" {
+				line += " resolvers docker init-addr last,none resolve-prefer ipv4"
+			} else {
+				line += " resolvers docker init-addr libc,none resolve-prefer ipv4"
+			}
 		}
 		sb.WriteString(line + "\n")
 	}
@@ -2351,7 +2499,21 @@ func isDokployPanelBackend(svcKey string, svc *config.HTTPService) bool {
 	if base == "dokploy-entry-service" || base == "dokploy-service-app" {
 		return true
 	}
-	if svc == nil || svc.LoadBalancer == nil {
+	if svc == nil {
+		return false
+	}
+	if svc.Weighted != nil {
+		for _, ws := range svc.Weighted.Services {
+			wn := strings.ToLower(strings.TrimSpace(ws.Name))
+			if idx := strings.IndexByte(wn, '@'); idx >= 0 {
+				wn = wn[:idx]
+			}
+			if wn == "dokploy-entry-service" || wn == "dokploy-service-app" {
+				return true
+			}
+		}
+	}
+	if svc.LoadBalancer == nil {
 		return false
 	}
 	for _, srv := range svc.LoadBalancer.Servers {
@@ -2359,13 +2521,42 @@ func isDokployPanelBackend(svcKey string, svc *config.HTTPService) bool {
 		if rawURL == "" {
 			continue
 		}
+		if !strings.Contains(rawURL, "://") {
+			rawURL = "http://" + rawURL
+		}
 		u, err := url.Parse(rawURL)
 		if err != nil {
 			continue
 		}
-		if strings.EqualFold(u.Hostname(), "dokploy") {
+		host := strings.TrimSuffix(strings.ToLower(u.Hostname()), ".")
+		if host == "dokploy" || host == "tasks.dokploy" {
 			return true
 		}
 	}
 	return false
+}
+
+func collectConfiguredDomainHosts(dynamic *config.DynamicConfig) []string {
+	if dynamic == nil || dynamic.HTTP == nil {
+		return nil
+	}
+	seen := make(map[string]bool)
+	var hosts []string
+	for _, rt := range dynamic.HTTP.Routers {
+		if rt == nil || rt.Rule == "" {
+			continue
+		}
+		for _, h := range rule.ExtractHosts(rt.Rule) {
+			norm := NormalizeHostASCII(h)
+			if norm == "" || IsIPLiteral(norm) || seen[norm] {
+				continue
+			}
+			if tok, err := EscapeToken(norm); err == nil && tok != "" {
+				seen[norm] = true
+				hosts = append(hosts, tok)
+			}
+		}
+	}
+	sort.Strings(hosts)
+	return hosts
 }

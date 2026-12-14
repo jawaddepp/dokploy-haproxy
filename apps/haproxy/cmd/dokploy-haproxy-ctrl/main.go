@@ -155,7 +155,7 @@ func (c *controller) reconcile(ctx context.Context) {
 	}
 
 	// Jail BasicAuth UsersFile strictly within the configured dynamic directory and update auth middlewares
-	c.authSrv.AllowedUsersDir = dynDir
+	c.authSrv.SetAllowedUsersDir(dynDir)
 	c.authSrv.UpdateMiddlewares(merged)
 
 	// Sync custom & ACME certificates + crt-list.txt
@@ -166,7 +166,7 @@ func (c *controller) reconcile(ctx context.Context) {
 	}
 
 	// Load optional Edge Ghost Mode / Stealth Entry Gate credentials from host-mounted secret files.
-	stealthPath, stealthCookie, stealthDrop := loadStealthGateConfig()
+	stealthPath, stealthCookie, stealthDrop, stealthWebhooks := loadStealthGateConfig()
 
 	// Compile HAProxy configuration (workers drop privileges to haproxy + chroot auto when running as root)
 	runAsRoot := os.Geteuid() == 0
@@ -182,9 +182,11 @@ func (c *controller) reconcile(ctx context.Context) {
 		RunGroup:             condStr(runAsRoot, "haproxy"),
 		ChrootAuto:           runAsRoot,
 		SNISocketPrefix:      c.sniSockPrefix,
+		ServerStateFile:      "/var/run/haproxy/server-state",
 		StealthEntryPath:     stealthPath,
 		StealthGateCookie:    stealthCookie,
 		StealthDropUnmatched: stealthDrop,
+		StealthAllowWebhooks: stealthWebhooks,
 	})
 	if err != nil {
 		log.Printf("[ctrl] compile error: %v", err)
@@ -606,11 +608,13 @@ func stealthAuthSecretFile() string {
 
 // loadStealthGateConfig reads the host-mounted secret entry path + Better-Auth secret
 // and derives the exact HMAC-SHA256 base64url cookie value expected by Dokploy's entry-gate.ts.
-func loadStealthGateConfig() (entryPath, gateCookie string, dropUnmatched bool) {
+func loadStealthGateConfig() (entryPath, gateCookie string, dropUnmatched, allowWebhooks bool) {
 	explicitDrop := strings.ToLower(strings.TrimSpace(os.Getenv("DOKPLOY_STEALTH_DROP")))
 	if explicitDrop == "true" || explicitDrop == "1" {
 		dropUnmatched = true
 	}
+	wh := strings.ToLower(strings.TrimSpace(os.Getenv("DOKPLOY_ENTRY_ALLOW_WEBHOOKS")))
+	allowWebhooks = wh == "true" || wh == "1"
 
 	rawPath := strings.TrimSpace(os.Getenv("DOKPLOY_ENTRY_PATH"))
 	if rawPath == "" {
@@ -620,7 +624,7 @@ func loadStealthGateConfig() (entryPath, gateCookie string, dropUnmatched bool) 
 	}
 	rawPath = strings.Trim(rawPath, "/")
 	if rawPath == "" || !validStealthPathRe.MatchString(rawPath) {
-		return "", "", dropUnmatched
+		return "", "", dropUnmatched, allowWebhooks
 	}
 
 	rawSecret := strings.TrimSpace(os.Getenv("BETTER_AUTH_SECRET"))
@@ -630,7 +634,7 @@ func loadStealthGateConfig() (entryPath, gateCookie string, dropUnmatched bool) 
 		}
 	}
 	if rawSecret == "" {
-		return "", "", dropUnmatched
+		return "", "", dropUnmatched, allowWebhooks
 	}
 
 	mac := hmac.New(sha256.New, []byte(rawSecret))
@@ -640,5 +644,5 @@ func loadStealthGateConfig() (entryPath, gateCookie string, dropUnmatched bool) 
 	if explicitDrop != "false" && explicitDrop != "0" {
 		dropUnmatched = true
 	}
-	return rawPath, gateCookie, dropUnmatched
+	return rawPath, gateCookie, dropUnmatched, allowWebhooks
 }

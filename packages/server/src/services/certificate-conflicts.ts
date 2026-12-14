@@ -49,27 +49,50 @@ const usesOtherResolver = (served: ServedHost) =>
 
 type UploadedCertificate = { certificateData: string; privateKey: string };
 
-const coversHost = (upload: UploadedCertificate, host: string, now: Date) => {
+type ParsedUploadedCertificate = {
+	key: KeyObject;
+	certs: X509Certificate[];
+};
+
+const parseUploadedCertificate = (
+	upload: UploadedCertificate,
+	now: Date,
+): ParsedUploadedCertificate | null => {
 	let key: KeyObject;
 	try {
 		key = createPrivateKey(upload.privateKey);
 	} catch {
-		return false;
+		return null;
 	}
-	return (upload.certificateData.match(PEM_BLOCK) ?? []).some((pem) => {
+	const certs: X509Certificate[] = [];
+	for (const pem of upload.certificateData.match(PEM_BLOCK) ?? []) {
 		try {
 			const cert = new X509Certificate(pem);
-			return (
+			if (
 				new Date(cert.validFrom) <= now &&
 				now <= new Date(cert.validTo) &&
-				cert.checkHost(host) !== undefined &&
 				cert.checkPrivateKey(key)
-			);
+			) {
+				certs.push(cert);
+			}
+		} catch {
+			// Skip malformed PEM blocks
+		}
+	}
+	return certs.length > 0 ? { key, certs } : null;
+};
+
+const parsedCoversHost = (
+	parsed: ParsedUploadedCertificate,
+	host: string,
+): boolean =>
+	parsed.certs.some((cert) => {
+		try {
+			return cert.checkHost(host) !== undefined;
 		} catch {
 			return false;
 		}
 	});
-};
 
 export const getShadowedHosts = (input: {
 	served: ServedHost[];
@@ -83,6 +106,15 @@ export const getShadowedHosts = (input: {
 	const stillLetsEncrypt = new Set(
 		input.served.filter(usesLetsEncrypt).map((s) => normalize(s.host)),
 	);
+	let parsedUploads: ParsedUploadedCertificate[] | null = null;
+	const getParsedUploads = () => {
+		if (parsedUploads === null) {
+			parsedUploads = input.uploadedCertificates
+				.map((cert) => parseUploadedCertificate(cert, now))
+				.filter((item): item is ParsedUploadedCertificate => item !== null);
+		}
+		return parsedUploads;
+	};
 	const shadowed = new Set<string>();
 	for (const served of input.served) {
 		if (!served.https || usesLetsEncrypt(served)) continue;
@@ -97,7 +129,7 @@ export const getShadowedHosts = (input: {
 		if (!inStore.has(host) || stillLetsEncrypt.has(host)) continue;
 		if (
 			usesOtherResolver(served) ||
-			input.uploadedCertificates.some((cert) => coversHost(cert, host, now))
+			getParsedUploads().some((cert) => parsedCoversHost(cert, host))
 		) {
 			shadowed.add(host);
 		}
@@ -341,10 +373,13 @@ export const removeShadowedLetsEncryptCertificates = (
 		release = resolve;
 	});
 	const previous = queues.get(key) ?? Promise.resolve();
-	queues.set(
-		key,
-		previous.then(() => done),
-	);
+	const tail = previous.then(() => done);
+	queues.set(key, tail);
+	void tail.finally(() => {
+		if (queues.get(key) === tail) {
+			queues.delete(key);
+		}
+	});
 
 	return previous.then(async () => {
 		try {

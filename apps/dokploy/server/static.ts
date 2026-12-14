@@ -1,6 +1,8 @@
 import fs from "node:fs";
+import fsp from "node:fs/promises";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import path from "node:path";
+import { pipeline } from "node:stream/promises";
 
 const MIME_TYPES: Record<string, string> = {
 	".html": "text/html; charset=utf-8",
@@ -25,23 +27,65 @@ const MIME_TYPES: Record<string, string> = {
 	".webmanifest": "application/manifest+json",
 };
 
+interface BunFileLike {
+	size: number;
+	exists: () => Promise<boolean>;
+	arrayBuffer: () => Promise<ArrayBuffer>;
+}
+
+const getBunFile = (): ((filePath: string) => BunFileLike) | undefined =>
+	(
+		globalThis as unknown as {
+			Bun?: { file?: (filePath: string) => BunFileLike };
+		}
+	).Bun?.file;
+
 export const createStaticHandler = (distDir: string) => {
-	return (req: IncomingMessage, res: ServerResponse, url: URL) => {
+	const resolvedDistDir = path.resolve(distDir);
+	const distPrefix = resolvedDistDir.endsWith(path.sep)
+		? resolvedDistDir
+		: `${resolvedDistDir}${path.sep}`;
+	const bunFile = getBunFile();
+
+	return async (
+		req: IncomingMessage,
+		res: ServerResponse,
+		url: URL,
+	): Promise<boolean> => {
 		if (req.method !== "GET" && req.method !== "HEAD") {
-			res.writeHead(404).end();
-			return;
+			return false;
 		}
 
-		const pathname = decodeURIComponent(url.pathname);
-		const filePath = path.join(distDir, pathname);
-		if (!filePath.startsWith(distDir)) {
+		let pathname: string;
+		try {
+			pathname = decodeURIComponent(url.pathname);
+		} catch {
+			res.writeHead(400).end();
+			return true;
+		}
+		if (pathname === "/" || pathname.includes("\0")) {
+			return false;
+		}
+
+		const filePath = path.resolve(resolvedDistDir, `.${pathname}`);
+		if (!filePath.startsWith(distPrefix)) {
 			res.writeHead(403).end();
-			return;
+			return true;
 		}
 
-		if (!fs.existsSync(filePath) || !fs.statSync(filePath).isFile()) {
-			res.writeHead(404).end();
-			return;
+		let fileSize: number;
+		let bunHandle: BunFileLike | undefined;
+		try {
+			const stats = await fsp.stat(filePath);
+			if (!stats.isFile()) {
+				return false;
+			}
+			fileSize = stats.size;
+			if (bunFile) {
+				bunHandle = bunFile(filePath);
+			}
+		} catch {
+			return false;
 		}
 
 		const cacheControl = pathname.startsWith("/assets/")
@@ -51,8 +95,30 @@ export const createStaticHandler = (distDir: string) => {
 			"content-type":
 				MIME_TYPES[path.extname(filePath).toLowerCase()] ??
 				"application/octet-stream",
+			"content-length": String(fileSize),
 			"cache-control": cacheControl,
 		});
-		fs.createReadStream(filePath).pipe(res);
+
+		if (req.method === "HEAD") {
+			res.end();
+			return true;
+		}
+
+		if (bunHandle && fileSize <= 8 * 1024 * 1024) {
+			const bytes = new Uint8Array(await bunHandle.arrayBuffer());
+			res.end(bytes);
+			return true;
+		}
+
+		const readStream = fs.createReadStream(filePath);
+		res.once("close", () => {
+			if (!readStream.destroyed) readStream.destroy();
+		});
+		try {
+			await pipeline(readStream, res);
+		} catch {
+			if (!res.destroyed) res.destroy();
+		}
+		return true;
 	};
 };

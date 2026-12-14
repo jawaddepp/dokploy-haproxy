@@ -41,6 +41,7 @@ import {
 	ssoProvider,
 	user,
 } from "@dokploy/server/db/schema";
+import { hashPassword, verifyPassword } from "@dokploy/server/lib/password";
 import { providerFetch } from "@dokploy/server/services/logs-and-metrics/provider-fetch";
 import {
 	checkPermission,
@@ -59,7 +60,6 @@ import {
 	userHasPasswordAccount,
 } from "@dokploy/server/services/sign-in-requirement";
 import { TRPCError } from "@trpc/server";
-import * as bcrypt from "bcrypt";
 import { and, asc, desc, eq, gt, ne } from "drizzle-orm";
 import { z } from "zod";
 import { apiKeyNameSchema } from "@/lib/api-keys";
@@ -387,9 +387,9 @@ export const userRouter = createTRPCRouter({
 				const currentAuth = await db.query.account.findFirst({
 					where: eq(account.userId, ctx.user.id),
 				});
-				const correctPassword = bcrypt.compareSync(
+				const correctPassword = await verifyPassword(
 					input.currentPassword || "",
-					currentAuth?.password || "",
+					currentAuth?.password,
 				);
 
 				if (!correctPassword) {
@@ -405,10 +405,11 @@ export const userRouter = createTRPCRouter({
 						message: "New password is required",
 					});
 				}
+				const nextPasswordHash = await hashPassword(input.password, 10);
 				await db
 					.update(account)
 					.set({
-						password: bcrypt.hashSync(input.password, 10),
+						password: nextPasswordHash,
 					})
 					.where(eq(account.userId, ctx.user.id));
 
@@ -632,7 +633,7 @@ export const userRouter = createTRPCRouter({
 			const credential = await findCredentialAccount(ctx.user.id);
 			if (
 				credential?.password &&
-				!bcrypt.compareSync(input.password ?? "", credential.password)
+				!(await verifyPassword(input.password ?? "", credential.password))
 			) {
 				throw new TRPCError({
 					code: "BAD_REQUEST",

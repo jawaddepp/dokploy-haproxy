@@ -1,6 +1,5 @@
 import "./env";
 import { AsyncLocalStorage } from "node:async_hooks";
-import fs from "node:fs";
 import http from "node:http";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
@@ -16,7 +15,9 @@ import {
 	initializeNetwork,
 	initSchedules,
 	initVolumeBackupsCronJobs,
+	keepTraefikServiceConnected,
 	reloadTraefikDynamicConfig,
+	restoreBackupTraefik,
 	sendDokployRestartNotifications,
 	setupDirectories,
 } from "@dokploy/server";
@@ -96,7 +97,12 @@ const staticApiRoutes: Record<string, ApiRoute> = {
 };
 
 const findApiRoute = (pathname: string): [ApiRoute, string] | null => {
-	const segments = pathname.split("/").filter(Boolean).map(decodeURIComponent);
+	let segments: string[];
+	try {
+		segments = pathname.split("/").filter(Boolean).map(decodeURIComponent);
+	} catch {
+		return null;
+	}
 	const [, first, second, third] = segments;
 	const staticRoute = staticApiRoutes[`/${segments.join("/")}`];
 	if (staticRoute) return [staticRoute, ""];
@@ -251,14 +257,7 @@ const createUiHandler = async () => {
 		res: http.ServerResponse,
 		url: URL,
 	) => {
-		const filePath = path.join(clientDir, decodeURIComponent(url.pathname));
-		if (
-			url.pathname !== "/" &&
-			filePath.startsWith(clientDir) &&
-			fs.existsSync(filePath) &&
-			fs.statSync(filePath).isFile()
-		) {
-			serveStatic(req, res, url);
+		if (await serveStatic(req, res, url)) {
 			return;
 		}
 		await ssrRequest.run({ req, res }, () => bridge(req, res));
@@ -280,11 +279,31 @@ const main = async () => {
 	}
 
 	const server = isProd ? http.createServer() : getDevServer().server;
+	// Exceed HAProxy's backend pool idle timeout (20s) to eliminate keep-alive FIN races.
+	server.keepAliveTimeout = 65_000;
+	server.headersTimeout = 66_000;
 	server.on(
 		"request",
 		async (req: http.IncomingMessage, res: http.ServerResponse) => {
 			try {
-				const url = new URL(req.url ?? "/", "http://localhost");
+				let url: URL;
+				try {
+					url = new URL(req.url ?? "/", "http://localhost");
+				} catch {
+					if (entryGate.enabled) {
+						res.writeHead(404, {
+							"Content-Type": "text/plain; charset=utf-8",
+							"Content-Length": "9",
+							"Cache-Control": "no-store",
+							"X-Robots-Tag": "noindex, nofollow",
+						});
+						res.end("Not Found");
+					} else {
+						res.writeHead(400, { "content-type": "text/plain" });
+						res.end("Bad Request");
+					}
+					return;
+				}
 				if (entryGate.handleRequest(req, res, url, isLoopback(req))) {
 					return;
 				}
@@ -336,6 +355,10 @@ const main = async () => {
 	if (isProd && !IS_CLOUD) {
 		createDefaultMiddlewares();
 		await initializeNetwork();
+		await restoreBackupTraefik().catch((error) => {
+			console.error("Failed to restore backup proxy container", error);
+		});
+		void keepTraefikServiceConnected();
 		reloadTraefikDynamicConfig();
 		await initCronJobs();
 		await initSchedules();

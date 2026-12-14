@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"net"
 	"os"
 	"path/filepath"
@@ -161,7 +162,9 @@ func (s *Sink) Start(ctx context.Context) error {
 			case <-ticker.C:
 				s.mu.Lock()
 				if s.writer != nil {
-					_ = s.writer.Flush()
+					if flushErr := s.writer.Flush(); flushErr != nil && s.file != nil {
+						s.writer.Reset(s.file)
+					}
 				}
 				s.mu.Unlock()
 			}
@@ -173,8 +176,13 @@ func (s *Sink) Start(ctx context.Context) error {
 		for {
 			n, _, readErr := conn.ReadFromUDP(buf)
 			if readErr != nil {
-				if ctx.Err() != nil {
+				if ctx.Err() != nil || errors.Is(readErr, net.ErrClosed) {
 					return
+				}
+				select {
+				case <-ctx.Done():
+					return
+				case <-time.After(50 * time.Millisecond):
 				}
 				continue
 			}
@@ -189,8 +197,13 @@ func (s *Sink) Start(ctx context.Context) error {
 			}
 			s.mu.Lock()
 			if s.writer != nil {
-				_, _ = s.writer.Write(encoded)
-				_ = s.writer.WriteByte('\n')
+				if _, wErr := s.writer.Write(encoded); wErr != nil {
+					if s.file != nil {
+						s.writer.Reset(s.file)
+					}
+				} else if bErr := s.writer.WriteByte('\n'); bErr != nil && s.file != nil {
+					s.writer.Reset(s.file)
+				}
 			}
 			s.mu.Unlock()
 		}

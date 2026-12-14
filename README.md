@@ -1,6 +1,6 @@
-# Dokploy + HAProxy 3.4 LTS (Hardened High-Performance Fork)
+# Dokploy + HAProxy 3.4 LTS + Bun Native Runtime (Hardened High-Performance Fork)
 
-High-speed, security-hardened fork of **Dokploy** replacing Traefik with **HAProxy 3.4.7 LTS** (`ghcr.io/jawaddepp/dokploy-haproxy/proxy:3.4.7`) + a statically compiled Go control plane with **100% Dokploy UI, YAML, Docker/Swarm label, ACME, and multi-server compatibility**, plus a **Stealth Entry Path Gate** so the panel is never exposed at `/` or `:3000`.
+High-speed, security-hardened fork of **Dokploy** replacing Traefik with **HAProxy 3.4.7 LTS** (`ghcr.io/jawaddepp/dokploy-haproxy/proxy:3.4.7`) + a statically compiled Go control plane, and running the control panel natively on **Bun** (`ghcr.io/jawaddepp/dokploy-haproxy/panel:latest`, **zero Node.js / zero C++ addons** — native `Bun.password`, `Bun.spawn` PTY, `Bun.file`, `Bun.CryptoHasher`), with **100% Dokploy UI, YAML, Docker/Swarm label, ACME, and multi-server compatibility**, **Linux TCP BBR**, and **Edge Ghost Mode**.
 
 ### ⚡ One-Command Installation (Linux VPS — AMD64 & ARM64)
 
@@ -17,8 +17,8 @@ curl -sSL https://raw.githubusercontent.com/jawaddepp/dokploy-haproxy/main/insta
 ### 🔒 Edge Ghost Mode & Stealth Entry Path Gate
 
 - Port `3000` is **never published** to the internet (`dokploy` stays strictly internal on `dokploy-network`).
-- **Zero-byte HAProxy `silent-drop`:** Any probe to `http://<SERVER_IP>/`, `/register`, `/dashboard`, `/api/*`, forged cookies, or unknown hostnames is **dropped immediately inside HAProxy's C engine with 0 response bytes** — Node.js is never even woken up, making the server look completely offline to scanners.
-- **Zero-cert TLS `strict-sni`:** Connecting to port `443` by IP or unknown SNI immediately aborts the TLS handshake without presenting any fallback certificate.
+- **Zero-byte HAProxy `silent-drop`:** Any probe to `http://<SERVER_IP>/`, `/register`, `/dashboard`, `/api/*`, malformed HTTP/1.1 probes, forged cookies, or unknown hostnames is **dropped immediately inside HAProxy's C engine with 0 response bytes** — the Bun panel is never even woken up, making the server look completely offline to scanners.
+- **Zero-cert TLS `strict-sni`:** Connecting to port `443` by IP or unknown SNI (including `localhost`) immediately aborts the TLS handshake without presenting any fallback certificate.
 - Opening your fixed secret URL (`http://<SERVER_IP>/<MAGIC_STRING>`, persisted in `/etc/dokploy/entry-path` with `chmod 600` and mounted as a Docker Swarm secret) sets an HMAC-signed `HttpOnly; SameSite=Lax` session cookie verified in C by HAProxy and unlocks the login/register portal.
 - Works identically even after assigning a custom HTTPS domain in Dokploy Settings (`https://panel.example.com/<MAGIC_STRING>`), with zero impact on co-hosted projects.
 - See [HAPROXY_FORK.md](./HAPROXY_FORK.md) for full architecture, tuning, security hardening, and benchmark details.

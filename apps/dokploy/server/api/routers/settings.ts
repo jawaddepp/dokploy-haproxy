@@ -701,7 +701,9 @@ export const settingsRouter = createTRPCRouter({
 				"--image",
 				`${process.env.DOKPLOY_IMAGE || "ghcr.io/jawaddepp/dokploy-haproxy/panel"}:${data.latestVersion}`,
 				"dokploy",
-			]);
+			]).catch((error) => {
+				console.error("Background Dokploy update failed:", error);
+			});
 			await audit(ctx, {
 				action: "update",
 				resourceType: "settings",

@@ -15,6 +15,7 @@ import {
 	getProxyRecommendedVersion,
 	HAPROXY_CONTAINER_NAME,
 	LEGACY_TRAEFIK_CONTAINER_NAME,
+	PREVIOUS_PROXY_CONTAINER_NAME,
 	PROXY_CONTAINER_NAME,
 	PROXY_ENGINE,
 } from "../setup/proxy-config";
@@ -22,6 +23,7 @@ import {
 	ensureTraefikImage,
 	initializeStandaloneTraefik,
 	initializeTraefikService,
+	restoreBackupTraefik,
 	TRAEFIK_HTTP3_PORT,
 	TRAEFIK_PORT,
 	TRAEFIK_SSL_PORT,
@@ -67,20 +69,28 @@ export const getUpdateData = async (
 		let url: string | null = `${baseUrl}?page_size=100`;
 		let allResults: { digest: string; name: string }[] = [];
 
-		// Fetch all tags from Docker Hub
-		while (url) {
+		// Fetch bounded pages of tags from Docker Hub with timeout.
+		const MAX_PAGES = 20;
+		let pages = 0;
+		while (url && pages < MAX_PAGES) {
+			pages++;
 			const response = await fetch(url, {
 				method: "GET",
 				headers: { "Content-Type": "application/json" },
+				signal: AbortSignal.timeout(15_000),
 			});
+			if (!response.ok) {
+				break;
+			}
 
 			const data = (await response.json()) as {
 				next: string | null;
-				results: { digest: string; name: string }[];
+				results?: { digest: string; name: string }[];
 			};
-
-			allResults = allResults.concat(data.results);
-			url = data?.next;
+			if (Array.isArray(data.results)) {
+				allResults = allResults.concat(data.results);
+			}
+			url = data?.next ?? null;
 		}
 
 		const currentImageTag = getDokployImageTag();
@@ -484,8 +494,8 @@ export const checkPortInUse = async (
 	serverId?: string,
 ): Promise<{ isInUse: boolean; conflictingContainer?: string }> => {
 	try {
-		// Check if port is in use by a Docker container (excluding active proxy standalone or Swarm task containers)
-		const dockerCommand = `docker ps -a --format '{{.Names}}' | grep -Ev '^/?(${HAPROXY_CONTAINER_NAME}|${LEGACY_TRAEFIK_CONTAINER_NAME})(\\.|$)' | while read name; do docker port "$name" 2>/dev/null | grep -Eq ':${port}([^0-9]|$)' && echo "$name" && break; done || true`;
+		// Check if port is in use by a running Docker container (excluding active proxy standalone or Swarm task containers)
+		const dockerCommand = `docker ps --format '{{.Names}}' | grep -Ev '^/?(${HAPROXY_CONTAINER_NAME}|${LEGACY_TRAEFIK_CONTAINER_NAME})(\\.|$)' | while read name; do docker port "$name" 2>/dev/null | grep -Eq ':${port}([^0-9]|$)' && echo "$name" && break; done || true`;
 		const { stdout: dockerOut } = serverId
 			? await execAsyncRemote(serverId, dockerCommand)
 			: await execAsync(dockerCommand);
@@ -535,6 +545,19 @@ export const writeTraefikSetup = async (input: TraefikOptions) => {
 			LEGACY_TRAEFIK_CONTAINER_NAME,
 			input.serverId,
 		);
+	}
+	if (resourceType === "unknown") {
+		const backupType = await getDockerResourceType(
+			PREVIOUS_PROXY_CONTAINER_NAME,
+			input.serverId,
+		);
+		if (backupType === "standalone") {
+			await restoreBackupTraefik(input.serverId);
+			resourceType = await getDockerResourceType(
+				PROXY_CONTAINER_NAME,
+				input.serverId,
+			);
+		}
 	}
 
 	if (resourceType === "service") {
@@ -596,29 +619,52 @@ type TraefikVersionStatus =
 export const getTraefikOverview = async (serverId?: string) => {
 	const recommendedVersion = getProxyRecommendedVersion();
 
-	// Inspect active proxy container/service (dokploy-haproxy first, falling back to legacy dokploy-traefik).
+	const candidates = Array.from(
+		new Set([
+			PROXY_CONTAINER_NAME,
+			HAPROXY_CONTAINER_NAME,
+			LEGACY_TRAEFIK_CONTAINER_NAME,
+		]),
+	).join(" ");
+	// Inspect active proxy container/service (prefer running candidates first, falling back to stopped ones).
 	const command = `
 if ! docker info >/dev/null 2>&1; then
 	echo "docker-unavailable"
 else
 	found=""
-	for name in ${PROXY_CONTAINER_NAME} ${HAPROXY_CONTAINER_NAME} ${LEGACY_TRAEFIK_CONTAINER_NAME}; do
+	for name in ${candidates}; do
 		if docker service inspect "$name" >/dev/null 2>&1; then
 			task=$(docker service ps "$name" --filter desired-state=running --no-trunc -q | head -n 1)
-			[ -z "$task" ] && task=$(docker service ps "$name" --no-trunc -q | head -n 1)
-			if [ -n "$task" ]; then
+			if [ -n "$task" ] && [ "$(docker inspect "$task" --format '{{.Status.State}}' 2>/dev/null)" = "running" ]; then
 				docker inspect "$task" --format '{{.Spec.ContainerSpec.Image}}|{{.Status.State}}|{{.Status.Timestamp}}'
-			else
-				echo "$(docker service inspect "$name" --format '{{.Spec.TaskTemplate.ContainerSpec.Image}}')|stopped|"
+				found="1"
+				break
 			fi
-			found="1"
-			break
-		elif docker container inspect "$name" >/dev/null 2>&1; then
+		elif [ "$(docker container inspect "$name" --format '{{.State.Running}}' 2>/dev/null)" = "true" ]; then
 			docker container inspect "$name" --format '{{.Config.Image}}|{{.State.Status}}|{{.State.StartedAt}}'
 			found="1"
 			break
 		fi
 	done
+	if [ -z "$found" ]; then
+		for name in ${candidates}; do
+			if docker service inspect "$name" >/dev/null 2>&1; then
+				task=$(docker service ps "$name" --filter desired-state=running --no-trunc -q | head -n 1)
+				[ -z "$task" ] && task=$(docker service ps "$name" --no-trunc -q | head -n 1)
+				if [ -n "$task" ]; then
+					docker inspect "$task" --format '{{.Spec.ContainerSpec.Image}}|{{.Status.State}}|{{.Status.Timestamp}}'
+				else
+					echo "$(docker service inspect "$name" --format '{{.Spec.TaskTemplate.ContainerSpec.Image}}')|stopped|"
+				fi
+				found="1"
+				break
+			elif docker container inspect "$name" >/dev/null 2>&1; then
+				docker container inspect "$name" --format '{{.Config.Image}}|{{.State.Status}}|{{.State.StartedAt}}'
+				found="1"
+				break
+			fi
+		done
+	fi
 	[ -z "$found" ] && echo "missing"
 fi`;
 	const { stdout } = await rejectAfter(
@@ -748,17 +794,27 @@ export const keepTraefikServiceConnected = async () => {
 			});
 			const watchedServices = new Set([
 				PROXY_CONTAINER_NAME,
+				HAPROXY_CONTAINER_NAME,
 				LEGACY_TRAEFIK_CONTAINER_NAME,
 			]);
 			let stopped = false;
 			const restart = () => {
 				if (stopped) return;
 				stopped = true;
-				setTimeout(watch, 5000);
+				if ("destroy" in events && typeof events.destroy === "function") {
+					events.destroy();
+				}
+				const timer = setTimeout(watch, 5000);
+				timer.unref();
 			};
 			let buffer = "";
+			const MAX_EVENT_BUFFER = 1024 * 1024;
 			events.on("data", (chunk: Buffer | string) => {
 				buffer += chunk.toString();
+				if (buffer.length > MAX_EVENT_BUFFER) {
+					buffer = "";
+					return;
+				}
 				const lines = buffer.split("\n");
 				buffer = lines.pop() ?? "";
 				for (const raw of lines) {
@@ -784,7 +840,8 @@ export const keepTraefikServiceConnected = async () => {
 			await reconnect();
 		} catch (error) {
 			console.error("Failed to watch the Traefik service", error);
-			setTimeout(watch, 5000);
+			const timer = setTimeout(watch, 5000);
+			timer.unref();
 		}
 	};
 	await watch();

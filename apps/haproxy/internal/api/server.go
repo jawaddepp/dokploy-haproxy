@@ -3,7 +3,9 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"strings"
@@ -62,6 +64,10 @@ func (s *Server) Handler() http.Handler {
 }
 
 func (s *Server) Start() error {
+	ln, err := net.Listen("tcp", s.addr)
+	if err != nil {
+		return fmt.Errorf("api server listen %s: %w", s.addr, err)
+	}
 	s.srv = &http.Server{
 		Addr:              s.addr,
 		Handler:           s.Handler(),
@@ -71,7 +77,7 @@ func (s *Server) Start() error {
 		IdleTimeout:       60 * time.Second,
 	}
 	go func() {
-		_ = s.srv.ListenAndServe()
+		_ = s.srv.Serve(ln)
 	}()
 	return nil
 }
@@ -284,7 +290,20 @@ func (s *Server) handleHAProxyConfig(w http.ResponseWriter, _ *http.Request) {
 	}
 	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 	w.WriteHeader(http.StatusOK)
-	_, _ = io.WriteString(w, cfg)
+	_, _ = io.WriteString(w, redactGeneratedConfig(cfg))
+}
+
+func redactGeneratedConfig(cfg string) string {
+	lines := strings.Split(cfg, "\n")
+	for i, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, "acl __stealth_magic_path ") {
+			lines[i] = "    acl __stealth_magic_path path -m str -- <REDACTED>"
+		} else if strings.HasPrefix(trimmed, "acl __stealth_valid_cookie ") {
+			lines[i] = "    acl __stealth_valid_cookie req.cook(__dokploy_gate) -m str -- <REDACTED>"
+		}
+	}
+	return strings.Join(lines, "\n")
 }
 
 func (s *Server) handleLanding(w http.ResponseWriter, _ *http.Request) {

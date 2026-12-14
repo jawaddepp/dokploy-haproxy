@@ -465,8 +465,9 @@ export const removeCompose = async (
 
 		if (compose.composeType === "stack") {
 			const command = `
-			docker network disconnect ${compose.appName} dokploy-haproxy 2>/dev/null || true;
-			docker network disconnect ${compose.appName} dokploy-traefik 2>/dev/null || true;
+			for cid in $(docker ps --filter "name=^/?dokploy-haproxy(\\.|$)" -q) $(docker ps --filter "name=^/?dokploy-traefik(\\.|$)" -q); do
+				docker network disconnect ${compose.appName} "$cid" 2>/dev/null || true
+			done;
 			docker stack rm ${compose.appName};
 			rm -rf ${projectPath}`;
 

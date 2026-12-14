@@ -1,5 +1,5 @@
 import { randomInt } from "node:crypto";
-import bcrypt from "bcrypt";
+import { hashPassword } from "../lib/password";
 import { STRONG_PASSWORD_REGEX } from "../utils/password-validation";
 
 const PASSWORD_LENGTH = 16;
@@ -15,6 +15,6 @@ export const generateRandomPassword = async () => {
 		).join("");
 	} while (!STRONG_PASSWORD_REGEX.test(randomPassword));
 
-	const hashedPassword = await bcrypt.hash(randomPassword, 10);
+	const hashedPassword = await hashPassword(randomPassword, 10);
 	return { randomPassword, hashedPassword };
 };

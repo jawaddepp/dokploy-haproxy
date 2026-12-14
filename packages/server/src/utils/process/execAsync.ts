@@ -37,6 +37,7 @@ export const execAsync = async (
 		env?: NodeJS.ProcessEnv;
 		shell?: string;
 		maxBuffer?: number;
+		timeout?: number;
 	},
 ): Promise<{ stdout: string; stderr: string }> => {
 	try {
@@ -180,6 +181,7 @@ export const execAsyncRemote = async (
 	command: string,
 	onData?: (data: string) => void,
 	input?: string,
+	options?: { timeoutMs?: number },
 ): Promise<{ stdout: string; stderr: string }> => {
 	if (!serverId) return { stdout: "", stderr: "" };
 	const server = await findServerById(serverId);
@@ -189,19 +191,53 @@ export const execAsyncRemote = async (
 	let stderr = "";
 	return new Promise((resolve, reject) => {
 		const conn = new Client();
+		let settled = false;
+		let timer: ReturnType<typeof setTimeout> | undefined;
 
-		sleep(1000);
+		const finish = (fn: () => void) => {
+			if (settled) return;
+			settled = true;
+			if (timer) clearTimeout(timer);
+			fn();
+		};
+
+		if (options?.timeoutMs && options.timeoutMs > 0) {
+			timer = setTimeout(() => {
+				finish(() => {
+					conn.destroy();
+					reject(
+						new ExecError(
+							`Remote command timed out after ${options.timeoutMs} ms`,
+							{
+								command,
+								stdout,
+								stderr,
+								serverId,
+							},
+						),
+					);
+				});
+			}, options.timeoutMs);
+			timer.unref();
+		}
+
 		conn
 			.once("ready", () => {
 				conn.exec(command, (err, stream) => {
 					if (err) {
+						conn.end();
 						onData?.(err.message);
-						reject(
-							new ExecError(`Remote command execution failed: ${err.message}`, {
-								command,
-								serverId,
-								originalError: err,
-							}),
+						finish(() =>
+							reject(
+								new ExecError(
+									`Remote command execution failed: ${err.message}`,
+									{
+										command,
+										serverId,
+										originalError: err,
+									},
+								),
+							),
 						);
 						return;
 					}
@@ -209,18 +245,20 @@ export const execAsyncRemote = async (
 						.on("close", (code: number, _signal: string) => {
 							conn.end();
 							if (code === 0) {
-								resolve({ stdout, stderr });
+								finish(() => resolve({ stdout, stderr }));
 							} else {
-								reject(
-									new ExecError(
-										`Remote command failed with exit code ${code}`,
-										{
-											command,
-											stdout,
-											stderr,
-											exitCode: code,
-											serverId,
-										},
+								finish(() =>
+									reject(
+										new ExecError(
+											`Remote command failed with exit code ${code}`,
+											{
+												command,
+												stdout,
+												stderr,
+												exitCode: code,
+												serverId,
+											},
+										),
 									),
 								);
 							}
@@ -236,7 +274,7 @@ export const execAsyncRemote = async (
 					if (input !== undefined) {
 						stream.on("error", (error: Error) => {
 							conn.end();
-							reject(error);
+							finish(() => reject(error));
 						});
 						stream.end(input);
 					}
@@ -259,36 +297,51 @@ export const execAsyncRemote = async (
 						"  • Try generating a new SSH key in Dokploy and add only the public key to the server, then try again.",
 						"  • Make sure to follow the instructions on the Setup Server Button on the SSH Keys tab and then click on deployments tab and check the logs for more details.",
 					].join("\n");
-					const errorMsg = `Authentication failed: Invalid SSH private key. ❌ Error: ${err.message} ${err.level}`;
 					onData?.(friendlyMessage);
-					reject(
-						new ExecError(
-							`Authentication failed: Invalid SSH private key. ${friendlyMessage}`,
-							{
-								command,
-								serverId,
-								originalError: err,
-							},
+					finish(() =>
+						reject(
+							new ExecError(
+								`Authentication failed: Invalid SSH private key. ${friendlyMessage}`,
+								{
+									command,
+									serverId,
+									originalError: err,
+								},
+							),
 						),
 					);
 				} else {
 					const errorMsg = `SSH connection error: ${err.message}`;
 					onData?.(errorMsg);
-					reject(
-						new ExecError(errorMsg, {
-							command,
-							serverId,
-							originalError: err,
-						}),
+					finish(() =>
+						reject(
+							new ExecError(errorMsg, {
+								command,
+								serverId,
+								originalError: err,
+							}),
+						),
 					);
 				}
+			})
+			.on("close", () => {
+				finish(() =>
+					reject(
+						new ExecError("SSH connection closed unexpectedly", {
+							command,
+							stdout,
+							stderr,
+							serverId,
+						}),
+					),
+				);
 			})
 			.connect({
 				host: server.ipAddress,
 				port: server.port,
 				username: server.username,
 				privateKey: server.sshKey?.privateKey,
-				timeout: 99999,
+				readyTimeout: 30_000,
 				...sshKeepalive,
 			});
 	});
@@ -304,43 +357,69 @@ export const writeFileRemote = async (
 
 	return new Promise((resolve, reject) => {
 		const conn = new Client();
+		let settled = false;
+		const finish = (fn: () => void) => {
+			if (settled) return;
+			settled = true;
+			fn();
+		};
 		conn
 			.once("ready", () => {
 				conn.sftp((err, sftp) => {
 					if (err) {
 						conn.end();
-						reject(
-							new WriteFileRemoteError(`SFTP session failed: ${err.message}`, {
-								remotePath,
-								serverId,
-								originalError: err,
-							}),
+						finish(() =>
+							reject(
+								new WriteFileRemoteError(
+									`SFTP session failed: ${err.message}`,
+									{
+										remotePath,
+										serverId,
+										originalError: err,
+									},
+								),
+							),
 						);
 						return;
 					}
 					sftp.writeFile(remotePath, content, (writeErr) => {
 						conn.end();
 						if (writeErr) {
-							reject(
-								new WriteFileRemoteError(
-									`Failed to write remote file ${remotePath}: ${writeErr.message}`,
-									{ remotePath, serverId, originalError: writeErr },
+							finish(() =>
+								reject(
+									new WriteFileRemoteError(
+										`Failed to write remote file ${remotePath}: ${writeErr.message}`,
+										{ remotePath, serverId, originalError: writeErr },
+									),
 								),
 							);
 							return;
 						}
-						resolve();
+						finish(() => resolve());
 					});
 				});
 			})
 			.on("error", (err) => {
 				conn.end();
-				reject(
-					new WriteFileRemoteError(`SSH connection error: ${err.message}`, {
-						remotePath,
-						serverId,
-						originalError: err,
-					}),
+				finish(() =>
+					reject(
+						new WriteFileRemoteError(`SSH connection error: ${err.message}`, {
+							remotePath,
+							serverId,
+							originalError: err,
+						}),
+					),
+				);
+			})
+			.on("close", () => {
+				finish(() =>
+					reject(
+						new WriteFileRemoteError("SSH connection closed unexpectedly", {
+							remotePath,
+							serverId,
+							originalError: new Error("SSH connection closed unexpectedly"),
+						}),
+					),
 				);
 			})
 			.connect({
@@ -348,7 +427,7 @@ export const writeFileRemote = async (
 				port: server.port,
 				username: server.username,
 				privateKey: server.sshKey?.privateKey,
-				timeout: 99999,
+				readyTimeout: 30_000,
 				...sshKeepalive,
 			});
 	});

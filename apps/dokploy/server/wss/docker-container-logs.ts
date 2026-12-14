@@ -1,9 +1,9 @@
 import type http from "node:http";
 import { findServerById, IS_CLOUD, validateRequest } from "@dokploy/server";
-import { spawn } from "node-pty";
 import { Client } from "ssh2";
 import { WebSocketServer } from "ws";
 import { canAccessDockerOverWss } from "./authorize";
+import { spawnPty } from "./bun-pty";
 import { containerBelongsToService } from "./container-ownership";
 import { hasPlanOverWss, isSignInBlockedOverWss } from "./plan";
 import {
@@ -24,7 +24,15 @@ export const setupDockerContainerLogsWebSocketServer = (
 	});
 
 	server.on("upgrade", (req, socket, head) => {
-		const { pathname } = new URL(req.url || "", `http://${req.headers.host}`);
+		let pathname: string;
+		try {
+			pathname = new URL(
+				req.url || "",
+				`http://${req.headers.host || "localhost"}`,
+			).pathname;
+		} catch {
+			return;
+		}
 
 		if (pathname === "/_next/webpack-hmr") {
 			return;
@@ -199,17 +207,24 @@ export const setupDockerContainerLogsWebSocketServer = (
 				const command = search
 					? `${baseCommand} 2>&1 | grep -iF '${search}'`
 					: baseCommand;
-				const ptyProcess = spawn(shell, ["-c", command], {
+				const ptyProcess = spawnPty(shell, ["-c", command], {
 					name: "xterm-256color",
 					cwd: process.env.HOME,
 					env: process.env,
-					encoding: "utf8",
 					cols: 80,
 					rows: 30,
 				});
 
 				ptyProcess.onData((data) => {
-					ws.send(data);
+					if (ws.readyState === ws.OPEN) {
+						ws.send(data);
+					}
+				});
+				ptyProcess.onExit(() => {
+					clearInterval(pingInterval);
+					if (ws.readyState === ws.OPEN) {
+						ws.close();
+					}
 				});
 				stopLogs = () => {
 					clearInterval(pingInterval);

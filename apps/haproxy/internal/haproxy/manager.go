@@ -19,9 +19,12 @@ import (
 )
 
 type Manager struct {
+	applyMu      sync.Mutex
 	mu           sync.Mutex
 	binaryPath   string
 	configPath   string
+	mapsDir      string
+	serverState  string
 	adminSock    string
 	masterSock   string
 	extraEnv     []string
@@ -32,15 +35,17 @@ type Manager struct {
 	lastError    string
 	startedAt    time.Time
 	version      string
-	exitedCh     chan error
+	exitedCh     chan struct{}
 }
 
 type ManagerOptions struct {
-	BinaryPath string
-	ConfigPath string
-	AdminSock  string
-	MasterSock string
-	ExtraEnv   []string
+	BinaryPath  string
+	ConfigPath  string
+	MapsDir     string
+	ServerState string
+	AdminSock   string
+	MasterSock  string
+	ExtraEnv    []string
 }
 
 type StatusSnapshot struct {
@@ -62,6 +67,12 @@ func NewManager(opts ManagerOptions) *Manager {
 	if opts.ConfigPath == "" {
 		opts.ConfigPath = "/var/lib/dokploy-haproxy/haproxy.cfg"
 	}
+	if opts.MapsDir == "" {
+		opts.MapsDir = "/var/lib/dokploy-haproxy/maps"
+	}
+	if opts.ServerState == "" {
+		opts.ServerState = "/var/run/haproxy/server-state"
+	}
 	if opts.AdminSock == "" {
 		opts.AdminSock = "/var/run/haproxy/admin.sock"
 	}
@@ -69,19 +80,23 @@ func NewManager(opts ManagerOptions) *Manager {
 		opts.MasterSock = "/var/run/haproxy/master.sock"
 	}
 	m := &Manager{
-		binaryPath: opts.BinaryPath,
-		configPath: opts.ConfigPath,
-		adminSock:  opts.AdminSock,
-		masterSock: opts.MasterSock,
-		extraEnv:   append([]string(nil), opts.ExtraEnv...),
-		startedAt:  time.Now().UTC(),
+		binaryPath:  opts.BinaryPath,
+		configPath:  opts.ConfigPath,
+		mapsDir:     opts.MapsDir,
+		serverState: opts.ServerState,
+		adminSock:   opts.AdminSock,
+		masterSock:  opts.MasterSock,
+		extraEnv:    append([]string(nil), opts.ExtraEnv...),
+		startedAt:   time.Now().UTC(),
 	}
 	m.version = m.detectVersion()
 	return m
 }
 
 func (m *Manager) detectVersion() string {
-	out, err := exec.Command(m.binaryPath, "-v").CombinedOutput()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, m.binaryPath, "-v").CombinedOutput()
 	if err != nil {
 		return "unknown"
 	}
@@ -106,7 +121,9 @@ func (m *Manager) Validate(cfgContent string) error {
 	}
 	defer os.Remove(candidate)
 
-	cmd := exec.Command(m.binaryPath, "-c", "-f", candidate)
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, m.binaryPath, "-c", "-f", candidate)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		return fmt.Errorf("haproxy config validation failed: %s", strings.TrimSpace(string(out)))
@@ -114,80 +131,134 @@ func (m *Manager) Validate(cfgContent string) error {
 	return nil
 }
 
-// Apply writes any O(1) routing map files, validates the candidate config, atomically swaps haproxy.cfg,
-// and either starts HAProxy or triggers a hitless Master-Worker reload via SIGUSR2.
+// Apply stages O(1) routing map files, validates the candidate config outside m.mu, atomically swaps
+// maps + haproxy.cfg, dumps server-state for zero-delay reloads, and starts or reloads via SIGUSR2.
 func (m *Manager) Apply(cfgContent, hash string, maps map[string]string) (reloaded bool, err error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
+	m.applyMu.Lock()
+	defer m.applyMu.Unlock()
 
-	if m.cmd != nil && m.lastHash == hash {
+	m.mu.Lock()
+	unchanged := m.cmd != nil && m.lastHash == hash
+	m.mu.Unlock()
+	if unchanged {
 		return false, nil
 	}
 
 	if err := os.MkdirAll(filepath.Dir(m.configPath), 0o755); err != nil {
-		m.lastError = err.Error()
+		m.setLastError(err.Error())
 		return false, err
 	}
 	if err := os.MkdirAll(filepath.Dir(m.adminSock), 0o755); err != nil {
-		m.lastError = err.Error()
+		m.setLastError(err.Error())
 		return false, err
 	}
+	if m.mapsDir != "" {
+		_ = os.MkdirAll(m.mapsDir, 0o755)
+	}
+	if m.serverState != "" {
+		if _, err := os.Stat(m.serverState); os.IsNotExist(err) {
+			_ = os.WriteFile(m.serverState, []byte("1\n"), 0o600)
+		}
+	}
 
-	// Atomically write all O(1) HAProxy host-routing map files before validating with `haproxy -c`.
+	// Stage map files in a temp directory first so failed `haproxy -c` NEVER corrupts live maps.
 	activeMaps := make(map[string]bool, len(maps))
 	mapDirs := make(map[string]bool)
+	if m.mapsDir != "" {
+		mapDirs[filepath.Clean(m.mapsDir)] = true
+	}
+	stageDir, err := os.MkdirTemp(filepath.Dir(m.configPath), ".maps-stage-*")
+	if err != nil {
+		m.setLastError(err.Error())
+		return false, fmt.Errorf("create stage dir: %w", err)
+	}
+	defer os.RemoveAll(stageDir)
+
+	validateCfg := cfgContent
 	for mapPath, content := range maps {
-		dir := filepath.Dir(mapPath)
+		cleanMap := filepath.Clean(mapPath)
+		dir := filepath.Dir(cleanMap)
 		mapDirs[dir] = true
-		activeMaps[filepath.Clean(mapPath)] = true
-		if err := os.MkdirAll(dir, 0o755); err != nil {
-			m.lastError = err.Error()
-			return false, fmt.Errorf("mkdir map dir %s: %w", dir, err)
+		activeMaps[cleanMap] = true
+		stagedPath := filepath.Join(stageDir, filepath.Base(cleanMap))
+		if err := os.WriteFile(stagedPath, []byte(content), 0o644); err != nil {
+			m.setLastError(err.Error())
+			return false, fmt.Errorf("stage map %s: %w", cleanMap, err)
 		}
-		tmpMap := mapPath + ".tmp"
-		if err := os.WriteFile(tmpMap, []byte(content), 0o644); err != nil {
-			m.lastError = err.Error()
-			return false, fmt.Errorf("write map %s: %w", mapPath, err)
-		}
-		if err := os.Rename(tmpMap, mapPath); err != nil {
-			_ = os.Remove(tmpMap)
-			m.lastError = err.Error()
-			return false, fmt.Errorf("rename map %s: %w", mapPath, err)
-		}
+		validateCfg = strings.ReplaceAll(validateCfg, mapPath, stagedPath)
 	}
 
 	candidate := m.configPath + ".candidate"
-	if err := os.WriteFile(candidate, []byte(cfgContent), 0o600); err != nil {
-		m.lastError = err.Error()
+	if err := os.WriteFile(candidate, []byte(validateCfg), 0o600); err != nil {
+		m.setLastError(err.Error())
 		return false, fmt.Errorf("write candidate: %w", err)
 	}
 
-	valCmd := exec.Command(m.binaryPath, "-c", "-f", candidate)
-	if out, valErr := valCmd.CombinedOutput(); valErr != nil {
+	valCtx, valCancel := context.WithTimeout(context.Background(), 15*time.Second)
+	valCmd := exec.CommandContext(valCtx, m.binaryPath, "-c", "-f", candidate)
+	out, valErr := valCmd.CombinedOutput()
+	valCancel()
+	if valErr != nil {
 		_ = os.Remove(candidate)
 		msg := strings.TrimSpace(string(out))
-		m.lastError = msg
+		if msg == "" {
+			msg = valErr.Error()
+		}
+		m.setLastError(msg)
 		return false, fmt.Errorf("haproxy -c failed: %s", msg)
 	}
 
+	// Validation succeeded: promote staged map files atomically and write final config referencing live map paths.
+	for mapPath, content := range maps {
+		cleanMap := filepath.Clean(mapPath)
+		dir := filepath.Dir(cleanMap)
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			_ = os.Remove(candidate)
+			m.setLastError(err.Error())
+			return false, fmt.Errorf("mkdir map dir %s: %w", dir, err)
+		}
+		tmpMap := cleanMap + ".tmp"
+		if err := os.WriteFile(tmpMap, []byte(content), 0o644); err != nil {
+			_ = os.Remove(candidate)
+			m.setLastError(err.Error())
+			return false, fmt.Errorf("write map %s: %w", cleanMap, err)
+		}
+		if err := os.Rename(tmpMap, cleanMap); err != nil {
+			_ = os.Remove(tmpMap)
+			_ = os.Remove(candidate)
+			m.setLastError(err.Error())
+			return false, fmt.Errorf("rename map %s: %w", cleanMap, err)
+		}
+	}
+
+	if err := os.WriteFile(candidate, []byte(cfgContent), 0o600); err != nil {
+		_ = os.Remove(candidate)
+		m.setLastError(err.Error())
+		return false, fmt.Errorf("write final config: %w", err)
+	}
 	if err := os.Rename(candidate, m.configPath); err != nil {
 		_ = os.Remove(candidate)
-		m.lastError = err.Error()
+		m.setLastError(err.Error())
 		return false, fmt.Errorf("atomic rename config: %w", err)
 	}
 
+	// Snapshot active server IPs before SIGUSR2 so `init-addr last,none` keeps IPs with zero DNS stall.
+	m.dumpServerState()
+
+	m.mu.Lock()
 	if m.cmd == nil {
 		if err := m.startLocked(); err != nil {
 			m.lastError = err.Error()
+			m.mu.Unlock()
 			return false, err
 		}
 	} else {
 		// Hitless Master-Worker reload: HAProxy transfers listening FDs seamlessly via expose-fd listeners.
 		if err := m.cmd.Process.Signal(syscall.SIGUSR2); err != nil {
-			// Process may have died unexpectedly — restart cleanly
 			log.Printf("[haproxy] SIGUSR2 failed (%v), restarting master process", err)
 			if startErr := m.startLocked(); startErr != nil {
 				m.lastError = startErr.Error()
+				m.mu.Unlock()
 				return false, startErr
 			}
 		}
@@ -197,8 +268,9 @@ func (m *Manager) Apply(cfgContent, hash string, maps map[string]string) (reload
 	m.reloadCount++
 	m.lastReloadAt = time.Now().UTC()
 	m.lastError = ""
+	m.mu.Unlock()
 
-	// Clean up stale .map files after HAProxy has loaded the new config
+	// Clean up stale .map files after HAProxy has loaded the new config (even when len(maps) == 0).
 	for dir := range mapDirs {
 		if entries, readErr := os.ReadDir(dir); readErr == nil {
 			for _, e := range entries {
@@ -212,6 +284,34 @@ func (m *Manager) Apply(cfgContent, hash string, maps map[string]string) (reload
 		}
 	}
 	return true, nil
+}
+
+func (m *Manager) setLastError(msg string) {
+	m.mu.Lock()
+	m.lastError = msg
+	m.mu.Unlock()
+}
+
+func (m *Manager) dumpServerState() {
+	if m.serverState == "" {
+		return
+	}
+	m.mu.Lock()
+	running := m.cmd != nil
+	m.mu.Unlock()
+	if !running {
+		return
+	}
+	out, err := m.RuntimeCommand("show servers state")
+	if err != nil || strings.TrimSpace(out) == "" {
+		return
+	}
+	tmp := m.serverState + ".tmp"
+	if err := os.WriteFile(tmp, []byte(out), 0o600); err == nil {
+		_ = os.Rename(tmp, m.serverState)
+	} else {
+		_ = os.Remove(tmp)
+	}
 }
 
 // ForceReload sends SIGUSR2 to HAProxy master (used when external cert files change and Runtime API push fails).
@@ -232,6 +332,7 @@ func (m *Manager) ForceReload() error {
 func (m *Manager) startLocked() error {
 	_ = os.MkdirAll(filepath.Dir(m.masterSock), 0o755)
 	_ = os.Remove(m.masterSock)
+	_ = os.Remove(m.adminSock)
 	cmd := exec.Command(
 		m.binaryPath,
 		"-W",
@@ -256,26 +357,30 @@ func (m *Manager) startLocked() error {
 		return fmt.Errorf("start haproxy: %w", err)
 	}
 
-	exited := make(chan error, 1)
+	// Use a closed-channel broadcast strictly AFTER m.cmd = nil so both Supervise() and Stop()
+	// wake reliably without racing or deadlocking.
+	exited := make(chan struct{})
+	startErrCh := make(chan error, 1)
 	m.cmd = cmd
 	m.exitedCh = exited
 	m.startedAt = time.Now().UTC()
 
-	go func(c *exec.Cmd, ch chan error) {
+	go func(c *exec.Cmd, done chan struct{}, errCh chan error) {
 		err := c.Wait()
-		ch <- err
+		errCh <- err
 		m.mu.Lock()
 		if m.cmd == c {
 			m.cmd = nil
 		}
 		m.mu.Unlock()
-	}(cmd, exited)
+		close(done)
+	}(cmd, exited, startErrCh)
 
 	// Wait briefly to verify HAProxy stayed up and created its admin socket.
 	deadline := time.Now().Add(3 * time.Second)
 	for time.Now().Before(deadline) {
 		select {
-		case err := <-exited:
+		case err := <-startErrCh:
 			m.cmd = nil
 			return fmt.Errorf("haproxy exited immediately: %w", err)
 		default:
@@ -375,7 +480,7 @@ func (m *Manager) RuntimeCommand(cmd string) (string, error) {
 		return "", err
 	}
 	var buf bytes.Buffer
-	_, err = io.Copy(&buf, conn)
+	_, err = io.Copy(&buf, io.LimitReader(conn, 8*1024*1024))
 	if err != nil {
 		return "", err
 	}

@@ -44,7 +44,14 @@ export const createStartBridge = (handler: FetchHandler) => {
 
 		res.writeHead(response.status, outHeaders);
 		if (response.body) {
-			Readable.fromWeb(response.body as never).pipe(res);
+			const stream = Readable.fromWeb(response.body as never);
+			res.once("close", () => {
+				if (!stream.destroyed) stream.destroy();
+			});
+			stream.on("error", () => {
+				if (!res.destroyed) res.destroy();
+			});
+			stream.pipe(res);
 		} else {
 			res.end();
 		}

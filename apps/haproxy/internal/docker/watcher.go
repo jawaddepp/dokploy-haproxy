@@ -59,7 +59,7 @@ func NewWatcher(opts Options) *Watcher {
 	}
 
 	dial := func(ctx context.Context, _, _ string) (net.Conn, error) {
-		var d net.Dialer
+		d := net.Dialer{Timeout: 5 * time.Second}
 		return d.DialContext(ctx, "unix", sock)
 	}
 
@@ -71,11 +71,19 @@ func NewWatcher(opts Options) *Watcher {
 		enableSwarm:      opts.EnableSwarm,
 		defaultRule:      opts.DefaultRule,
 		client: &http.Client{
-			Timeout:   10 * time.Second,
-			Transport: &http.Transport{DialContext: dial},
+			Timeout: 10 * time.Second,
+			Transport: &http.Transport{
+				DialContext:         dial,
+				IdleConnTimeout:     30 * time.Second,
+				MaxIdleConnsPerHost: 4,
+			},
 		},
 		streamClient: &http.Client{
-			Transport: &http.Transport{DialContext: dial},
+			Transport: &http.Transport{
+				DialContext:           dial,
+				ResponseHeaderTimeout: 10 * time.Second,
+				IdleConnTimeout:       30 * time.Second,
+			},
 		},
 	}
 }
@@ -128,25 +136,31 @@ func (w *Watcher) Watch(ctx context.Context, onChange func()) {
 	endpoint := "http://docker/events?filters=" + filters
 	backoff := time.Second
 
+	firstConnect := true
 	for {
 		if ctx.Err() != nil {
 			return
 		}
-		err := w.streamEvents(ctx, endpoint, onChange)
+		started := time.Now()
+		_ = w.streamEvents(ctx, endpoint, onChange)
 		if ctx.Err() != nil {
 			return
 		}
-		if err != nil {
-			select {
-			case <-ctx.Done():
-				return
-			case <-time.After(backoff):
-				if backoff < 15*time.Second {
-					backoff *= 2
-				}
-			}
-		} else {
+		if time.Since(started) > 30*time.Second {
 			backoff = time.Second
+		}
+		if !firstConnect {
+			// Reconcile once after reconnecting in case events were missed while disconnected.
+			onChange()
+		}
+		firstConnect = false
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(backoff):
+			if backoff < 15*time.Second {
+				backoff *= 2
+			}
 		}
 	}
 }
@@ -290,13 +304,16 @@ func (w *Watcher) listContainers(ctx context.Context) ([]dockerContainer, error)
 	if err != nil {
 		return nil, err
 	}
-	defer resp.Body.Close()
+	defer func() {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		_ = resp.Body.Close()
+	}()
 	if resp.StatusCode != http.StatusOK {
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
 		return nil, fmt.Errorf("status %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
 	}
 	var list []dockerContainer
-	if err := json.NewDecoder(resp.Body).Decode(&list); err != nil {
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 16<<20)).Decode(&list); err != nil {
 		return nil, err
 	}
 	return list, nil
@@ -311,12 +328,15 @@ func (w *Watcher) listSwarmServices(ctx context.Context) ([]swarmService, error)
 	if err != nil {
 		return nil, err
 	}
-	defer resp.Body.Close()
+	defer func() {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		_ = resp.Body.Close()
+	}()
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("swarm unavailable (status %d)", resp.StatusCode)
 	}
 	var list []swarmService
-	if err := json.NewDecoder(resp.Body).Decode(&list); err != nil {
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 16<<20)).Decode(&list); err != nil {
 		return nil, err
 	}
 	return list, nil
@@ -341,12 +361,15 @@ func (w *Watcher) listInternalNetworks(ctx context.Context) (map[string]bool, er
 	if err != nil {
 		return nil, err
 	}
-	defer resp.Body.Close()
+	defer func() {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		_ = resp.Body.Close()
+	}()
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("status %d", resp.StatusCode)
 	}
 	var nets []dockerNetwork
-	if err := json.NewDecoder(resp.Body).Decode(&nets); err != nil {
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 16<<20)).Decode(&nets); err != nil {
 		return nil, err
 	}
 	out := make(map[string]bool)

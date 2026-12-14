@@ -1,9 +1,9 @@
 import type http from "node:http";
 import { findServerById, IS_CLOUD, validateRequest } from "@dokploy/server";
-import { spawn } from "node-pty";
 import { Client } from "ssh2";
 import { WebSocketServer } from "ws";
 import { canAccessDockerOverWss } from "./authorize";
+import { spawnPty } from "./bun-pty";
 import { containerBelongsToService } from "./container-ownership";
 import { hasPlanOverWss, isSignInBlockedOverWss } from "./plan";
 import {
@@ -23,7 +23,15 @@ export const setupDockerContainerTerminalWebSocketServer = (
 	});
 
 	server.on("upgrade", (req, socket, head) => {
-		const { pathname } = new URL(req.url || "", `http://${req.headers.host}`);
+		let pathname: string;
+		try {
+			pathname = new URL(
+				req.url || "",
+				`http://${req.headers.host || "localhost"}`,
+			).pathname;
+		} catch {
+			return;
+		}
 
 		if (pathname === "/_next/webpack-hmr") {
 			return;
@@ -190,20 +198,24 @@ export const setupDockerContainerTerminalWebSocketServer = (
 					ws.close();
 					return;
 				}
-				const ptyProcess = spawn(
+				const ptyProcess = spawnPty(
 					"docker",
 					["exec", "-it", "-w", "/", containerId, shell],
 					{ cols, rows },
 				);
 
 				ptyProcess.onData((data) => {
-					ws.send(data);
+					if (ws.readyState === ws.OPEN) {
+						ws.send(data);
+					}
 				});
 				ptyProcess.onExit(({ exitCode }) => {
-					ws.send(`\nContainer closed with code: ${exitCode}\n`);
-					ws.close();
+					if (ws.readyState === ws.OPEN) {
+						ws.send(`\nContainer closed with code: ${exitCode}\n`);
+						ws.close();
+					}
 				});
-				ws.on("close", () => {
+				ws.once("close", () => {
 					ptyProcess.kill();
 				});
 				ws.on("message", (message) => {

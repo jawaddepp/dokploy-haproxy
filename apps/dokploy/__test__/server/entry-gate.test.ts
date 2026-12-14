@@ -229,9 +229,12 @@ describe("Stealth Entry Path Gate", () => {
 		);
 		expect(downstreamUpgrade).not.toHaveBeenCalled();
 		expect(written.join("")).toContain("HTTP/1.1 404 Not Found");
-		expect(fakeSocket.destroyed).toBe(true);
+		expect(fakeSocket.writableEnded || fakeSocket.destroyed).toBe(true);
 
-		// Valid cookie allows upgrade to reach downstream listener
+		// Calling installEntryGateOnUpgrade again must be idempotent (no double-wrap).
+		installEntryGateOnUpgrade(server, gate);
+
+		// Valid cookie (even alongside a decoy duplicate cookie) allows upgrade to reach downstream listener
 		const validSocket = new Duplex({
 			read() {},
 			write(_c, _e, cb) {
@@ -242,7 +245,7 @@ describe("Stealth Entry Path Gate", () => {
 			"upgrade",
 			{
 				headers: {
-					cookie: `${ENTRY_GATE_COOKIE_NAME}=${gate.cookieValue}`,
+					cookie: `${ENTRY_GATE_COOKIE_NAME}=stale; ${ENTRY_GATE_COOKIE_NAME}=${gate.cookieValue}`,
 				},
 			} as http.IncomingMessage,
 			validSocket,

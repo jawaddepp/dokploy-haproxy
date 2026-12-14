@@ -212,9 +212,10 @@ func TestSecurityPerformanceAndEdgeCases(t *testing.T) {
 		t.Fatalf("unused basicAuth middleware must NOT load Lua runtime")
 	}
 	mustContain := []string{
-		"hard-stop-after 30s",
+		"hard-stop-after 5m",
 		"maxconn 20000",
-		"http-reuse aggressive",
+		"http-reuse safe",
+		"retry-on conn-failure",
 		"option prefer-last-server",
 		"option splice-auto",
 		"compression algo gzip",
@@ -375,7 +376,8 @@ func TestDeepHardeningCompatAndDisjointHoisting(t *testing.T) {
 	}
 	for _, good := range []string{
 		"tune.maxrewrite 4096",
-		"http-reuse aggressive",
+		"http-reuse safe",
+		"retry-on conn-failure",
 		"option prefer-last-server",
 		"timeout server 90s",
 	} {
@@ -544,6 +546,10 @@ func TestStealthGhostMode(t *testing.T) {
 	for _, needle := range []string{
 		"strict-sni alpn h2,http/1.1",
 		"strict-sni alpn h3 quic-cc-algo bbr",
+		"option http-ignore-probes",
+		"errorfile 400 /dev/null",
+		"errorfile 408 /dev/null",
+		"http-response silent-drop unless { status 200 }",
 		"backend be_default_404\n    http-request silent-drop",
 		"acl __stealth_magic_path path -m str -- /MagicSecretPath2026 /MagicSecretPath2026/",
 		"acl __stealth_magic_method method GET HEAD",

@@ -8,10 +8,11 @@ import {
 	user,
 } from "@dokploy/server/db/schema";
 import { TRPCError } from "@trpc/server";
-import * as bcrypt from "bcrypt";
 import { and, desc, eq, gt, sql } from "drizzle-orm";
 import { IS_CLOUD } from "../constants";
 import { auth } from "../lib/auth";
+import { hashPassword } from "../lib/password";
+import { invalidateTrustedOriginsCache } from "./admin";
 
 export type User = typeof user.$inferSelect;
 
@@ -463,10 +464,11 @@ export const createOrganizationUserWithCredentials = async ({
 			});
 		}
 
+		const hashedPassword = await hashPassword(password, 10);
 		await tx.insert(account).values({
 			userId: createdUser.id,
 			providerId: "credential",
-			password: bcrypt.hashSync(password, 10),
+			password: hashedPassword,
 			createdAt: now,
 			updatedAt: now,
 		});
@@ -539,6 +541,10 @@ export const updateUser = async (userId: string, userData: Partial<User>) => {
 		.where(eq(user.id, userId))
 		.returning()
 		.then((res) => res[0]);
+
+	if (userData.trustedOrigins !== undefined) {
+		invalidateTrustedOriginsCache();
+	}
 
 	return userResult;
 };

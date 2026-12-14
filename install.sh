@@ -81,6 +81,27 @@ normalize_and_validate_entry_path() {
     printf '%s' "$cleaned"
 }
 
+is_valid_ip() {
+    val="$1"
+    if [ -z "$val" ]; then
+        return 1
+    fi
+    # Strict IPv4 validation (four 0..255 octets)
+    if printf '%s\n' "$val" | awk -F. 'NF==4 { for(i=1;i<=4;i++){ if($i !~ /^[0-9]+$/ || $i+0 < 0 || $i+0 > 255) exit 1 } exit 0 } { exit 1 }'; then
+        return 0
+    fi
+    # Basic IPv6 literal validation (hex digits and colons only, at least 2 colons)
+    case "$val" in
+        *:*:*)
+            case "$val" in
+                *[!0-9a-fA-F:]*) return 1 ;;
+                *) return 0 ;;
+            esac
+            ;;
+    esac
+    return 1
+}
+
 detect_private_ip() {
     ip_addr=""
     if command_exists ip; then
@@ -89,21 +110,39 @@ detect_private_ip() {
     if [ -z "$ip_addr" ] && command_exists hostname; then
         ip_addr="$(hostname -I 2>/dev/null | awk '{print $1}' || true)"
     fi
-    printf '%s' "$ip_addr"
+    if is_valid_ip "$ip_addr"; then
+        printf '%s' "$ip_addr"
+    else
+        printf '%s' ""
+    fi
 }
 
 detect_public_ip() {
     pub=""
     for url in "https://ifconfig.io" "https://icanhazip.com" "https://api.ipify.org"; do
         pub="$(curl -4 -fsS --max-time 5 "$url" 2>/dev/null | tr -d ' \r\n' || true)"
-        case "$pub" in
-            *[0-9].*[0-9].*[0-9].*[0-9])
-                printf '%s' "$pub"
-                return 0
-                ;;
-        esac
+        if is_valid_ip "$pub"; then
+            printf '%s' "$pub"
+            return 0
+        fi
     done
     printf '%s' ""
+}
+
+enable_tcp_bbr() {
+    if ! command_exists sysctl; then
+        return 0
+    fi
+    if sysctl -n net.ipv4.tcp_available_congestion_control 2>/dev/null | grep -qw bbr || modprobe tcp_bbr 2>/dev/null; then
+        cat > /etc/sysctl.d/99-dokploy-haproxy.conf <<'EOF'
+net.core.default_qdisc = fq
+net.ipv4.tcp_congestion_control = bbr
+net.core.somaxconn = 65535
+net.ipv4.tcp_fastopen = 3
+EOF
+        sysctl --system >/dev/null 2>&1 || true
+        ok "Enabled Linux TCP BBR + fq qdisc + TCP Fast Open."
+    fi
 }
 
 check_port_conflict() {
@@ -205,13 +244,14 @@ main() {
     PRIVATE_IP="$(detect_private_ip)"
     PUBLIC_IP="$(detect_public_ip)"
     ADVERTISE_ADDR="${ADVERTISE_ADDR:-${PRIVATE_IP:-${PUBLIC_IP}}}"
-    if [ -z "$ADVERTISE_ADDR" ]; then
-        fail "Could not detect server IP. Re-run with ADVERTISE_ADDR=<your-server-ip>."
+    if ! is_valid_ip "$ADVERTISE_ADDR"; then
+        fail "Could not detect a valid server IP ('${ADVERTISE_ADDR}'). Re-run with ADVERTISE_ADDR=<your-server-ip>."
     fi
-    if [ -z "$PUBLIC_IP" ]; then
+    if ! is_valid_ip "$PUBLIC_IP"; then
         PUBLIC_IP="$ADVERTISE_ADDR"
     fi
 
+    enable_tcp_bbr
     log "Server IP detected: public=${PUBLIC_IP} advertise=${ADVERTISE_ADDR}"
 
     # 1. Initialize Docker Swarm & overlay network
@@ -316,9 +356,20 @@ with open(p, "w") as f:
         log "Updating dokploy_entry_path secret..."
         if docker service inspect dokploy >/dev/null 2>&1; then
             docker service rm dokploy >/dev/null 2>&1 || true
-            sleep 2
         fi
-        docker secret rm dokploy_entry_path >/dev/null 2>&1 || true
+        rm_ok=0
+        r=0
+        while [ "$r" -lt 15 ]; do
+            if docker secret rm dokploy_entry_path >/dev/null 2>&1; then
+                rm_ok=1
+                break
+            fi
+            r=$((r + 1))
+            sleep 1
+        done
+        if [ "$rm_ok" -ne 1 ]; then
+            fail "Could not rotate Docker secret dokploy_entry_path (still in use). Wait a few seconds and re-run."
+        fi
     fi
     ensure_docker_secret "dokploy_entry_path" "$ENTRY_PATH_FILE"
 
@@ -384,7 +435,7 @@ http:
       entryPoints:
         - web
       service: dokploy-entry-service
-      priority: 10
+      priority: 100000
   services:
     dokploy-entry-service:
       loadBalancer:
@@ -482,7 +533,9 @@ EOF
     ready=0
     i=0
     while [ "$i" -lt 45 ]; do
-        code="$(curl -s -o /dev/null -w '%{http_code}' -H "Host: ${PUBLIC_IP}" "http://127.0.0.1/${MAGIC_PATH}" 2>/dev/null || echo 000)"
+        # Pass magic URL via curl stdin config (-K -) so MAGIC_PATH never appears in /proc/<pid>/cmdline.
+        code="$(printf 'url = "http://127.0.0.1/%s"\n' "$MAGIC_PATH" | curl -s -o /dev/null -w '%{http_code}' -H "Host: ${PUBLIC_IP}" -K - 2>/dev/null || true)"
+        code="${code:-000}"
         if [ "$code" = "302" ]; then
             ready=1
             break

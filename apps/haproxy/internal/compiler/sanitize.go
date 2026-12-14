@@ -55,6 +55,23 @@ var (
 		"aggressive": true,
 		"always":     true,
 	}
+	allowedRetryOnTokens = map[string]bool{
+		"none":                 true,
+		"conn-failure":         true,
+		"empty-response":       true,
+		"junk-response":        true,
+		"response-timeout":     true,
+		"0rtt-rejected":        true,
+		"all-retryable-errors": true,
+		"404":                  true,
+		"408":                  true,
+		"425":                  true,
+		"500":                  true,
+		"501":                  true,
+		"502":                  true,
+		"503":                  true,
+		"504":                  true,
+	}
 	allowedTimeoutSubtypes = map[string]bool{
 		"connect":         true,
 		"client":          true,
@@ -447,11 +464,30 @@ func SanitizeCustomDirective(line string) (string, error) {
 			return "", fmt.Errorf("directive %q requires a single non-negative integer argument", first)
 		}
 		return first + " " + fields[1], nil
+	case first == "hard-stop-after":
+		if len(fields) != 2 || !validDurationRe.MatchString(fields[1]) {
+			return "", fmt.Errorf("directive %q requires a valid duration", first)
+		}
+		return first + " " + fields[1], nil
 	case first == "http-reuse":
 		if len(fields) != 2 || !allowedHTTPReuseModes[strings.ToLower(fields[1])] {
 			return "", fmt.Errorf("directive %q requires one of never|safe|aggressive|always", first)
 		}
 		return first + " " + strings.ToLower(fields[1]), nil
+	case first == "retry-on":
+		if len(fields) < 2 {
+			return "", fmt.Errorf("directive %q requires at least one retry condition", first)
+		}
+		out := make([]string, 0, len(fields))
+		out = append(out, "retry-on")
+		for _, tok := range fields[1:] {
+			low := strings.ToLower(tok)
+			if !allowedRetryOnTokens[low] {
+				return "", fmt.Errorf("directive %q has unsupported retry condition %q", first, tok)
+			}
+			out = append(out, low)
+		}
+		return strings.Join(out, " "), nil
 	case first == "balance":
 		if len(fields) != 2 || !validBalanceSet[strings.ToLower(fields[1])] {
 			return "", fmt.Errorf("directive %q has unsupported balance algorithm", first)

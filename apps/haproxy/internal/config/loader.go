@@ -225,10 +225,11 @@ func LoadDynamicDir(dir string) *LoadResult {
 		MergeDynamic(res.Dynamic, &doc, "file")
 	}
 
-	dirPrefix := filepath.Clean(dir) + string(os.PathSeparator)
 	dynamicCacheMu.Lock()
-	for k := range dynamicCache {
-		if strings.HasPrefix(k, dirPrefix) {
+	if len(dynamicCache) > 2048 {
+		dynamicCache = make(map[string]cachedDynamicFile, len(seenPaths))
+	} else {
+		for k := range dynamicCache {
 			if _, ok := seenPaths[k]; !ok {
 				delete(dynamicCache, k)
 			}
@@ -482,4 +483,32 @@ func ResolveRef[T any](items map[string]T, ref, defaultProvider string) (string,
 		return keys[0], items[keys[0]], true
 	}
 	return "", zero, false
+}
+
+// ResolveServiceRef resolves a service reference while preventing untrusted docker/swarm routers
+// from targeting @file services (such as dokploy-entry-service@file or dokploy-service-app@file).
+func ResolveServiceRef[T any](items map[string]T, ref, defaultProvider string) (string, T, bool) {
+	var zero T
+	if ref == "" {
+		return "", zero, false
+	}
+	untrusted := defaultProvider == "docker" || defaultProvider == "swarm"
+	if untrusted {
+		if strings.Contains(ref, "@") {
+			parts := strings.SplitN(ref, "@", 2)
+			if parts[1] != defaultProvider {
+				return "", zero, false
+			}
+			if v, ok := items[ref]; ok {
+				return ref, v, true
+			}
+			return "", zero, false
+		}
+		q := ref + "@" + defaultProvider
+		if v, ok := items[q]; ok {
+			return q, v, true
+		}
+		return "", zero, false
+	}
+	return ResolveRef(items, ref, defaultProvider)
 }
