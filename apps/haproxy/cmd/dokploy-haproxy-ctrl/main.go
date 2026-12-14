@@ -1,0 +1,580 @@
+package main
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
+	"flag"
+	"fmt"
+	"io"
+	"io/fs"
+	"log"
+	"net/http"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"sort"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+
+	"github.com/dokploy/dokploy-haproxy/internal/accesslog"
+	"github.com/dokploy/dokploy-haproxy/internal/acme"
+	"github.com/dokploy/dokploy-haproxy/internal/api"
+	"github.com/dokploy/dokploy-haproxy/internal/auth"
+	"github.com/dokploy/dokploy-haproxy/internal/compiler"
+	"github.com/dokploy/dokploy-haproxy/internal/config"
+	"github.com/dokploy/dokploy-haproxy/internal/docker"
+	"github.com/dokploy/dokploy-haproxy/internal/haproxy"
+	"github.com/fsnotify/fsnotify"
+)
+
+type controller struct {
+	mu            sync.RWMutex
+	staticPath    string
+	dynamicDir    string
+	tuningPath    string
+	luaAuthPath   string
+	sniSockPrefix string
+	accessLogPath string
+	haproxyMgr    *haproxy.Manager
+	acmeMgr       *acme.Manager
+	authSrv       *auth.Server
+	apiSrv        *api.Server
+	logSink       *accesslog.Sink
+	dockerWatch   *docker.Watcher
+	currentDyn    *config.DynamicConfig
+	currentTune   config.TuningConfig
+	warnings      []string
+	reconcileCh   chan struct{}
+}
+
+func (c *controller) HAProxyStatus() haproxy.StatusSnapshot { return c.haproxyMgr.Status() }
+func (c *controller) CurrentConfig() (string, error)        { return c.haproxyMgr.ReadCurrentConfig() }
+func (c *controller) CertSummary() api.CertSummary          { return c.acmeMgr.Summary() }
+
+func (c *controller) CurrentDynamic() *config.DynamicConfig {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.currentDyn
+}
+
+func (c *controller) CurrentTuning() config.TuningConfig {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.currentTune
+}
+
+func (c *controller) Warnings() []string {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return append([]string(nil), c.warnings...)
+}
+
+func (c *controller) isIgnoredPath(path string) bool {
+	base := filepath.Base(path)
+	if strings.HasPrefix(base, ".") || base == "access.log" || strings.HasSuffix(base, ".tmp") || strings.HasSuffix(base, ".bak") || strings.HasSuffix(base, ".lock") {
+		return true
+	}
+	c.mu.RLock()
+	alPath := c.accessLogPath
+	c.mu.RUnlock()
+	if alPath != "" && filepath.Clean(path) == filepath.Clean(alPath) {
+		return true
+	}
+	return false
+}
+func (c *controller) triggerReconcile() {
+	select {
+	case c.reconcileCh <- struct{}{}:
+	default:
+	}
+}
+
+func (c *controller) reconcile(ctx context.Context) {
+	var warnings []string
+
+	staticCfg, err := config.LoadStaticConfig(c.staticPath)
+	if err != nil {
+		log.Printf("[ctrl] static config error: %v", err)
+		warnings = append(warnings, err.Error())
+		staticCfg = &config.StaticConfig{
+			EntryPoints: map[string]*config.EntryPoint{
+				"web":       {Address: ":80"},
+				"websecure": {Address: ":443", HTTP3: &config.EntryPointHTTP3{AdvertisedPort: 443}},
+			},
+		}
+	}
+
+	// Determine effective dynamic directory
+	dynDir := c.dynamicDir
+	if staticCfg.Providers != nil && staticCfg.Providers.File != nil && staticCfg.Providers.File.Directory != "" {
+		dynDir = staticCfg.Providers.File.Directory
+	}
+
+	// Merge global tuning: defaults -> traefik.yml haproxy block -> haproxy-tuning.yml
+	tuning := config.DefaultTuning().Merge(staticCfg.HAProxy)
+	if fileTuning, tErr := config.LoadTuningConfig(c.tuningPath); tErr != nil {
+		warnings = append(warnings, tErr.Error())
+	} else {
+		tuning = tuning.Merge(fileTuning)
+	}
+
+	// Load file-provider dynamic YAML configs (with per-file fault isolation)
+	fileRes := config.LoadDynamicDir(dynDir)
+	warnings = append(warnings, fileRes.Errors...)
+	merged := fileRes.Dynamic
+
+	// Discover Docker & Swarm labels when enabled
+	dockerOpts := buildDockerOptions(staticCfg)
+	if dockerOpts.EnableDocker || dockerOpts.EnableSwarm {
+		if c.dockerWatch == nil {
+			c.dockerWatch = docker.NewWatcher(dockerOpts)
+			go c.dockerWatch.Watch(ctx, c.triggerReconcile)
+		}
+		dockerDyn, dockerErrs := c.dockerWatch.Discover(ctx)
+		warnings = append(warnings, dockerErrs...)
+		config.MergeDynamic(merged, dockerDyn, "docker")
+	}
+
+	// Update access log output file & dynamically ignore its path in filesystem watchers
+	accessLogPath := ""
+	if staticCfg.AccessLog != nil {
+		accessLogPath = strings.TrimSpace(staticCfg.AccessLog.FilePath)
+	}
+	c.mu.Lock()
+	c.accessLogPath = accessLogPath
+	c.mu.Unlock()
+	if err := c.logSink.SetOutputFile(accessLogPath); err != nil {
+		warnings = append(warnings, "access log error: "+err.Error())
+	}
+
+	// Jail BasicAuth UsersFile strictly within the configured dynamic directory and update auth middlewares
+	c.authSrv.AllowedUsersDir = dynDir
+	c.authSrv.UpdateMiddlewares(merged)
+
+	// Sync custom & ACME certificates + crt-list.txt
+	certsChanged, certErr := c.acmeMgr.SyncStaticAndCustom(staticCfg, merged)
+	if certErr != nil {
+		log.Printf("[ctrl] certificate sync error: %v", certErr)
+		warnings = append(warnings, "cert sync: "+certErr.Error())
+	}
+
+	// Compile HAProxy configuration (workers drop privileges to haproxy + chroot auto when running as root)
+	runAsRoot := os.Geteuid() == 0
+	compiled, err := compiler.Compile(staticCfg, merged, tuning, compiler.Options{
+		AdminSocketPath: "/var/run/haproxy/admin.sock",
+		CrtListPath:     c.acmeMgr.CrtListPath(),
+		MapsDir:         "/var/lib/dokploy-haproxy/maps",
+		LuaAuthPath:     c.luaAuthPath,
+		AuthServerAddr:  "127.0.0.1:9401",
+		APIServerAddr:   "127.0.0.1:9402",
+		LogSinkAddr:     "127.0.0.1:9514",
+		RunUser:         condStr(runAsRoot, "haproxy"),
+		RunGroup:        condStr(runAsRoot, "haproxy"),
+		ChrootAuto:      runAsRoot,
+		SNISocketPrefix: c.sniSockPrefix,
+	})
+	if err != nil {
+		log.Printf("[ctrl] compile error: %v", err)
+		warnings = append(warnings, "compile: "+err.Error())
+		c.setMeta(merged, tuning, warnings)
+		return
+	}
+	warnings = append(warnings, compiled.Warnings...)
+	c.setMeta(merged, tuning, warnings)
+
+	reloaded, applyErr := c.haproxyMgr.Apply(compiled.Config, compiled.Hash, compiled.Maps)
+	if applyErr != nil {
+		log.Printf("[ctrl] HAProxy apply failed (keeping last-known-good config): %v", applyErr)
+		return
+	}
+	if reloaded {
+		log.Printf("[ctrl] HAProxy reloaded (routers=%d mapHosts=%d backends=%d tcp=%d lua=%v hash=%s)",
+			compiled.RouterCount, compiled.MapHostCount, compiled.BackendCount, compiled.TCPCount, compiled.UsesLua, compiled.Hash[:12])
+	} else if certsChanged {
+		// Config hash didn't change, but crt-list changed (e.g., user uploaded/deleted a custom cert or removed acme cert).
+		if err := c.haproxyMgr.ForceReload(); err != nil {
+			log.Printf("[ctrl] HAProxy cert reload error: %v", err)
+		} else {
+			log.Printf("[ctrl] HAProxy hitless-reloaded for updated certificates")
+		}
+	}
+}
+
+func (c *controller) setMeta(dyn *config.DynamicConfig, tuning config.TuningConfig, warnings []string) {
+	c.mu.Lock()
+	c.currentDyn = dyn
+	c.currentTune = tuning
+	c.warnings = warnings
+	c.mu.Unlock()
+}
+
+func buildDockerOptions(static *config.StaticConfig) docker.Options {
+	opts := docker.Options{
+		SocketPath:     "/var/run/docker.sock",
+		DefaultNetwork: "dokploy-network",
+	}
+	if static == nil || static.Providers == nil {
+		return opts
+	}
+	if d := static.Providers.Docker; d != nil {
+		opts.EnableDocker = true
+		if d.Endpoint != "" {
+			opts.SocketPath = d.Endpoint
+		}
+		if d.Network != "" {
+			opts.DefaultNetwork = d.Network
+		}
+		if d.ExposedByDefault != nil {
+			opts.ExposedByDefault = *d.ExposedByDefault
+		}
+		if d.DefaultRule != "" {
+			opts.DefaultRule = d.DefaultRule
+		}
+		if d.SwarmMode {
+			opts.EnableSwarm = true
+		}
+	}
+	if s := static.Providers.Swarm; s != nil {
+		opts.EnableSwarm = true
+		if s.Endpoint != "" {
+			opts.SocketPath = s.Endpoint
+		}
+		if s.Network != "" && opts.DefaultNetwork == "dokploy-network" {
+			opts.DefaultNetwork = s.Network
+		}
+		if s.ExposedByDefault != nil && static.Providers.Docker == nil {
+			opts.ExposedByDefault = *s.ExposedByDefault
+		}
+		if s.DefaultRule != "" && opts.DefaultRule == "" {
+			opts.DefaultRule = s.DefaultRule
+		}
+	}
+	return opts
+}
+
+func watchFilesystem(ctx context.Context, paths []string, isIgnored func(string) bool, onChange func()) {
+	watcher, err := fsnotify.NewWatcher()
+	if err != nil {
+		log.Printf("[ctrl] fsnotify unavailable (%v); relying on periodic reconcile", err)
+		return
+	}
+	defer watcher.Close()
+
+	addRecursive := func(root string) {
+		_ = filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
+			if err != nil || !d.IsDir() {
+				return nil
+			}
+			_ = watcher.Add(p)
+			return nil
+		})
+	}
+
+	for _, p := range paths {
+		if info, err := os.Stat(p); err == nil {
+			if info.IsDir() {
+				addRecursive(p)
+			} else {
+				_ = watcher.Add(filepath.Dir(p))
+			}
+		} else {
+			_ = watcher.Add(filepath.Dir(p))
+		}
+	}
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case evt, ok := <-watcher.Events:
+			if !ok {
+				return
+			}
+			if isIgnored(evt.Name) {
+				continue
+			}
+			if evt.Has(fsnotify.Create) {
+				if info, err := os.Stat(evt.Name); err == nil && info.IsDir() {
+					addRecursive(evt.Name)
+				}
+			}
+			if evt.Has(fsnotify.Create) || evt.Has(fsnotify.Write) || evt.Has(fsnotify.Remove) || evt.Has(fsnotify.Rename) {
+				onChange()
+			}
+		case err, ok := <-watcher.Errors:
+			if !ok {
+				return
+			}
+			log.Printf("[ctrl] fsnotify error: %v", err)
+		}
+	}
+}
+
+func main() {
+	staticPath := flag.String("static-config", envOr("TRAEFIK_STATIC_CONFIG", "/etc/traefik/traefik.yml"), "Path to traefik.yml static config")
+	dynamicDir := flag.String("dynamic-dir", envOr("TRAEFIK_DYNAMIC_DIR", "/etc/dokploy/traefik/dynamic"), "Path to dynamic YAML directory")
+	tuningPath := flag.String("tuning-config", envOr("HAPROXY_TUNING_CONFIG", "/etc/dokploy/traefik/dynamic/haproxy-tuning.yml"), "Path to HAProxy tuning YAML")
+	luaAuthPath := flag.String("lua-auth", envOr("HAPROXY_LUA_AUTH", "/usr/local/share/dokploy-haproxy/dokploy_auth.lua"), "Path to HAProxy Lua auth helper")
+	haproxyBin := flag.String("haproxy-bin", envOr("HAPROXY_BIN", "haproxy"), "Path to haproxy binary")
+	healthcheck := flag.Bool("healthcheck", false, "Run container healthcheck against local control plane and exit")
+	printStatus := flag.Bool("status", false, "Print live HAProxy JSON status from local control plane and exit")
+	runtimeStdin := flag.Bool("runtime-stdin", false, "Send a HAProxy Runtime API command from stdin to admin.sock and print response")
+	flag.Parse()
+
+	if *healthcheck {
+		client := &http.Client{Timeout: 2 * time.Second}
+		resp, err := client.Get("http://127.0.0.1:9402/ping")
+		if err != nil || resp.StatusCode != http.StatusOK {
+			os.Exit(1)
+		}
+		os.Exit(0)
+	}
+
+	if *printStatus {
+		client := &http.Client{Timeout: 3 * time.Second}
+		resp, err := client.Get("http://127.0.0.1:9402/api/haproxy/status")
+		if err != nil {
+			os.Exit(1)
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			os.Exit(1)
+		}
+		_, _ = io.Copy(os.Stdout, resp.Body)
+		os.Exit(0)
+	}
+
+	if *runtimeStdin {
+		raw, err := io.ReadAll(io.LimitReader(os.Stdin, 1024*1024))
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		mgr := haproxy.NewManager(haproxy.ManagerOptions{AdminSock: "/var/run/haproxy/admin.sock"})
+		out, err := mgr.RuntimeCommand(string(raw))
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		fmt.Print(out)
+		os.Exit(0)
+	}
+
+	log.SetFlags(log.LstdFlags | log.LUTC)
+	log.Printf("[ctrl] starting dokploy-haproxy-ctrl (static=%s dynamic=%s)", *staticPath, *dynamicDir)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	// Per-boot random token stored strictly in a 0600 root-only file read by Lua before HAProxy drops privileges.
+	// Keeps secrets completely out of HAProxy's environment and haproxy.cfg.
+	internalToken := generateRandomHex(32)
+	if err := os.MkdirAll("/var/run/haproxy", 0o755); err != nil {
+		log.Fatalf("[ctrl] mkdir /var/run/haproxy failed: %v", err)
+	}
+	if err := os.WriteFile("/var/run/haproxy/internal.token", []byte(internalToken+"\n"), 0o600); err != nil {
+		log.Fatalf("[ctrl] write internal token file failed: %v", err)
+	}
+	sniPrefix := "dsni_" + generateRandomHex(8)
+
+	hapMgr := haproxy.NewManager(haproxy.ManagerOptions{
+		BinaryPath: *haproxyBin,
+		ConfigPath: "/var/lib/dokploy-haproxy/haproxy.cfg",
+		AdminSock:  "/var/run/haproxy/admin.sock",
+		MasterSock: "/var/run/haproxy/master.sock",
+	})
+	authSrv := auth.NewServerWithToken("127.0.0.1:9401", internalToken)
+	logSink := accesslog.NewSink("127.0.0.1:9514")
+	acmeMgr := acme.NewManager(acme.Options{
+		CertsDir:     "/var/lib/dokploy-haproxy/certs",
+		CrtListPath:  "/var/lib/dokploy-haproxy/crt-list.txt",
+		HTTPProvider: authSrv,
+		Pusher:       hapMgr,
+	})
+
+	ctrl := &controller{
+		staticPath:    *staticPath,
+		dynamicDir:    *dynamicDir,
+		tuningPath:    *tuningPath,
+		luaAuthPath:   *luaAuthPath,
+		sniSockPrefix: sniPrefix,
+		haproxyMgr:    hapMgr,
+		acmeMgr:       acmeMgr,
+		authSrv:       authSrv,
+		logSink:       logSink,
+		reconcileCh:   make(chan struct{}, 1),
+	}
+	ctrl.apiSrv = api.NewServer("127.0.0.1:9402", ctrl)
+
+	if err := authSrv.Start(); err != nil {
+		log.Fatalf("[ctrl] auth server start failed: %v", err)
+	}
+	if err := ctrl.apiSrv.Start(); err != nil {
+		log.Fatalf("[ctrl] api server start failed: %v", err)
+	}
+	if err := logSink.Start(ctx); err != nil {
+		log.Fatalf("[ctrl] access log sink start failed: %v", err)
+	}
+
+	// Initial reconcile boots HAProxy immediately
+	ctrl.reconcile(ctx)
+
+	go hapMgr.Supervise(ctx)
+	go acmeMgr.RunLoop(ctx)
+	go watchFilesystem(ctx, []string{*staticPath, *dynamicDir, *tuningPath}, ctrl.isIgnoredPath, ctrl.triggerReconcile)
+	go pollFilesystemMetadata(ctx, *staticPath, *dynamicDir, *tuningPath, ctrl.isIgnoredPath, ctrl.triggerReconcile)
+
+	// Debounced reconciliation loop (250ms debounce with 2s max-wait ceiling) + 3m safety-net reconcile.
+	go func() {
+		safetyTicker := time.NewTicker(3 * time.Minute)
+		defer safetyTicker.Stop()
+		debounceTimer := time.NewTimer(time.Hour)
+		if !debounceTimer.Stop() {
+			<-debounceTimer.C
+		}
+		defer debounceTimer.Stop()
+
+		pending := false
+		var firstPending time.Time
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ctrl.reconcileCh:
+				now := time.Now()
+				if !pending {
+					pending = true
+					firstPending = now
+					debounceTimer.Reset(250 * time.Millisecond)
+				} else if now.Sub(firstPending) >= 2*time.Second {
+					// Max-wait ceiling reached: reconcile immediately instead of starving under continuous churn.
+					if !debounceTimer.Stop() {
+						select {
+						case <-debounceTimer.C:
+						default:
+						}
+					}
+					pending = false
+					ctrl.reconcile(ctx)
+				} else {
+					if !debounceTimer.Stop() {
+						select {
+						case <-debounceTimer.C:
+						default:
+						}
+					}
+					debounceTimer.Reset(250 * time.Millisecond)
+				}
+			case <-debounceTimer.C:
+				if pending {
+					pending = false
+					ctrl.reconcile(ctx)
+				}
+			case <-safetyTicker.C:
+				ctrl.reconcile(ctx)
+			}
+		}
+	}()
+
+	// Signal handling: SIGUSR1 reopens access.log (Dokploy log rotation); SIGTERM/SIGINT graceful stop.
+	sigCh := make(chan os.Signal, 4)
+	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM, syscall.SIGUSR1, syscall.SIGHUP)
+	for sig := range sigCh {
+		switch sig {
+		case syscall.SIGUSR1:
+			log.Printf("[ctrl] received SIGUSR1 — reopening access log")
+			if err := logSink.Reopen(); err != nil {
+				log.Printf("[ctrl] reopen access log error: %v", err)
+			}
+		case syscall.SIGHUP:
+			log.Printf("[ctrl] received SIGHUP — triggering reconcile")
+			ctrl.triggerReconcile()
+		case syscall.SIGINT, syscall.SIGTERM:
+			log.Printf("[ctrl] received %v — shutting down gracefully", sig)
+			cancel()
+			shutCtx, shutCancel := context.WithTimeout(context.Background(), 5*time.Second)
+			_ = authSrv.Shutdown(shutCtx)
+			_ = ctrl.apiSrv.Shutdown(shutCtx)
+			shutCancel()
+			hapMgr.Stop()
+			return
+		}
+	}
+}
+
+func envOr(k, fallback string) string {
+	if v := strings.TrimSpace(os.Getenv(k)); v != "" {
+		return v
+	}
+	return fallback
+}
+
+func condStr(cond bool, val string) string {
+	if cond {
+		return val
+	}
+	return ""
+}
+
+func generateRandomHex(numBytes int) string {
+	b := make([]byte, numBytes)
+	if _, err := rand.Read(b); err != nil {
+		sum := sha256.Sum256([]byte(fmt.Sprintf("%d-%d", os.Getpid(), time.Now().UnixNano())))
+		return hex.EncodeToString(sum[:])
+	}
+	return hex.EncodeToString(b)
+}
+
+// pollFilesystemMetadata detects config changes on bind-mounts / VirtioFS / atomic renames where inotify may not fire.
+func pollFilesystemMetadata(ctx context.Context, staticPath, dynamicDir, tuningPath string, isIgnored func(string) bool, onChange func()) {
+	fingerprint := func() string {
+		h := sha256.New()
+		var entries []string
+		for _, single := range []string{staticPath, tuningPath} {
+			if single == "" {
+				continue
+			}
+			if info, err := os.Stat(single); err == nil {
+				entries = append(entries, fmt.Sprintf("%s|%d|%d", single, info.Size(), info.ModTime().UnixNano()))
+			}
+		}
+		_ = filepath.WalkDir(dynamicDir, func(p string, d fs.DirEntry, err error) error {
+			if err != nil {
+				return nil
+			}
+			if !d.IsDir() && isIgnored(p) {
+				return nil
+			}
+			if info, statErr := d.Info(); statErr == nil {
+				entries = append(entries, fmt.Sprintf("%s|%v|%d|%d", p, d.IsDir(), info.Size(), info.ModTime().UnixNano()))
+			}
+			return nil
+		})
+		sort.Strings(entries)
+		for _, e := range entries {
+			_, _ = h.Write([]byte(e))
+			_, _ = h.Write([]byte{'\n'})
+		}
+		return hex.EncodeToString(h.Sum(nil))
+	}
+
+	last := fingerprint()
+	ticker := time.NewTicker(2 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			cur := fingerprint()
+			if cur != last {
+				last = cur
+				onChange()
+			}
+		}
+	}
+}

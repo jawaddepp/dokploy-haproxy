@@ -1,0 +1,41 @@
+# syntax=docker/dockerfile:1
+FROM --platform=$BUILDPLATFORM golang:1.25-alpine AS builder
+ARG TARGETOS=linux
+ARG TARGETARCH
+WORKDIR /src
+
+COPY apps/haproxy/go.mod apps/haproxy/go.sum* ./
+RUN --mount=type=cache,target=/go/pkg/mod go mod download
+
+COPY apps/haproxy/ ./
+RUN --mount=type=cache,target=/go/pkg/mod \
+    CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -trimpath -ldflags="-s -w" \
+    -o /out/dokploy-haproxy-ctrl ./cmd/dokploy-haproxy-ctrl
+
+FROM haproxy:3.4.7-alpine AS runtime
+USER root
+
+RUN apk add --no-cache ca-certificates tzdata \
+    && mkdir -p /var/lib/dokploy-haproxy/certs /var/lib/dokploy-haproxy/maps /var/run/haproxy /usr/local/share/dokploy-haproxy /etc/traefik /etc/dokploy/traefik/dynamic \
+    && chmod 700 /var/lib/dokploy-haproxy/certs
+
+ENV GOMEMLIMIT=64MiB \
+    GOMAXPROCS=2
+
+COPY --from=builder /out/dokploy-haproxy-ctrl /usr/local/bin/dokploy-haproxy-ctrl
+COPY apps/haproxy/lua/dokploy_auth.lua /usr/local/share/dokploy-haproxy/dokploy_auth.lua
+
+LABEL org.opencontainers.image.title="dokploy-haproxy" \
+      org.opencontainers.image.description="Ultra-lightweight HAProxy 3.4 LTS engine with 100% Dokploy compatibility" \
+      org.opencontainers.image.source="https://github.com/jawaddepp/dokploy-haproxy" \
+      org.opencontainers.image.licenses="Apache-2.0" \
+      org.dokploy.proxy.engine="haproxy" \
+      org.dokploy.proxy.version="3.4.7"
+
+EXPOSE 80 443 443/udp 8080
+
+HEALTHCHECK --interval=15s --timeout=3s --start-period=10s --retries=3 \
+    CMD ["/usr/local/bin/dokploy-haproxy-ctrl", "-healthcheck"]
+
+STOPSIGNAL SIGTERM
+ENTRYPOINT ["/usr/local/bin/dokploy-haproxy-ctrl"]

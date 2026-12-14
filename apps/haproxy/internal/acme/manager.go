@@ -1,0 +1,1208 @@
+package acme
+
+import (
+	"context"
+	"crypto"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"encoding/pem"
+	"fmt"
+	"log"
+	"math/big"
+	"net"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+
+	"github.com/dokploy/dokploy-haproxy/internal/api"
+	"github.com/dokploy/dokploy-haproxy/internal/compiler"
+	"github.com/dokploy/dokploy-haproxy/internal/config"
+	"github.com/dokploy/dokploy-haproxy/internal/rule"
+	"github.com/go-acme/lego/v4/certcrypto"
+	"github.com/go-acme/lego/v4/certificate"
+	"github.com/go-acme/lego/v4/challenge"
+	"github.com/go-acme/lego/v4/challenge/dns01"
+	"github.com/go-acme/lego/v4/lego"
+	"github.com/go-acme/lego/v4/providers/dns/bunny"
+	"github.com/go-acme/lego/v4/providers/dns/cloudflare"
+	"github.com/go-acme/lego/v4/providers/dns/digitalocean"
+	"github.com/go-acme/lego/v4/providers/dns/duckdns"
+	"github.com/go-acme/lego/v4/providers/dns/exec"
+	"github.com/go-acme/lego/v4/providers/dns/godaddy"
+	"github.com/go-acme/lego/v4/providers/dns/hetzner"
+	"github.com/go-acme/lego/v4/providers/dns/httpreq"
+	"github.com/go-acme/lego/v4/providers/dns/namecheap"
+	"github.com/go-acme/lego/v4/providers/dns/ovh"
+	"github.com/go-acme/lego/v4/providers/dns/pdns"
+	"github.com/go-acme/lego/v4/providers/dns/porkbun"
+	"github.com/go-acme/lego/v4/providers/dns/rfc2136"
+	"github.com/go-acme/lego/v4/registration"
+)
+
+// Traefik-compatible acme.json schema so Dokploy's certificate conflict detector & migrations work 100%.
+type traefikAcmeStore map[string]*traefikResolverStore
+
+type traefikResolverStore struct {
+	Account      *traefikAccount      `json:"Account,omitempty"`
+	Certificates []*traefikStoredCert `json:"Certificates"`
+}
+
+type traefikAccount struct {
+	Email        string                 `json:"Email"`
+	Registration *registration.Resource `json:"Registration"`
+	PrivateKey   string                 `json:"PrivateKey"`
+	KeyType      string                 `json:"KeyType"`
+}
+
+type traefikStoredCert struct {
+	Domain      traefikDomain `json:"domain"`
+	Certificate string        `json:"certificate"` // base64(PEM)
+	Key         string        `json:"key"`         // base64(PEM)
+	Store       string        `json:"Store"`
+}
+
+type traefikDomain struct {
+	Main string   `json:"main"`
+	SANs []string `json:"sans,omitempty"`
+}
+
+type CertPusher interface {
+	PushCertZeroReload(certPath, crtListPath string, pemBytes []byte, sniDomains []string) error
+	ForceReload() error
+}
+
+type Manager struct {
+	mu            sync.Mutex
+	storeMu       sync.Mutex
+	certsDir      string
+	crtListPath   string
+	defaultCert   string
+	httpProvider  challenge.Provider
+	pusher        CertPusher
+	lastCrtHash   string
+	writtenHashes map[string]string // certPath -> sha256(combined PEM) to avoid redundant disk writes
+	summary       api.CertSummary
+	desired       map[string]desiredCert // key: resolver + "|" + main
+	resolvers     map[string]*config.ACMEConfig
+	backoff       map[string]backoffState
+	notifyCh      chan struct{}
+}
+
+type desiredCert struct {
+	resolver string
+	main     string
+	sans     []string
+}
+
+type backoffState struct {
+	attempts  int
+	nextRetry time.Time
+}
+
+type Options struct {
+	CertsDir     string
+	CrtListPath  string
+	HTTPProvider challenge.Provider
+	Pusher       CertPusher
+}
+
+func NewManager(opts Options) *Manager {
+	if opts.CertsDir == "" {
+		opts.CertsDir = "/var/lib/dokploy-haproxy/certs"
+	}
+	if opts.CrtListPath == "" {
+		opts.CrtListPath = "/var/lib/dokploy-haproxy/crt-list.txt"
+	}
+	return &Manager{
+		certsDir:      opts.CertsDir,
+		crtListPath:   opts.CrtListPath,
+		defaultCert:   filepath.Join(opts.CertsDir, "default.pem"),
+		httpProvider:  opts.HTTPProvider,
+		pusher:        opts.Pusher,
+		writtenHashes: make(map[string]string),
+		desired:       make(map[string]desiredCert),
+		resolvers:     make(map[string]*config.ACMEConfig),
+		backoff:       make(map[string]backoffState),
+		notifyCh:      make(chan struct{}, 1),
+	}
+}
+
+func (m *Manager) CrtListPath() string {
+	return m.crtListPath
+}
+
+func (m *Manager) Summary() api.CertSummary {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	cp := m.summary
+	cp.Domains = append([]string(nil), m.summary.Domains...)
+	return cp
+}
+
+// SyncStaticAndCustom materializes the fallback cert, all uploaded custom tls.certificates,
+// and all existing certificates from acme.json into HAProxy's certsDir and crt-list.txt.
+// Returns true if crt-list.txt changed (indicating HAProxy should reload or already had certs updated).
+func (m *Manager) SyncStaticAndCustom(static *config.StaticConfig, dynamic *config.DynamicConfig) (bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	if err := os.MkdirAll(m.certsDir, 0o700); err != nil {
+		return false, err
+	}
+	_ = os.Chmod(m.certsDir, 0o700)
+	if err := m.ensureDefaultCertLocked(); err != nil {
+		return false, fmt.Errorf("ensure default cert: %w", err)
+	}
+
+	// Capture active ACME resolvers from static config
+	resolvers := make(map[string]*config.ACMEConfig)
+	if static != nil {
+		for name, cr := range static.CertificatesResolvers {
+			if cr != nil && cr.ACME != nil {
+				cp := *cr.ACME
+				if cp.Storage == "" {
+					cp.Storage = "/etc/dokploy/traefik/dynamic/acme.json"
+				}
+				resolvers[name] = &cp
+			}
+		}
+	}
+	m.resolvers = resolvers
+
+	// Collect crt-list entries: default cert first, then deterministically sorted custom + ACME entries.
+	defaultEntry := m.defaultCert
+	var dynamicEntries []string
+	var activeDomains []string
+	seenDomains := make(map[string]bool)
+	customCoveredDomains := make(map[string]bool)
+	activeCertFiles := map[string]bool{filepath.Base(m.defaultCert): true}
+	customCount := 0
+	acmeCount := 0
+
+	// 0. Optional tls.stores.default.defaultCertificate override
+	if dynamic != nil && dynamic.TLS != nil && dynamic.TLS.Stores != nil {
+		if defStore := dynamic.TLS.Stores["default"]; defStore != nil && defStore.DefaultCertificate != nil {
+			ref := defStore.DefaultCertificate
+			if ref.CertFile != "" && ref.KeyFile != "" {
+				certPEM, err1 := os.ReadFile(ref.CertFile)
+				keyPEM, err2 := os.ReadFile(ref.KeyFile)
+				if err1 == nil && err2 == nil {
+					if _, kpErr := tls.X509KeyPair(certPEM, keyPEM); kpErr == nil {
+						combined := combinePEM(certPEM, keyPEM)
+						sum := sha256.Sum256(combined)
+						outPath := filepath.Join(m.certsDir, "default-store-"+hex.EncodeToString(sum[:8])+".pem")
+						if m.writeCertIfChangedLocked(outPath, combined) == nil {
+							activeCertFiles[filepath.Base(outPath)] = true
+							defaultEntry = outPath
+						}
+					} else {
+						log.Printf("[acme] skipping invalid defaultCertificate %s: %v", ref.CertFile, kpErr)
+					}
+				}
+			}
+		}
+	}
+
+	// 1. Custom certificates declared via tls.certificates in dynamic YAML (e.g. Dokploy's Certificates page)
+	if dynamic != nil && dynamic.TLS != nil {
+		for _, ref := range dynamic.TLS.Certificates {
+			if ref.CertFile == "" || ref.KeyFile == "" {
+				continue
+			}
+			certPEM, err1 := os.ReadFile(ref.CertFile)
+			keyPEM, err2 := os.ReadFile(ref.KeyFile)
+			if err1 != nil || err2 != nil {
+				continue
+			}
+			if _, kpErr := tls.X509KeyPair(certPEM, keyPEM); kpErr != nil {
+				log.Printf("[acme] skipping invalid custom certificate %s: %v", ref.CertFile, kpErr)
+				continue
+			}
+			combined := combinePEM(certPEM, keyPEM)
+			names := filterValidSNINames(extractCertDNSNames(certPEM))
+			sum := sha256.Sum256(combined)
+			outPath := filepath.Join(m.certsDir, "custom-"+hex.EncodeToString(sum[:8])+".pem")
+			if err := m.writeCertIfChangedLocked(outPath, combined); err != nil {
+				continue
+			}
+			activeCertFiles[filepath.Base(outPath)] = true
+			line := outPath
+			if len(names) > 0 {
+				line += " " + strings.Join(names, " ")
+				for _, n := range names {
+					customCoveredDomains[n] = true
+					if !seenDomains[n] {
+						seenDomains[n] = true
+						activeDomains = append(activeDomains, n)
+					}
+				}
+			}
+			dynamicEntries = append(dynamicEntries, line)
+			customCount++
+		}
+	}
+
+	// 2. Existing ACME certificates from every resolver's acme.json storage
+	storageFiles := make(map[string]bool)
+	for _, acmeCfg := range resolvers {
+		storageFiles[acmeCfg.Storage] = true
+	}
+	if len(storageFiles) == 0 {
+		storageFiles["/etc/dokploy/traefik/dynamic/acme.json"] = true
+	}
+	sortedStorages := make([]string, 0, len(storageFiles))
+	for p := range storageFiles {
+		sortedStorages = append(sortedStorages, p)
+	}
+	sort.Strings(sortedStorages)
+
+	for _, storePath := range sortedStorages {
+		m.storeMu.Lock()
+		store, err := loadAcmeStore(storePath)
+		m.storeMu.Unlock()
+		if err != nil {
+			continue
+		}
+		resNames := make([]string, 0, len(store))
+		for rn := range store {
+			resNames = append(resNames, rn)
+		}
+		sort.Strings(resNames)
+
+		for _, rn := range resNames {
+			rs := store[rn]
+			if rs == nil {
+				continue
+			}
+			for _, sc := range rs.Certificates {
+				if sc == nil || sc.Certificate == "" || sc.Key == "" {
+					continue
+				}
+				certPEM, err1 := base64.StdEncoding.DecodeString(sc.Certificate)
+				keyPEM, err2 := base64.StdEncoding.DecodeString(sc.Key)
+				if err1 != nil || err2 != nil {
+					continue
+				}
+				if _, kpErr := tls.X509KeyPair(certPEM, keyPEM); kpErr != nil {
+					log.Printf("[acme] skipping invalid stored cert for %s: %v", sc.Domain.Main, kpErr)
+					continue
+				}
+				combined := combinePEM(certPEM, keyPEM)
+				names := filterValidSNINames(collectStoredDomainNames(sc.Domain, certPEM))
+				if len(names) == 0 {
+					continue
+				}
+				outPath := m.acmeCertFilePath(rn, sc.Domain.Main)
+				if err := m.writeCertIfChangedLocked(outPath, combined); err != nil {
+					continue
+				}
+				activeCertFiles[filepath.Base(outPath)] = true
+				dynamicEntries = append(dynamicEntries, outPath+" "+strings.Join(names, " "))
+				acmeCount++
+				for _, n := range names {
+					if !seenDomains[n] {
+						seenDomains[n] = true
+						activeDomains = append(activeDomains, n)
+					}
+				}
+			}
+		}
+	}
+
+	// Remove stale PEM files left behind by deleted/replaced certificates
+	if entries, err := os.ReadDir(m.certsDir); err == nil {
+		for _, e := range entries {
+			name := e.Name()
+			if !e.IsDir() && strings.HasSuffix(name, ".pem") && !activeCertFiles[name] {
+				full := filepath.Join(m.certsDir, name)
+				_ = os.Remove(full)
+				delete(m.writtenHashes, full)
+			}
+		}
+	}
+
+	// 3. Collect desired ACME domains from HTTP routers, TCP routers, entrypoints, and defaultGeneratedCert
+	desired := collectDesiredCerts(static, dynamic, customCoveredDomains)
+	m.desired = desired
+
+	sort.Strings(dynamicEntries)
+	crtLines := make([]string, 0, 1+len(dynamicEntries))
+	crtLines = append(crtLines, defaultEntry)
+	crtLines = append(crtLines, dynamicEntries...)
+
+	sort.Strings(activeDomains)
+	m.summary.Custom = customCount
+	m.summary.ACME = acmeCount
+	m.summary.Total = customCount + acmeCount
+	m.summary.Domains = activeDomains
+
+	crtContent := strings.Join(crtLines, "\n") + "\n"
+	sum := sha256.Sum256([]byte(crtContent))
+	hash := hex.EncodeToString(sum[:])
+
+	changed := hash != m.lastCrtHash
+	if changed {
+		if err := writeFileAtomic(m.crtListPath, []byte(crtContent), 0o644); err != nil {
+			return false, fmt.Errorf("write crt-list: %w", err)
+		}
+		m.lastCrtHash = hash
+	}
+
+	// Wake background ACME loop to issue any missing certs
+	select {
+	case m.notifyCh <- struct{}{}:
+	default:
+	}
+
+	return changed, nil
+}
+
+// RunLoop asynchronously issues missing certificates and renews expiring certificates (<30d left).
+func (m *Manager) RunLoop(ctx context.Context) {
+	// Wait briefly after startup so HAProxy is listening on :80 for HTTP-01 challenges.
+	select {
+	case <-ctx.Done():
+		return
+	case <-time.After(3 * time.Second):
+	}
+
+	renewTicker := time.NewTicker(6 * time.Hour)
+	retryTicker := time.NewTicker(1 * time.Minute)
+	defer renewTicker.Stop()
+	defer retryTicker.Stop()
+
+	m.reconcileACME(ctx)
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-m.notifyCh:
+			m.reconcileACME(ctx)
+		case <-renewTicker.C:
+			m.reconcileACME(ctx)
+		case <-retryTicker.C:
+			m.reconcileACME(ctx)
+		}
+	}
+}
+
+func (m *Manager) writeCertIfChangedLocked(outPath string, combined []byte) error {
+	sum := sha256.Sum256(combined)
+	digest := hex.EncodeToString(sum[:])
+	if prev, ok := m.writtenHashes[outPath]; ok && prev == digest {
+		if _, err := os.Stat(outPath); err == nil {
+			return nil
+		}
+	}
+	if err := writeFileAtomic(outPath, combined, 0o600); err != nil {
+		return err
+	}
+	m.writtenHashes[outPath] = digest
+	return nil
+}
+
+func (m *Manager) reconcileACME(ctx context.Context) {
+	m.mu.Lock()
+	desiredCopy := make([]desiredCert, 0, len(m.desired))
+	for _, d := range m.desired {
+		desiredCopy = append(desiredCopy, d)
+	}
+	resolversCopy := make(map[string]*config.ACMEConfig, len(m.resolvers))
+	for k, v := range m.resolvers {
+		cp := *v
+		resolversCopy[k] = &cp
+	}
+	m.mu.Unlock()
+
+	sort.Slice(desiredCopy, func(i, j int) bool { return desiredCopy[i].main < desiredCopy[j].main })
+
+	// Load each unique acme.json storage file ONCE per reconcile pass (eliminates O(N^2) disk reads).
+	storeCache := make(map[string]traefikAcmeStore)
+	loadCachedStore := func(path string) traefikAcmeStore {
+		if st, ok := storeCache[path]; ok {
+			return st
+		}
+		m.storeMu.Lock()
+		st, err := loadAcmeStore(path)
+		m.storeMu.Unlock()
+		if err != nil {
+			st = make(traefikAcmeStore)
+		}
+		storeCache[path] = st
+		return st
+	}
+
+	for _, dc := range desiredCopy {
+		if ctx.Err() != nil {
+			return
+		}
+		acmeCfg := resolversCopy[dc.resolver]
+		if acmeCfg == nil {
+			continue
+		}
+		if !isPublicDomain(dc.main) {
+			continue
+		}
+		if m.isInBackoff(dc.main) {
+			continue
+		}
+
+		store := loadCachedStore(acmeCfg.Storage)
+		if !needsIssuanceOrRenewal(store[dc.resolver], dc.main, dc.sans) {
+			continue
+		}
+
+		log.Printf("[acme] requesting certificate for %s (resolver=%s)", dc.main, dc.resolver)
+		if err := m.obtainAndInstallCert(ctx, dc.resolver, acmeCfg, dc.main, dc.sans); err != nil {
+			log.Printf("[acme] certificate error for %s: %v", dc.main, err)
+			m.recordFailure(dc.main, err.Error())
+		} else {
+			log.Printf("[acme] certificate issued and hot-loaded for %s", dc.main)
+			m.recordSuccess(dc.main)
+			// Refresh cached store for subsequent checks in this pass.
+			delete(storeCache, acmeCfg.Storage)
+		}
+	}
+}
+
+func (m *Manager) obtainAndInstallCert(ctx context.Context, resolverName string, acmeCfg *config.ACMEConfig, mainDomain string, sans []string) error {
+	m.storeMu.Lock()
+	store, err := loadAcmeStore(acmeCfg.Storage)
+	m.storeMu.Unlock()
+	if err != nil {
+		store = make(traefikAcmeStore)
+	}
+	rs := store[resolverName]
+	if rs == nil {
+		rs = &traefikResolverStore{}
+		store[resolverName] = rs
+	}
+
+	user, err := loadOrCreateAccount(rs, acmeCfg)
+	if err != nil {
+		return fmt.Errorf("acme account: %w", err)
+	}
+
+	legoCfg := lego.NewConfig(user)
+	if acmeCfg.CAServer != "" {
+		legoCfg.CADirURL = acmeCfg.CAServer
+	} else {
+		legoCfg.CADirURL = lego.LEDirectoryProduction
+	}
+	legoCfg.Certificate.KeyType = parseKeyType(acmeCfg.KeyType)
+
+	client, err := lego.NewClient(legoCfg)
+	if err != nil {
+		return fmt.Errorf("create lego client: %w", err)
+	}
+
+	// Configure challenge provider (DNS-01 if configured, else HTTP-01 via our built-in :9401 responder)
+	if acmeCfg.DNSChallenge != nil && acmeCfg.DNSChallenge.Provider != "" {
+		dnsProv, err := buildDNSProvider(acmeCfg.DNSChallenge.Provider)
+		if err != nil {
+			return fmt.Errorf("dns provider %q: %w", acmeCfg.DNSChallenge.Provider, err)
+		}
+		var opts []dns01.ChallengeOption
+		if len(acmeCfg.DNSChallenge.Resolvers) > 0 {
+			opts = append(opts, dns01.AddRecursiveNameservers(acmeCfg.DNSChallenge.Resolvers))
+		}
+		if acmeCfg.DNSChallenge.DisablePropagationCheck {
+			opts = append(opts, dns01.DisableAuthoritativeNssPropagationRequirement())
+		}
+		if delay := parseDelayDuration(acmeCfg.DNSChallenge.DelayBeforeCheck); delay > 0 {
+			opts = append(opts, dns01.WrapPreCheck(func(domain, fqdn, value string, check dns01.PreCheckFunc) (bool, error) {
+				select {
+				case <-ctx.Done():
+					return false, ctx.Err()
+				case <-time.After(delay):
+				}
+				return check(fqdn, value)
+			}))
+		}
+		if err := client.Challenge.SetDNS01Provider(dnsProv, opts...); err != nil {
+			return fmt.Errorf("set dns01 provider: %w", err)
+		}
+	} else if m.httpProvider != nil {
+		if err := client.Challenge.SetHTTP01Provider(m.httpProvider); err != nil {
+			return fmt.Errorf("set http01 provider: %w", err)
+		}
+	} else {
+		return fmt.Errorf("no ACME challenge provider available")
+	}
+
+	// Register account if new
+	if user.Registration == nil {
+		var reg *registration.Resource
+		if acmeCfg.EAB != nil && acmeCfg.EAB.KID != "" && acmeCfg.EAB.HMACEncoded != "" {
+			reg, err = client.Registration.RegisterWithExternalAccountBinding(registration.RegisterEABOptions{
+				TermsOfServiceAgreed: true,
+				Kid:                  acmeCfg.EAB.KID,
+				HmacEncoded:          acmeCfg.EAB.HMACEncoded,
+			})
+		} else {
+			reg, err = client.Registration.Register(registration.RegisterOptions{
+				TermsOfServiceAgreed: true,
+			})
+		}
+		if err != nil {
+			return fmt.Errorf("acme register: %w", err)
+		}
+		user.Registration = reg
+		rs.Account.Registration = reg
+		m.storeMu.Lock()
+		_ = withAcmeStoreLock(acmeCfg.Storage, func() error {
+			latestStore, loadErr := loadAcmeStore(acmeCfg.Storage)
+			if loadErr != nil {
+				latestStore = store
+			}
+			latestRS := latestStore[resolverName]
+			if latestRS == nil {
+				latestRS = &traefikResolverStore{}
+				latestStore[resolverName] = latestRS
+			}
+			latestRS.Account = rs.Account
+			return saveAcmeStore(acmeCfg.Storage, latestStore)
+		})
+		m.storeMu.Unlock()
+	}
+
+	domains := append([]string{mainDomain}, sans...)
+	req := certificate.ObtainRequest{
+		Domains: domains,
+		Bundle:  true,
+	}
+	res, err := client.Certificate.Obtain(req)
+	if err != nil {
+		return fmt.Errorf("obtain certificate: %w", err)
+	}
+
+	// Store in Traefik-compatible acme.json under both mutex and advisory flock (re-load latest to avoid clobbering Dokploy edits)
+	stored := &traefikStoredCert{
+		Domain:      traefikDomain{Main: mainDomain, SANs: sans},
+		Certificate: base64.StdEncoding.EncodeToString(res.Certificate),
+		Key:         base64.StdEncoding.EncodeToString(res.PrivateKey),
+		Store:       "default",
+	}
+	m.storeMu.Lock()
+	saveErr := withAcmeStoreLock(acmeCfg.Storage, func() error {
+		latestStore, loadErr := loadAcmeStore(acmeCfg.Storage)
+		if loadErr != nil {
+			latestStore = store
+		}
+		latestRS := latestStore[resolverName]
+		if latestRS == nil {
+			latestRS = &traefikResolverStore{}
+			latestStore[resolverName] = latestRS
+		}
+		if latestRS.Account == nil && rs.Account != nil {
+			latestRS.Account = rs.Account
+		}
+		upsertStoredCert(latestRS, stored)
+		return saveAcmeStore(acmeCfg.Storage, latestStore)
+	})
+	m.storeMu.Unlock()
+	if saveErr != nil {
+		return fmt.Errorf("save acme.json: %w", saveErr)
+	}
+
+	// Write combined PEM and push into HAProxy memory with ZERO RELOAD!
+	combined := combinePEM(res.Certificate, res.PrivateKey)
+	outPath := m.acmeCertFilePath(resolverName, mainDomain)
+	m.mu.Lock()
+	writeErr := m.writeCertIfChangedLocked(outPath, combined)
+	m.mu.Unlock()
+	if writeErr != nil {
+		return fmt.Errorf("write pem %s: %w", outPath, writeErr)
+	}
+
+	sniNames := filterValidSNINames(collectStoredDomainNames(stored.Domain, res.Certificate))
+	m.appendCrtListEntry(outPath, sniNames)
+
+	if m.pusher != nil {
+		if pushErr := m.pusher.PushCertZeroReload(outPath, m.crtListPath, combined, sniNames); pushErr != nil {
+			log.Printf("[acme] runtime socket push failed (%v); falling back to hitless reload", pushErr)
+			_ = m.pusher.ForceReload()
+		}
+	}
+	return nil
+}
+
+func (m *Manager) appendCrtListEntry(certPath string, sniNames []string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	raw, _ := os.ReadFile(m.crtListPath)
+	rawLines := strings.Split(strings.TrimSpace(string(raw)), "\n")
+	var lines []string
+	for _, l := range rawLines {
+		if strings.TrimSpace(l) != "" {
+			lines = append(lines, l)
+		}
+	}
+	newLine := certPath
+	if len(sniNames) > 0 {
+		newLine += " " + strings.Join(sniNames, " ")
+	}
+	replaced := false
+	for i, l := range lines {
+		if strings.HasPrefix(l, certPath+" ") || l == certPath {
+			lines[i] = newLine
+			replaced = true
+			break
+		}
+	}
+	if !replaced {
+		lines = append(lines, newLine)
+	}
+	// Keep entries after the default cert deterministically sorted so subsequent SyncStaticAndCustom produces the exact same hash.
+	if len(lines) > 2 {
+		sort.Strings(lines[1:])
+	}
+	content := strings.Join(lines, "\n") + "\n"
+	_ = writeFileAtomic(m.crtListPath, []byte(content), 0o644)
+	sum := sha256.Sum256([]byte(content))
+	m.lastCrtHash = hex.EncodeToString(sum[:])
+
+	existing := make(map[string]bool, len(m.summary.Domains))
+	for _, d := range m.summary.Domains {
+		existing[d] = true
+	}
+	for _, d := range sniNames {
+		if !existing[d] {
+			m.summary.Domains = append(m.summary.Domains, d)
+			existing[d] = true
+		}
+	}
+	sort.Strings(m.summary.Domains)
+	if !replaced {
+		m.summary.ACME++
+	}
+	m.summary.Total = m.summary.Custom + m.summary.ACME
+}
+
+func (m *Manager) acmeCertFilePath(resolver, mainDomain string) string {
+	sum := sha256.Sum256([]byte(resolver + "|" + strings.ToLower(mainDomain)))
+	safe := strings.NewReplacer("*", "wild", ".", "_", ":", "_").Replace(strings.ToLower(mainDomain))
+	if len(safe) > 40 {
+		safe = safe[:40]
+	}
+	return filepath.Join(m.certsDir, fmt.Sprintf("acme-%s-%s.pem", safe, hex.EncodeToString(sum[:4])))
+}
+
+func (m *Manager) ensureDefaultCertLocked() error {
+	if _, err := os.Stat(m.defaultCert); err == nil {
+		return nil
+	}
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		return err
+	}
+	serial, _ := rand.Int(rand.Reader, new(big.Int).Lsh(big.NewInt(1), 128))
+	tmpl := &x509.Certificate{
+		SerialNumber: serial,
+		Subject:      pkix.Name{CommonName: "dokploy-haproxy-default"},
+		NotBefore:    time.Now().Add(-1 * time.Hour),
+		NotAfter:     time.Now().Add(10 * 365 * 24 * time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		DNSNames:     []string{"localhost", "dokploy.docker.localhost"},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+	if err != nil {
+		return err
+	}
+	keyDER, err := x509.MarshalECPrivateKey(key)
+	if err != nil {
+		return err
+	}
+	certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+	keyPEM := pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER})
+	return writeFileAtomic(m.defaultCert, combinePEM(certPEM, keyPEM), 0o600)
+}
+
+func (m *Manager) isInBackoff(domain string) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	b, ok := m.backoff[domain]
+	return ok && time.Now().Before(b.nextRetry)
+}
+
+func (m *Manager) recordFailure(domain, errMsg string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	b := m.backoff[domain]
+	b.attempts++
+	delay := time.Minute * time.Duration(1<<min(b.attempts-1, 6)) // 1m -> 2m -> 4m ... max 64m
+	b.nextRetry = time.Now().Add(delay)
+	m.backoff[domain] = b
+	m.summary.LastError = fmt.Sprintf("%s: %s", domain, errMsg)
+}
+
+func (m *Manager) recordSuccess(domain string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	delete(m.backoff, domain)
+	m.summary.LastError = ""
+}
+
+func collectDesiredCerts(static *config.StaticConfig, dynamic *config.DynamicConfig, customCovered map[string]bool) map[string]desiredCert {
+	out := make(map[string]desiredCert)
+	addDesired := func(resolver, main string, sans []string) {
+		main = compiler.NormalizeHostASCII(main)
+		if resolver == "" || main == "" || !compiler.ValidateSNIName(main) {
+			return
+		}
+		var normSANs []string
+		for _, s := range sans {
+			ns := compiler.NormalizeHostASCII(s)
+			if ns != "" && compiler.ValidateSNIName(ns) {
+				normSANs = append(normSANs, ns)
+			}
+		}
+		key := resolver + "|" + main
+		out[key] = desiredCert{resolver: resolver, main: main, sans: normSANs}
+	}
+
+	// Default certResolver & static domains configured at entrypoint level (e.g. entryPoints.websecure.http.tls)
+	epDefaultResolver := make(map[string]string)
+	if static != nil {
+		for epName, ep := range static.EntryPoints {
+			if ep != nil && ep.HTTP != nil && ep.HTTP.TLS != nil && ep.HTTP.TLS.CertResolver != "" {
+				epDefaultResolver[epName] = ep.HTTP.TLS.CertResolver
+				for _, d := range ep.HTTP.TLS.Domains {
+					addDesired(ep.HTTP.TLS.CertResolver, d.Main, d.SANs)
+				}
+			}
+		}
+	}
+
+	if dynamic == nil {
+		return out
+	}
+
+	// Default generated certificate from tls.stores.default.defaultGeneratedCert
+	if dynamic.TLS != nil && dynamic.TLS.Stores != nil {
+		if st := dynamic.TLS.Stores["default"]; st != nil && st.DefaultGeneratedCert != nil && st.DefaultGeneratedCert.Domain != nil {
+			dgc := st.DefaultGeneratedCert
+			addDesired(dgc.Resolver, dgc.Domain.Main, dgc.Domain.SANs)
+		}
+	}
+
+	if dynamic.HTTP != nil {
+		for _, r := range dynamic.HTTP.Routers {
+			if r == nil {
+				continue
+			}
+			resolver := ""
+			inherited := false
+			if r.TLS != nil {
+				// Explicit `tls: {}` without certResolver means custom/default cert, NOT entrypoint ACME inheritance.
+				resolver = r.TLS.CertResolver
+			} else {
+				// No router-level tls block: inherit entrypoint default TLS resolver if attached to one.
+				for _, epName := range r.EntryPoints {
+					if dr := epDefaultResolver[epName]; dr != "" {
+						resolver = dr
+						inherited = true
+						break
+					}
+				}
+			}
+			if resolver == "" {
+				continue
+			}
+
+			// Explicit tls.domains take precedence (used for wildcard certificates)
+			if r.TLS != nil && len(r.TLS.Domains) > 0 {
+				for _, d := range r.TLS.Domains {
+					addDesired(resolver, d.Main, d.SANs)
+				}
+				continue
+			}
+
+			for _, h := range rule.ExtractHosts(r.Rule) {
+				nh := compiler.NormalizeHostASCII(h)
+				if inherited && isCoveredByCustomCert(nh, customCovered) {
+					continue
+				}
+				addDesired(resolver, nh, nil)
+			}
+		}
+	}
+
+	// TCP routers with explicit tls.certResolver (TLS-terminated TCP)
+	if dynamic.TCP != nil {
+		for _, tr := range dynamic.TCP.Routers {
+			if tr == nil || tr.TLS == nil || tr.TLS.Passthrough || tr.TLS.CertResolver == "" {
+				continue
+			}
+			for _, h := range rule.ExtractHosts(tr.Rule) {
+				addDesired(tr.TLS.CertResolver, h, nil)
+			}
+		}
+	}
+
+	return out
+}
+
+func isCoveredByCustomCert(host string, covered map[string]bool) bool {
+	if len(covered) == 0 {
+		return false
+	}
+	if covered[host] {
+		return true
+	}
+	if idx := strings.IndexByte(host, '.'); idx > 0 {
+		if covered["*"+host[idx:]] {
+			return true
+		}
+	}
+	return false
+}
+
+func filterValidSNINames(names []string) []string {
+	seen := make(map[string]bool, len(names))
+	var out []string
+	for _, n := range names {
+		n = compiler.NormalizeHostASCII(n)
+		if n != "" && compiler.ValidateSNIName(n) && !seen[n] {
+			seen[n] = true
+			out = append(out, n)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+func withAcmeStoreLock(storePath string, fn func() error) error {
+	if err := os.MkdirAll(filepath.Dir(storePath), 0o755); err != nil {
+		return err
+	}
+	lockFile, err := os.OpenFile(storePath+".lock", os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return fn()
+	}
+	defer lockFile.Close()
+	if err := syscall.Flock(int(lockFile.Fd()), syscall.LOCK_EX); err != nil {
+		return fn()
+	}
+	defer func() { _ = syscall.Flock(int(lockFile.Fd()), syscall.LOCK_UN) }()
+	return fn()
+}
+
+func isPublicDomain(host string) bool {
+	h := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(host)), "*.")
+	if h == "" || !strings.Contains(h, ".") {
+		return false
+	}
+	if net.ParseIP(h) != nil {
+		return false
+	}
+	for _, suffix := range []string{".localhost", ".local", ".internal", ".test", ".invalid", ".example"} {
+		if strings.HasSuffix(h, suffix) {
+			return false
+		}
+	}
+	return true
+}
+
+func needsIssuanceOrRenewal(rs *traefikResolverStore, mainDomain string, sans []string) bool {
+	if rs == nil {
+		return true
+	}
+	for _, sc := range rs.Certificates {
+		if sc == nil {
+			continue
+		}
+		if !strings.EqualFold(sc.Domain.Main, mainDomain) {
+			continue
+		}
+		certPEM, err := base64.StdEncoding.DecodeString(sc.Certificate)
+		if err != nil {
+			return true
+		}
+		block, _ := pem.Decode(certPEM)
+		if block == nil {
+			return true
+		}
+		x509Cert, err := x509.ParseCertificate(block.Bytes)
+		if err != nil {
+			return true
+		}
+		// Renew if less than 30 days remaining
+		if time.Until(x509Cert.NotAfter) < 30*24*time.Hour {
+			return true
+		}
+		// Ensure all requested SANs are covered by the existing certificate
+		for _, san := range sans {
+			san = strings.ToLower(strings.TrimSpace(san))
+			if san == "" {
+				continue
+			}
+			covered := false
+			for _, existing := range x509Cert.DNSNames {
+				if strings.EqualFold(existing, san) {
+					covered = true
+					break
+				}
+			}
+			if !covered {
+				return true
+			}
+		}
+		return false
+	}
+	return true
+}
+
+func upsertStoredCert(rs *traefikResolverStore, cert *traefikStoredCert) {
+	for i, existing := range rs.Certificates {
+		if existing != nil && strings.EqualFold(existing.Domain.Main, cert.Domain.Main) {
+			rs.Certificates[i] = cert
+			return
+		}
+	}
+	rs.Certificates = append(rs.Certificates, cert)
+}
+
+type legoUser struct {
+	Email        string
+	Registration *registration.Resource
+	key          crypto.PrivateKey
+}
+
+func (u *legoUser) GetEmail() string                        { return u.Email }
+func (u *legoUser) GetRegistration() *registration.Resource { return u.Registration }
+func (u *legoUser) GetPrivateKey() crypto.PrivateKey        { return u.key }
+
+func loadOrCreateAccount(rs *traefikResolverStore, cfg *config.ACMEConfig) (*legoUser, error) {
+	email := strings.TrimSpace(cfg.Email)
+	if email == "" {
+		email = "admin@localhost"
+	}
+
+	if rs.Account != nil && rs.Account.PrivateKey != "" {
+		keyBytes, err := base64.StdEncoding.DecodeString(rs.Account.PrivateKey)
+		if err == nil {
+			if priv, err := parsePrivateKeyDER(keyBytes); err == nil {
+				return &legoUser{
+					Email:        email,
+					Registration: rs.Account.Registration,
+					key:          priv,
+				}, nil
+			}
+		}
+	}
+
+	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		return nil, err
+	}
+	der, err := x509.MarshalECPrivateKey(priv)
+	if err != nil {
+		return nil, err
+	}
+	rs.Account = &traefikAccount{
+		Email:      email,
+		PrivateKey: base64.StdEncoding.EncodeToString(der),
+		KeyType:    "EC256",
+	}
+	return &legoUser{Email: email, key: priv}, nil
+}
+
+func parsePrivateKeyDER(der []byte) (crypto.PrivateKey, error) {
+	if k, err := x509.ParseECPrivateKey(der); err == nil {
+		return k, nil
+	}
+	if k, err := x509.ParsePKCS8PrivateKey(der); err == nil {
+		return k, nil
+	}
+	if k, err := x509.ParsePKCS1PrivateKey(der); err == nil {
+		return k, nil
+	}
+	if block, _ := pem.Decode(der); block != nil {
+		return parsePrivateKeyDER(block.Bytes)
+	}
+	return nil, fmt.Errorf("unsupported private key format")
+}
+
+func parseKeyType(kt string) certcrypto.KeyType {
+	switch strings.ToUpper(strings.TrimSpace(kt)) {
+	case "EC384":
+		return certcrypto.EC384
+	case "RSA2048":
+		return certcrypto.RSA2048
+	case "RSA4096":
+		return certcrypto.RSA4096
+	default:
+		return certcrypto.EC256
+	}
+}
+
+func buildDNSProvider(name string) (challenge.Provider, error) {
+	switch strings.ToLower(strings.TrimSpace(name)) {
+	case "cloudflare":
+		return cloudflare.NewDNSProvider()
+	case "digitalocean":
+		return digitalocean.NewDNSProvider()
+	case "hetzner":
+		return hetzner.NewDNSProvider()
+	case "porkbun":
+		return porkbun.NewDNSProvider()
+	case "namecheap":
+		return namecheap.NewDNSProvider()
+	case "godaddy":
+		return godaddy.NewDNSProvider()
+	case "duckdns":
+		return duckdns.NewDNSProvider()
+	case "bunny":
+		return bunny.NewDNSProvider()
+	case "ovh":
+		return ovh.NewDNSProvider()
+	case "pdns":
+		return pdns.NewDNSProvider()
+	case "rfc2136":
+		return rfc2136.NewDNSProvider()
+	case "exec":
+		return exec.NewDNSProvider()
+	case "httpreq":
+		return httpreq.NewDNSProvider()
+	default:
+		return nil, fmt.Errorf("unsupported lightweight DNS provider %q (supported: cloudflare, digitalocean, hetzner, porkbun, namecheap, godaddy, duckdns, bunny, ovh, pdns, rfc2136, exec, httpreq)", name)
+	}
+}
+
+func loadAcmeStore(path string) (traefikAcmeStore, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	if len(strings.TrimSpace(string(raw))) == 0 {
+		return make(traefikAcmeStore), nil
+	}
+	var store traefikAcmeStore
+	if err := json.Unmarshal(raw, &store); err != nil {
+		return nil, err
+	}
+	if store == nil {
+		store = make(traefikAcmeStore)
+	}
+	return store, nil
+}
+
+func saveAcmeStore(path string, store traefikAcmeStore) error {
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return err
+	}
+	raw, err := json.MarshalIndent(store, "", "  ")
+	if err != nil {
+		return err
+	}
+	return writeFileAtomic(path, raw, 0o600)
+}
+
+func parseDelayDuration(raw string) time.Duration {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return 0
+	}
+	if d, err := time.ParseDuration(raw); err == nil && d > 0 {
+		return d
+	}
+	// Traefik also accepts plain integer seconds (e.g. "30")
+	secs := 0
+	for i := 0; i < len(raw); i++ {
+		if raw[i] < '0' || raw[i] > '9' {
+			return 0
+		}
+		secs = secs*10 + int(raw[i]-'0')
+	}
+	if secs > 0 {
+		return time.Duration(secs) * time.Second
+	}
+	return 0
+}
+
+func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
+	dir := filepath.Dir(path)
+	f, err := os.CreateTemp(dir, ".tmp-*")
+	if err != nil {
+		return err
+	}
+	tmpPath := f.Name()
+	if _, err := f.Write(data); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	if err := f.Chmod(perm); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	return os.Rename(tmpPath, path)
+}
+
+func combinePEM(certPEM, keyPEM []byte) []byte {
+	c := strings.TrimSpace(string(certPEM))
+	k := strings.TrimSpace(string(keyPEM))
+	return []byte(c + "\n" + k + "\n")
+}
+
+func extractCertDNSNames(certPEM []byte) []string {
+	block, _ := pem.Decode(certPEM)
+	if block == nil {
+		return nil
+	}
+	c, err := x509.ParseCertificate(block.Bytes)
+	if err != nil {
+		return nil
+	}
+	seen := make(map[string]bool)
+	var out []string
+	for _, n := range c.DNSNames {
+		n = strings.ToLower(strings.TrimSpace(n))
+		if n != "" && !seen[n] {
+			seen[n] = true
+			out = append(out, n)
+		}
+	}
+	if len(out) == 0 && c.Subject.CommonName != "" {
+		out = append(out, strings.ToLower(strings.TrimSpace(c.Subject.CommonName)))
+	}
+	return out
+}
+
+func collectStoredDomainNames(dom traefikDomain, certPEM []byte) []string {
+	names := extractCertDNSNames(certPEM)
+	if len(names) > 0 {
+		return names
+	}
+	var out []string
+	if dom.Main != "" {
+		out = append(out, strings.ToLower(strings.TrimSpace(dom.Main)))
+	}
+	for _, s := range dom.SANs {
+		s = strings.ToLower(strings.TrimSpace(s))
+		if s != "" {
+			out = append(out, s)
+		}
+	}
+	return out
+}

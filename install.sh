@@ -1,0 +1,490 @@
+#!/bin/sh
+set -eu
+
+# ==============================================================================
+# Dokploy + HAProxy 3.4 LTS — One-Command Production Installer
+# Repository: https://github.com/jawaddepp/dokploy-haproxy
+#
+# Usage:
+#   curl -sSL https://raw.githubusercontent.com/jawaddepp/dokploy-haproxy/main/install.sh | sudo sh
+#
+# Optional environment variables:
+#   DOKPLOY_ENTRY_PATH   Custom fixed secret path segment (8-128 chars, e.g. mySecretPortal2026)
+#                        If omitted, a cryptographically random 24-char string is generated once
+#                        and persisted in /etc/dokploy/entry-path across restarts and upgrades.
+#   ADVERTISE_ADDR       Override Docker Swarm / server IP address.
+#   DOKPLOY_IMAGE        Override panel image (default: ghcr.io/jawaddepp/dokploy-haproxy/panel:latest)
+#   HAPROXY_IMAGE_FULL   Override HAProxy image (default: ghcr.io/jawaddepp/dokploy-haproxy/proxy:3.4.7)
+# ==============================================================================
+
+REPO_URL="${DOKPLOY_REPO_URL:-https://github.com/jawaddepp/dokploy-haproxy.git}"
+DOKPLOY_IMAGE_REPO="${DOKPLOY_IMAGE_REPO:-ghcr.io/jawaddepp/dokploy-haproxy/panel}"
+DOKPLOY_IMAGE_TAG="${DOKPLOY_IMAGE_TAG:-latest}"
+DOKPLOY_IMAGE="${DOKPLOY_IMAGE:-${DOKPLOY_IMAGE_REPO}:${DOKPLOY_IMAGE_TAG}}"
+HAPROXY_IMAGE_FULL="${HAPROXY_IMAGE_FULL:-ghcr.io/jawaddepp/dokploy-haproxy/proxy:3.4.7}"
+
+DOKPLOY_DIR="/etc/dokploy"
+TRAEFIK_DIR="${DOKPLOY_DIR}/traefik"
+DYNAMIC_DIR="${TRAEFIK_DIR}/dynamic"
+ENTRY_PATH_FILE="${DOKPLOY_DIR}/entry-path"
+PG_PASS_FILE="${DOKPLOY_DIR}/.postgres_password"
+AUTH_SECRET_FILE="${DOKPLOY_DIR}/.better_auth_secret"
+
+log()  { printf '\033[1;34m[dokploy-haproxy]\033[0m %s\n' "$*"; }
+ok()   { printf '\033[1;32m[dokploy-haproxy]\033[0m %s\n' "$*"; }
+warn() { printf '\033[1;33m[dokploy-haproxy]\033[0m %s\n' "$*" >&2; }
+fail() { printf '\033[1;31m[dokploy-haproxy] ERROR:\033[0m %s\n' "$*" >&2; exit 1; }
+
+command_exists() {
+    command -v "$1" >/dev/null 2>&1
+}
+
+rand_hex() {
+    bytes="${1:-32}"
+    if command_exists openssl; then
+        openssl rand -hex "$bytes"
+    elif [ -r /dev/urandom ]; then
+        od -An -tx1 -N "$bytes" /dev/urandom | tr -d ' \n'
+    else
+        fail "Neither openssl nor /dev/urandom is available to generate secure secrets."
+    fi
+}
+
+rand_magic_path() {
+    if command_exists openssl; then
+        openssl rand -base64 36 | tr -dc 'A-Za-z0-9' | head -c 24
+    elif [ -r /dev/urandom ]; then
+        LC_ALL=C tr -dc 'A-Za-z0-9' </dev/urandom | head -c 24
+    else
+        fail "Cannot generate random magic entry path."
+    fi
+}
+
+normalize_and_validate_entry_path() {
+    raw="$1"
+    cleaned="$(printf '%s' "$raw" | sed 's:^/*::; s:/*$::')"
+    case "$cleaned" in
+        *[!A-Za-z0-9._~-]*|"")
+            fail "DOKPLOY_ENTRY_PATH must contain only [A-Za-z0-9._~-] characters (no slashes or spaces)."
+            ;;
+    esac
+    len="$(printf '%s' "$cleaned" | wc -c | tr -d ' ')"
+    if [ "$len" -lt 8 ] || [ "$len" -gt 128 ]; then
+        fail "DOKPLOY_ENTRY_PATH must be between 8 and 128 characters long (got ${len})."
+    fi
+    lower="$(printf '%s' "$cleaned" | tr '[:upper:]' '[:lower:]')"
+    case "$lower" in
+        api|assets|dashboard|register|login|logout|swagger|invitation|accept-invitation|reset-password|send-reset-password|sign-in-requirement|ownership-transfer|drawer-logs|docker-container-logs|docker-container-terminal|docker-stats|terminal|listen-deployment|sandbox-exec|.well-known)
+            fail "DOKPLOY_ENTRY_PATH '${cleaned}' is a reserved route name. Choose another value."
+            ;;
+    esac
+    printf '%s' "$cleaned"
+}
+
+detect_private_ip() {
+    ip_addr=""
+    if command_exists ip; then
+        ip_addr="$(ip -4 route get 1.1.1.1 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="src") {print $(i+1); exit}}' || true)"
+    fi
+    if [ -z "$ip_addr" ] && command_exists hostname; then
+        ip_addr="$(hostname -I 2>/dev/null | awk '{print $1}' || true)"
+    fi
+    printf '%s' "$ip_addr"
+}
+
+detect_public_ip() {
+    pub=""
+    for url in "https://ifconfig.io" "https://icanhazip.com" "https://api.ipify.org"; do
+        pub="$(curl -4 -fsS --max-time 5 "$url" 2>/dev/null | tr -d ' \r\n' || true)"
+        case "$pub" in
+            *[0-9].*[0-9].*[0-9].*[0-9])
+                printf '%s' "$pub"
+                return 0
+                ;;
+        esac
+    done
+    printf '%s' ""
+}
+
+check_port_conflict() {
+    port="$1"
+    # Skip if dokploy-haproxy or dokploy-traefik is already running (idempotent re-install)
+    if docker ps --format '{{.Names}}' 2>/dev/null | grep -Eq '^(dokploy-haproxy|dokploy-traefik)$'; then
+        return 0
+    fi
+    if command_exists ss; then
+        if ss -tulpn 2>/dev/null | grep -Eq "[:.]${port}[[:space:]]"; then
+            fail "Port ${port} is already in use by another process. Stop the service using port ${port} and re-run."
+        fi
+    elif command_exists netstat; then
+        if netstat -tuln 2>/dev/null | grep -Eq "[:.]${port}[[:space:]]"; then
+            fail "Port ${port} is already in use by another process. Stop the service using port ${port} and re-run."
+        fi
+    fi
+}
+
+ensure_docker_secret() {
+    secret_name="$1"
+    secret_file="$2"
+    if ! docker secret inspect "$secret_name" >/dev/null 2>&1; then
+        docker secret create "$secret_name" "$secret_file" >/dev/null
+    fi
+}
+
+pull_or_build_images() {
+    need_build_panel=0
+    need_build_proxy=0
+
+    log "Pulling PostgreSQL 16 image..."
+    docker pull postgres:16 >/dev/null
+
+    log "Pulling HAProxy 3.4 LTS engine (${HAPROXY_IMAGE_FULL})..."
+    if ! docker pull "$HAPROXY_IMAGE_FULL"; then
+        warn "Could not pull ${HAPROXY_IMAGE_FULL}; will build HAProxy image from source."
+        need_build_proxy=1
+    fi
+
+    log "Pulling Dokploy panel (${DOKPLOY_IMAGE})..."
+    if ! docker pull "$DOKPLOY_IMAGE"; then
+        warn "Could not pull ${DOKPLOY_IMAGE}; will build Dokploy panel image from source."
+        need_build_panel=1
+    fi
+
+    if [ "$need_build_proxy" -eq 1 ] || [ "$need_build_panel" -eq 1 ]; then
+        if ! command_exists git; then
+            fail "git is required to fall back to building from source. Install git or verify registry access."
+        fi
+        build_dir="$(mktemp -d /tmp/dokploy-haproxy-build.XXXXXX)"
+        trap 'rm -rf "$build_dir"' EXIT
+        log "Cloning ${REPO_URL} for local fallback build..."
+        git clone --depth 1 "$REPO_URL" "$build_dir"
+        if [ "$need_build_proxy" -eq 1 ]; then
+            log "Building ${HAPROXY_IMAGE_FULL} locally..."
+            docker build -f "${build_dir}/Dockerfile.haproxy" -t "$HAPROXY_IMAGE_FULL" "$build_dir"
+        fi
+        if [ "$need_build_panel" -eq 1 ]; then
+            log "Building ${DOKPLOY_IMAGE} locally (this may take a few minutes)..."
+            docker build -f "${build_dir}/Dockerfile" -t "$DOKPLOY_IMAGE" "$build_dir"
+        fi
+        rm -rf "$build_dir"
+        trap - EXIT
+    fi
+}
+
+main() {
+    if [ "$(id -u)" -ne 0 ]; then
+        fail "This installer must be run as root (use: curl -sSL ... | sudo sh)."
+    fi
+
+    os_name="$(uname -s)"
+    if [ "$os_name" != "Linux" ]; then
+        fail "Unsupported OS '${os_name}'. Dokploy + HAProxy requires Linux."
+    fi
+
+    if [ -f /.dockerenv ]; then
+        fail "Running inside a Docker container is not supported. Run this on the host VPS."
+    fi
+
+    if ! command_exists curl; then
+        fail "curl is required. Install curl and re-run."
+    fi
+
+    if ! command_exists docker; then
+        log "Docker not found — installing Docker Engine..."
+        curl -sSL https://get.docker.com | sh
+        if command_exists systemctl; then
+            systemctl enable --now docker >/dev/null 2>&1 || true
+        fi
+    else
+        ok "Docker is already installed."
+    fi
+
+    check_port_conflict 80
+    check_port_conflict 443
+
+    PRIVATE_IP="$(detect_private_ip)"
+    PUBLIC_IP="$(detect_public_ip)"
+    ADVERTISE_ADDR="${ADVERTISE_ADDR:-${PRIVATE_IP:-${PUBLIC_IP}}}"
+    if [ -z "$ADVERTISE_ADDR" ]; then
+        fail "Could not detect server IP. Re-run with ADVERTISE_ADDR=<your-server-ip>."
+    fi
+    if [ -z "$PUBLIC_IP" ]; then
+        PUBLIC_IP="$ADVERTISE_ADDR"
+    fi
+
+    log "Server IP detected: public=${PUBLIC_IP} advertise=${ADVERTISE_ADDR}"
+
+    # 1. Initialize Docker Swarm & overlay network
+    swarm_state="$(docker info --format '{{.Swarm.LocalNodeState}}' 2>/dev/null || echo inactive)"
+    if [ "$swarm_state" != "active" ]; then
+        log "Initializing Docker Swarm on ${ADVERTISE_ADDR}..."
+        docker swarm init --advertise-addr "$ADVERTISE_ADDR" >/dev/null
+    else
+        ok "Docker Swarm already active."
+    fi
+
+    if ! docker network inspect dokploy-network >/dev/null 2>&1; then
+        log "Creating dokploy-network overlay network..."
+        docker network create --driver overlay --attachable dokploy-network >/dev/null
+    else
+        ok "dokploy-network already exists."
+    fi
+
+    # 2. Prepare directories & persistent secrets
+    mkdir -p \
+        "$DOKPLOY_DIR" \
+        "$TRAEFIK_DIR" \
+        "$DYNAMIC_DIR" \
+        "${DYNAMIC_DIR}/certificates" \
+        "${DOKPLOY_DIR}/logs" \
+        "${DOKPLOY_DIR}/applications" \
+        "${DOKPLOY_DIR}/compose" \
+        "${DOKPLOY_DIR}/ssh" \
+        "${DOKPLOY_DIR}/monitoring" \
+        "${DOKPLOY_DIR}/registry" \
+        "${DOKPLOY_DIR}/schedules" \
+        "${DOKPLOY_DIR}/volume-backups"
+    chmod 700 "$DOKPLOY_DIR"
+
+    if [ ! -f "${DYNAMIC_DIR}/acme.json" ]; then
+        touch "${DYNAMIC_DIR}/acme.json"
+    fi
+    chmod 600 "${DYNAMIC_DIR}/acme.json"
+
+    if [ ! -s "$PG_PASS_FILE" ]; then
+        umask 077
+        rand_hex 24 > "$PG_PASS_FILE"
+        chmod 600 "$PG_PASS_FILE"
+    fi
+    if [ ! -s "$AUTH_SECRET_FILE" ]; then
+        umask 077
+        rand_hex 32 > "$AUTH_SECRET_FILE"
+        chmod 600 "$AUTH_SECRET_FILE"
+    fi
+
+    ENTRY_PATH_CHANGED=0
+    if [ -n "${DOKPLOY_ENTRY_PATH:-}" ]; then
+        MAGIC_PATH="$(normalize_and_validate_entry_path "$DOKPLOY_ENTRY_PATH")"
+        if [ -s "$ENTRY_PATH_FILE" ]; then
+            OLD_PATH="$(tr -d '\r\n' < "$ENTRY_PATH_FILE")"
+            if [ "$OLD_PATH" != "$MAGIC_PATH" ]; then
+                ENTRY_PATH_CHANGED=1
+            fi
+        fi
+        umask 077
+        printf '%s\n' "$MAGIC_PATH" > "$ENTRY_PATH_FILE"
+        chmod 600 "$ENTRY_PATH_FILE"
+    elif [ -s "$ENTRY_PATH_FILE" ]; then
+        MAGIC_PATH="$(normalize_and_validate_entry_path "$(tr -d '\r\n' < "$ENTRY_PATH_FILE")")"
+        ok "Reusing existing fixed secret entry path from ${ENTRY_PATH_FILE}."
+    else
+        MAGIC_PATH="$(rand_magic_path)"
+        umask 077
+        printf '%s\n' "$MAGIC_PATH" > "$ENTRY_PATH_FILE"
+        chmod 600 "$ENTRY_PATH_FILE"
+        ok "Generated new fixed secret entry path (saved in ${ENTRY_PATH_FILE})."
+    fi
+
+    ensure_docker_secret "dokploy_postgres_password" "$PG_PASS_FILE"
+    ensure_docker_secret "dokploy_better_auth_secret" "$AUTH_SECRET_FILE"
+
+    if [ "$ENTRY_PATH_CHANGED" -eq 1 ] && docker secret inspect dokploy_entry_path >/dev/null 2>&1; then
+        log "Updating dokploy_entry_path secret..."
+        if docker service inspect dokploy >/dev/null 2>&1; then
+            docker service rm dokploy >/dev/null 2>&1 || true
+            sleep 2
+        fi
+        docker secret rm dokploy_entry_path >/dev/null 2>&1 || true
+    fi
+    ensure_docker_secret "dokploy_entry_path" "$ENTRY_PATH_FILE"
+
+    # 3. Write default HAProxy/Traefik config + IP stealth entry router
+    if [ ! -f "${TRAEFIK_DIR}/traefik.yml" ]; then
+        cat > "${TRAEFIK_DIR}/traefik.yml" <<'EOF'
+providers:
+  swarm:
+    exposedByDefault: false
+    watch: true
+  docker:
+    exposedByDefault: false
+    watch: true
+    network: dokploy-network
+  file:
+    directory: /etc/dokploy/traefik/dynamic
+    watch: true
+entryPoints:
+  web:
+    address: ":80"
+  websecure:
+    address: ":443"
+    http3:
+      advertisedPort: 443
+    http:
+      tls:
+        certResolver: letsencrypt
+api:
+  insecure: false
+certificatesResolvers:
+  letsencrypt:
+    acme:
+      email: admin@localhost.localdomain
+      storage: /etc/dokploy/traefik/dynamic/acme.json
+      httpChallenge:
+        entryPoint: web
+EOF
+    fi
+
+    if [ ! -f "${DYNAMIC_DIR}/middlewares.yml" ]; then
+        cat > "${DYNAMIC_DIR}/middlewares.yml" <<'EOF'
+http:
+  middlewares:
+    redirect-to-https:
+      redirectScheme:
+        scheme: https
+        permanent: true
+EOF
+    fi
+
+    # Route direct server IP traffic on port 80 to Dokploy, where the Stealth Entry Gate
+    # returns 404 for every path except /<MAGIC_PATH>. Hosted project domains are unaffected.
+    ENTRY_RULE="Host(\`${PUBLIC_IP}\`)"
+    if [ -n "$PRIVATE_IP" ] && [ "$PRIVATE_IP" != "$PUBLIC_IP" ]; then
+        ENTRY_RULE="${ENTRY_RULE} || Host(\`${PRIVATE_IP}\`)"
+    fi
+
+    cat > "${DYNAMIC_DIR}/dokploy-entry.yml" <<EOF
+http:
+  routers:
+    dokploy-ip-entry:
+      rule: "${ENTRY_RULE}"
+      entryPoints:
+        - web
+      service: dokploy-entry-service
+      priority: 10
+  services:
+    dokploy-entry-service:
+      loadBalancer:
+        passHostHeader: true
+        servers:
+          - url: "http://dokploy:3000"
+EOF
+
+    # 4. Pull (or fallback-build) images
+    pull_or_build_images
+
+    # 5. Deploy PostgreSQL (internal only, Docker secret password)
+    if ! docker service inspect dokploy-postgres >/dev/null 2>&1; then
+        log "Starting dokploy-postgres service..."
+        docker service create \
+            --name dokploy-postgres \
+            --constraint 'node.role==manager' \
+            --network dokploy-network \
+            --env POSTGRES_USER=dokploy \
+            --env POSTGRES_DB=dokploy \
+            --env POSTGRES_PASSWORD_FILE=/run/secrets/dokploy_postgres_password \
+            --secret dokploy_postgres_password \
+            --mount type=volume,source=dokploy-postgres,target=/var/lib/postgresql/data \
+            postgres:16 >/dev/null
+    else
+        ok "dokploy-postgres service already running."
+    fi
+
+    # 6. Deploy HAProxy 3.4 LTS standalone reverse proxy (ports 80/443/443udp)
+    if docker service inspect dokploy-traefik >/dev/null 2>&1; then
+        log "Removing legacy dokploy-traefik Swarm service..."
+        docker service rm dokploy-traefik >/dev/null 2>&1 || true
+        sleep 2
+    fi
+    if docker ps -a --format '{{.Names}}' | grep -qx 'dokploy-traefik'; then
+        log "Removing legacy dokploy-traefik container..."
+        docker rm -f dokploy-traefik >/dev/null 2>&1 || true
+    fi
+    if docker ps -a --format '{{.Names}}' | grep -qx 'dokploy-haproxy'; then
+        log "Recreating dokploy-haproxy container with ${HAPROXY_IMAGE_FULL}..."
+        docker rm -f dokploy-haproxy >/dev/null 2>&1 || true
+    fi
+
+    log "Starting dokploy-haproxy (HAProxy 3.4 LTS)..."
+    docker run -d \
+        --name dokploy-haproxy \
+        --restart unless-stopped \
+        --network dokploy-network \
+        --network-alias dokploy-haproxy \
+        --network-alias dokploy-traefik \
+        -p 80:80/tcp \
+        -p 443:443/tcp \
+        -p 443:443/udp \
+        -v "${TRAEFIK_DIR}/traefik.yml:/etc/traefik/traefik.yml:ro" \
+        -v "${DYNAMIC_DIR}:/etc/dokploy/traefik/dynamic" \
+        -v /var/run/docker.sock:/var/run/docker.sock \
+        "$HAPROXY_IMAGE_FULL" >/dev/null
+
+    # 7. Deploy Dokploy panel (internal only — NO public port 3000 exposed!)
+    if docker service inspect dokploy >/dev/null 2>&1; then
+        log "Updating existing dokploy service to ${DOKPLOY_IMAGE}..."
+        docker service rm dokploy >/dev/null 2>&1 || true
+        sleep 2
+    fi
+
+    log "Starting dokploy service (internal-only, guarded by Stealth Entry Gate)..."
+    docker service create \
+        --name dokploy \
+        --replicas 1 \
+        --constraint 'node.role==manager' \
+        --network dokploy-network \
+        --mount type=bind,source=/var/run/docker.sock,target=/var/run/docker.sock \
+        --mount type=bind,source="${DOKPLOY_DIR}",target=/etc/dokploy \
+        --mount type=volume,source=dokploy-docker-config,target=/root/.docker \
+        --secret dokploy_postgres_password \
+        --secret dokploy_better_auth_secret \
+        --secret dokploy_entry_path \
+        --env NODE_ENV=production \
+        --env PORT=3000 \
+        --env ADVERTISE_ADDR="${ADVERTISE_ADDR}" \
+        --env DOKPLOY_PUBLIC_IP="${PUBLIC_IP}" \
+        --env DOKPLOY_PRIVATE_IP="${PRIVATE_IP}" \
+        --env DOKPLOY_PROXY_ENGINE=haproxy \
+        --env HAPROXY_IMAGE_FULL="${HAPROXY_IMAGE_FULL}" \
+        --env DOKPLOY_IMAGE="${DOKPLOY_IMAGE_REPO}" \
+        --env POSTGRES_PASSWORD_FILE=/run/secrets/dokploy_postgres_password \
+        --env BETTER_AUTH_SECRET_FILE=/run/secrets/dokploy_better_auth_secret \
+        --env DOKPLOY_ENTRY_PATH_FILE=/run/secrets/dokploy_entry_path \
+        "$DOKPLOY_IMAGE" >/dev/null
+
+    # 8. Wait for Dokploy + HAProxy end-to-end readiness
+    log "Waiting for Dokploy + HAProxy to initialize database and come online..."
+    ready=0
+    i=0
+    while [ "$i" -lt 45 ]; do
+        code="$(curl -s -o /dev/null -w '%{http_code}' -H "Host: ${PUBLIC_IP}" "http://127.0.0.1/${MAGIC_PATH}" 2>/dev/null || echo 000)"
+        if [ "$code" = "302" ]; then
+            ready=1
+            break
+        fi
+        i=$((i + 1))
+        sleep 2
+    done
+
+    root_code="$(curl -s -o /dev/null -w '%{http_code}' -H "Host: ${PUBLIC_IP}" "http://127.0.0.1/" 2>/dev/null || echo 000)"
+
+    printf '\n'
+    printf '======================================================================\n'
+    if [ "$ready" -eq 1 ]; then
+        ok "Dokploy + HAProxy 3.4 LTS is UP and READY!"
+    else
+        warn "Services were started and are still finishing migrations."
+        warn "Check logs with: docker service logs -f dokploy"
+    fi
+    printf '======================================================================\n'
+    printf '  Fixed Secret Login URL : \033[1;32mhttp://%s/%s\033[0m\n' "$PUBLIC_IP" "$MAGIC_PATH"
+    printf '  Public Root "/" Status : HTTP %s (stealth 404 — hidden from scanners)\n' "$root_code"
+    printf '  Port 3000 Exposure     : CLOSED (internal dokploy-network only)\n'
+    printf '  Reverse Proxy Engine   : HAProxy 3.4.7 LTS (HTTP/2, HTTP/3 QUIC, Gzip)\n'
+    printf '  Saved Entry Path File  : %s (chmod 600)\n' "$ENTRY_PATH_FILE"
+    printf '======================================================================\n'
+    printf '  Keep your secret URL safe. To view it later, run:\n'
+    printf '    sudo cat %s\n' "$ENTRY_PATH_FILE"
+    printf '======================================================================\n\n'
+}
+
+main "$@"

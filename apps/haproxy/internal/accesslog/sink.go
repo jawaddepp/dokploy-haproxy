@@ -1,0 +1,349 @@
+package accesslog
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"net"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+// TraefikLogEntry matches Dokploy's packages/server/src/utils/access-log/types.ts schema 100%.
+type TraefikLogEntry struct {
+	ClientAddr            string     `json:"ClientAddr"`
+	ClientHost            string     `json:"ClientHost"`
+	ClientPort            string     `json:"ClientPort"`
+	ClientUsername        string     `json:"ClientUsername"`
+	DownstreamContentSize int64      `json:"DownstreamContentSize"`
+	DownstreamStatus      int        `json:"DownstreamStatus"`
+	Duration              int64      `json:"Duration"`
+	OriginContentSize     int64      `json:"OriginContentSize"`
+	OriginDuration        int64      `json:"OriginDuration"`
+	OriginStatus          int        `json:"OriginStatus"`
+	Overhead              int64      `json:"Overhead"`
+	RequestAddr           string     `json:"RequestAddr"`
+	RequestContentSize    int64      `json:"RequestContentSize"`
+	RequestCount          uint64     `json:"RequestCount"`
+	RequestHost           string     `json:"RequestHost"`
+	RequestMethod         string     `json:"RequestMethod"`
+	RequestPath           string     `json:"RequestPath"`
+	RequestPort           string     `json:"RequestPort"`
+	RequestProtocol       string     `json:"RequestProtocol"`
+	RequestScheme         string     `json:"RequestScheme"`
+	RetryAttempts         int        `json:"RetryAttempts"`
+	RouterName            string     `json:"RouterName"`
+	ServiceAddr           string     `json:"ServiceAddr"`
+	ServiceName           string     `json:"ServiceName"`
+	ServiceURL            ServiceURL `json:"ServiceURL"`
+	StartLocal            string     `json:"StartLocal"`
+	StartUTC              string     `json:"StartUTC"`
+	DownstreamContentType string     `json:"downstream_Content_Type,omitempty"`
+	OriginContentType     string     `json:"origin_Content_Type,omitempty"`
+	RequestContentType    string     `json:"request_Content_Type,omitempty"`
+	RequestUserAgent      string     `json:"request_User_Agent,omitempty"`
+	TLSVersion            string     `json:"TLSVersion,omitempty"`
+	TLSCipher             string     `json:"TLSCipher,omitempty"`
+	EntryPointName        string     `json:"entryPointName"`
+	Level                 string     `json:"level"`
+	Msg                   string     `json:"msg"`
+	Time                  string     `json:"time"`
+}
+
+type ServiceURL struct {
+	Scheme      string `json:"Scheme"`
+	Opaque      string `json:"Opaque"`
+	User        any    `json:"User"`
+	Host        string `json:"Host"`
+	Path        string `json:"Path"`
+	RawPath     string `json:"RawPath"`
+	ForceQuery  bool   `json:"ForceQuery"`
+	RawQuery    string `json:"RawQuery"`
+	Fragment    string `json:"Fragment"`
+	RawFragment string `json:"RawFragment"`
+}
+
+type Sink struct {
+	mu       sync.Mutex
+	listen   string
+	filePath string
+	file     *os.File
+	writer   *bufio.Writer
+	conn     *net.UDPConn
+	counter  atomic.Uint64
+}
+
+func NewSink(listenAddr string) *Sink {
+	if listenAddr == "" {
+		listenAddr = "127.0.0.1:9514"
+	}
+	return &Sink{listen: listenAddr}
+}
+
+func (s *Sink) SetOutputFile(path string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.filePath == path && (path == "" || s.file != nil) {
+		return nil
+	}
+	s.closeFileLocked()
+	s.filePath = path
+	if path == "" {
+		return nil
+	}
+	return s.openFileLocked()
+}
+
+// Reopen flushes and reopens the log file (called on SIGUSR1 from Dokploy's access-log cleanup job).
+func (s *Sink) Reopen() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.filePath == "" {
+		return nil
+	}
+	s.closeFileLocked()
+	return s.openFileLocked()
+}
+
+func (s *Sink) openFileLocked() error {
+	if err := os.MkdirAll(filepath.Dir(s.filePath), 0o755); err != nil {
+		return err
+	}
+	f, err := os.OpenFile(s.filePath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
+	if err != nil {
+		return err
+	}
+	s.file = f
+	s.writer = bufio.NewWriterSize(f, 256*1024)
+	return nil
+}
+
+func (s *Sink) closeFileLocked() {
+	if s.writer != nil {
+		_ = s.writer.Flush()
+		s.writer = nil
+	}
+	if s.file != nil {
+		_ = s.file.Close()
+		s.file = nil
+	}
+}
+
+func (s *Sink) Start(ctx context.Context) error {
+	udpAddr, err := net.ResolveUDPAddr("udp", s.listen)
+	if err != nil {
+		return err
+	}
+	conn, err := net.ListenUDP("udp", udpAddr)
+	if err != nil {
+		return err
+	}
+	_ = conn.SetReadBuffer(4 * 1024 * 1024)
+	s.conn = conn
+
+	// Periodic flush so buffered entries appear quickly in Dokploy's Requests dashboard
+	go func() {
+		ticker := time.NewTicker(1 * time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				s.mu.Lock()
+				s.closeFileLocked()
+				s.mu.Unlock()
+				_ = conn.Close()
+				return
+			case <-ticker.C:
+				s.mu.Lock()
+				if s.writer != nil {
+					_ = s.writer.Flush()
+				}
+				s.mu.Unlock()
+			}
+		}
+	}()
+
+	go func() {
+		buf := make([]byte, 16*1024)
+		for {
+			n, _, readErr := conn.ReadFromUDP(buf)
+			if readErr != nil {
+				if ctx.Err() != nil {
+					return
+				}
+				continue
+			}
+			line := string(buf[:n])
+			entry, ok := s.ParseSyslogMessage(line, time.Now().UTC())
+			if !ok {
+				continue
+			}
+			encoded, err := json.Marshal(entry)
+			if err != nil {
+				continue
+			}
+			s.mu.Lock()
+			if s.writer != nil {
+				_, _ = s.writer.Write(encoded)
+				_ = s.writer.WriteByte('\n')
+			}
+			s.mu.Unlock()
+		}
+	}()
+
+	return nil
+}
+
+// ParseSyslogMessage converts HAProxy's RFC3164/tab-delimited log datagram into Dokploy's TraefikLogEntry.
+func (s *Sink) ParseSyslogMessage(raw string, now time.Time) (TraefikLogEntry, bool) {
+	// Strip syslog prefix up to "haproxy[pid]: "
+	payload := strings.TrimSpace(raw)
+	if idx := strings.Index(payload, "]: "); idx >= 0 {
+		payload = payload[idx+3:]
+	}
+	fields := strings.Split(payload, "\t")
+	if len(fields) < 22 {
+		return TraefikLogEntry{}, false
+	}
+
+	clientHost := cleanDash(fields[0])
+	clientPort := cleanDash(fields[1])
+	status, _ := strconv.Atoi(fields[2])
+	bytesOut, _ := strconv.ParseInt(fields[3], 10, 64)
+	bytesIn, _ := strconv.ParseInt(fields[4], 10, 64)
+	trMs, _ := strconv.ParseInt(fields[5], 10, 64)
+	taMs, _ := strconv.ParseInt(fields[6], 10, 64)
+	ttMs, _ := strconv.ParseInt(fields[7], 10, 64)
+	method := cleanDash(fields[8])
+	reqPath := cleanDash(fields[9])
+	reqQuery := cleanDash(fields[10])
+	reqProto := cleanDash(fields[11])
+	rawHost := decodeJSONEscaped(cleanDash(fields[12]))
+	userAgent := decodeJSONEscaped(cleanDash(fields[13]))
+	reqCT := decodeJSONEscaped(cleanDash(fields[14]))
+	resCT := decodeJSONEscaped(cleanDash(fields[15]))
+	routerName := cleanDash(fields[16])
+	serviceName := cleanDash(fields[17])
+	epName := cleanDash(fields[18])
+	scheme := cleanDash(fields[19])
+	serverAddr := cleanDash(fields[20])
+	if serverAddr == "-:-" {
+		serverAddr = ""
+	}
+	retries, _ := strconv.Atoi(fields[21])
+
+	tlsVer := ""
+	tlsCipher := ""
+	if len(fields) >= 24 {
+		tlsVer = cleanDash(fields[22])
+		tlsCipher = cleanDash(fields[23])
+	}
+
+	if reqQuery != "" && reqQuery != "-" {
+		reqPath = reqPath + reqQuery
+	}
+
+	reqHost := rawHost
+	reqPort := "-"
+	if h, p, err := net.SplitHostPort(rawHost); err == nil {
+		reqHost = h
+		reqPort = p
+	}
+
+	// Durations in Traefik JSON logs are nanoseconds
+	if trMs < 0 {
+		trMs = 0
+	}
+	if taMs < 0 {
+		taMs = ttMs
+	}
+	if taMs < 0 {
+		taMs = 0
+	}
+	originDurNs := trMs * 1_000_000
+	totalDurNs := taMs * 1_000_000
+	overheadNs := totalDurNs - originDurNs
+	if overheadNs < 0 {
+		overheadNs = 0
+	}
+
+	if scheme == "" {
+		scheme = "http"
+	}
+	if epName == "" {
+		epName = "web"
+	}
+
+	count := s.counter.Add(1)
+	isoNano := now.Format(time.RFC3339Nano)
+	isoSec := now.Format(time.RFC3339)
+
+	return TraefikLogEntry{
+		ClientAddr:            clientHost + ":" + clientPort,
+		ClientHost:            clientHost,
+		ClientPort:            clientPort,
+		ClientUsername:        "-",
+		DownstreamContentSize: bytesOut,
+		DownstreamStatus:      status,
+		Duration:              totalDurNs,
+		OriginContentSize:     bytesOut,
+		OriginDuration:        originDurNs,
+		OriginStatus:          status,
+		Overhead:              overheadNs,
+		RequestAddr:           rawHost,
+		RequestContentSize:    bytesIn,
+		RequestCount:          count,
+		RequestHost:           reqHost,
+		RequestMethod:         method,
+		RequestPath:           reqPath,
+		RequestPort:           reqPort,
+		RequestProtocol:       reqProto,
+		RequestScheme:         scheme,
+		RetryAttempts:         retries,
+		RouterName:            routerName,
+		ServiceAddr:           serverAddr,
+		ServiceName:           serviceName,
+		ServiceURL: ServiceURL{
+			Scheme: "http",
+			Host:   serverAddr,
+		},
+		StartLocal:            isoNano,
+		StartUTC:              isoNano,
+		DownstreamContentType: resCT,
+		OriginContentType:     resCT,
+		RequestContentType:    reqCT,
+		RequestUserAgent:      userAgent,
+		TLSVersion:            tlsVer,
+		TLSCipher:             tlsCipher,
+		EntryPointName:        epName,
+		Level:                 "info",
+		Msg:                   "",
+		Time:                  isoSec,
+	}, true
+}
+
+func cleanDash(v string) string {
+	v = strings.TrimSpace(v)
+	if v == "-" {
+		return ""
+	}
+	return v
+}
+
+// decodeJSONEscaped restores strings escaped by HAProxy's json(utf8s) converter (e.g. \t, \", \\)
+// so client-controlled headers containing tabs/newlines cannot split or forge log fields.
+func decodeJSONEscaped(v string) string {
+	if v == "" || !strings.ContainsRune(v, '\\') {
+		return v
+	}
+	var out string
+	if err := json.Unmarshal([]byte(`"`+v+`"`), &out); err == nil {
+		return out
+	}
+	return v
+}

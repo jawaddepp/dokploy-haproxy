@@ -1,0 +1,97 @@
+import fs from "node:fs";
+import path from "node:path";
+import { paths } from "@dokploy/server/constants";
+import {
+	getWebServerSettings,
+	updateWebServerSettings,
+} from "@dokploy/server/services/web-server-settings";
+import { scheduledJobs, scheduleJob } from "node-schedule";
+import { quote } from "shell-quote";
+import { execAsync } from "../process/execAsync";
+
+const LOG_CLEANUP_JOB_NAME = "access-log-cleanup";
+
+export const startLogCleanup = async (
+	cronExpression = "0 0 * * *",
+): Promise<boolean> => {
+	try {
+		const existingJob = scheduledJobs[LOG_CLEANUP_JOB_NAME];
+		if (existingJob) {
+			existingJob.cancel();
+		}
+
+		scheduleJob(LOG_CLEANUP_JOB_NAME, cronExpression, async () => {
+			try {
+				const { DYNAMIC_TRAEFIK_PATH } = paths();
+				const accessLogPath = path.join(DYNAMIC_TRAEFIK_PATH, "access.log");
+
+				if (!fs.existsSync(accessLogPath)) {
+					console.error("Access log file does not exist");
+					return;
+				}
+
+				// In-place rewrite: `mv` changes the inode and breaks file bind mounts.
+				const quotedLog = quote([accessLogPath]);
+				const quotedTmp = quote([`${accessLogPath}.tmp`]);
+				await execAsync(
+					`tail -n 1000 ${quotedLog} > ${quotedTmp} && cat ${quotedTmp} > ${quotedLog} && rm -f ${quotedTmp}`,
+				);
+
+				// Proxy can run as dokploy-haproxy or legacy dokploy-traefik (standalone or swarm task).
+				const { stdout: containerId } = await execAsync(
+					'docker ps -q --filter "name=^/?dokploy-haproxy(\\.|$)" --filter "status=running" | head -n 1; docker ps -q --filter "name=^/?dokploy-traefik(\\.|$)" --filter "status=running" | head -n 1',
+				);
+				const proxyContainerId = containerId.trim().split("\n")[0]?.trim();
+				if (!proxyContainerId) {
+					console.error("Proxy container not found, skipping log reopen");
+					return;
+				}
+				await execAsync(
+					`docker kill --signal=USR1 ${quote([proxyContainerId])}`,
+				);
+			} catch (error) {
+				console.error("Error during log cleanup:", error);
+			}
+		});
+
+		await updateWebServerSettings({
+			logCleanupCron: cronExpression,
+		});
+
+		return true;
+	} catch (error) {
+		console.error("Error starting log cleanup:", error);
+		return false;
+	}
+};
+
+export const stopLogCleanup = async (): Promise<boolean> => {
+	try {
+		const existingJob = scheduledJobs[LOG_CLEANUP_JOB_NAME];
+		if (existingJob) {
+			existingJob.cancel();
+		}
+
+		// Update database
+		await updateWebServerSettings({
+			logCleanupCron: null,
+		});
+
+		return true;
+	} catch (error) {
+		console.error("Error stopping log cleanup:", error);
+		return false;
+	}
+};
+
+export const getLogCleanupStatus = async (): Promise<{
+	enabled: boolean;
+	cronExpression: string | null;
+}> => {
+	const settings = await getWebServerSettings();
+	const cronExpression = settings?.logCleanupCron ?? null;
+	return {
+		enabled: cronExpression !== null,
+		cronExpression,
+	};
+};

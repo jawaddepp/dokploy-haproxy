@@ -1,0 +1,413 @@
+import {
+	existsSync,
+	mkdirSync,
+	readFileSync,
+	renameSync,
+	writeFileSync,
+} from "node:fs";
+import path from "node:path";
+import { quote } from "shell-quote";
+import { parse, stringify } from "yaml";
+import { z } from "zod";
+import { paths } from "../constants";
+import {
+	HAPROXY_CONTAINER_NAME,
+	LEGACY_TRAEFIK_CONTAINER_NAME,
+	PROXY_CONTAINER_NAME,
+} from "../setup/proxy-config";
+import { execAsync, execAsyncRemote } from "../utils/process/execAsync";
+
+const DURATION_REGEX = /^[0-9]+(us|ms|s|m|h|d)?$/;
+const POSITIVE_INT_REGEX = /^[0-9]+$/;
+const SAFE_ARG_REGEX = /^[A-Za-z0-9._:/+-]+$/;
+const FORBIDDEN_CHAR_REGEX = /["'\\$%;`{}]/;
+
+const ALLOWED_NUMERIC_DIRECTIVES = new Set([
+	"maxconn",
+	"nbthread",
+	"maxcompcpuusage",
+	"maxcomprate",
+	"maxpipes",
+	"retries",
+	"spread-checks",
+	"ulimit-n",
+]);
+
+const ALLOWED_HTTP_REUSE_MODES = new Set([
+	"never",
+	"safe",
+	"aggressive",
+	"always",
+]);
+
+const ALLOWED_BALANCE_MODES = new Set([
+	"roundrobin",
+	"leastconn",
+	"source",
+	"uri",
+	"first",
+	"random",
+	"static-rr",
+]);
+
+const ALLOWED_TIMEOUT_SUBTYPES = new Set([
+	"connect",
+	"client",
+	"server",
+	"tunnel",
+	"http-request",
+	"http-keep-alive",
+	"queue",
+	"check",
+	"client-fin",
+	"server-fin",
+	"tarpit",
+]);
+
+const ALLOWED_OPTION_SUBTYPES = new Set([
+	"httplog",
+	"tcplog",
+	"dontlognull",
+	"dontlog-normal",
+	"forwardfor",
+	"http-keep-alive",
+	"http-server-close",
+	"httpclose",
+	"redispatch",
+	"abortonclose",
+	"splice-auto",
+	"splice-request",
+	"splice-response",
+	"tcp-smart-accept",
+	"tcp-smart-connect",
+	"tcpka",
+	"clitcpka",
+	"srvtcpka",
+	"contstats",
+	"log-health-checks",
+	"prefer-last-server",
+	"allbackups",
+	"http-buffer-request",
+	"socket-stats",
+]);
+
+const ALLOWED_TUNE_DIRECTIVES = new Set([
+	"tune.bufsize",
+	"tune.maxrewrite",
+	"tune.maxaccept",
+	"tune.maxpollevents",
+	"tune.idletimer",
+	"tune.rcvbuf.client",
+	"tune.rcvbuf.server",
+	"tune.sndbuf.client",
+	"tune.sndbuf.server",
+	"tune.pipesize",
+	"tune.http.maxhdr",
+	"tune.http.cookielen",
+	"tune.http.logurilen",
+	"tune.h2.initial-window-size",
+	"tune.h2.fe.initial-window-size",
+	"tune.h2.be.initial-window-size",
+	"tune.h2.max-concurrent-streams",
+	"tune.h2.fe.max-concurrent-streams",
+	"tune.h2.be.max-concurrent-streams",
+	"tune.h2.header-table-size",
+	"tune.ssl.cachesize",
+	"tune.ssl.lifetime",
+	"tune.ssl.maxrecord",
+	"tune.ssl.default-dh-param",
+	"tune.comp.maxlevel",
+	"tune.listener.default-shards",
+	"tune.listener.multi-queue",
+	"tune.quic.max-frame-loss",
+	"tune.quic.frontend.max-idle-timeout",
+	"tune.quic.frontend.conn-tx-buffers.limit",
+	"tune.memory.hot-size",
+	"tune.stick-counters",
+	"tune.vars.global-max-size",
+	"tune.vars.proc-max-size",
+	"tune.vars.reqres-max-size",
+	"tune.vars.sess-max-size",
+	"tune.vars.txn-max-size",
+]);
+
+export const isSafeHaproxyCustomDirective = (line: string): boolean => {
+	for (let i = 0; i < line.length; i++) {
+		const code = line.charCodeAt(i);
+		if (code < 0x20 || code === 0x7f) {
+			return false;
+		}
+	}
+	const trimmed = line.trim();
+	if (!trimmed || trimmed.startsWith("#")) {
+		return true;
+	}
+	if (FORBIDDEN_CHAR_REGEX.test(trimmed)) {
+		return false;
+	}
+	const parts = trimmed.split(/\s+/);
+	if (parts.length === 0 || !parts.every((p) => SAFE_ARG_REGEX.test(p))) {
+		return false;
+	}
+	const first = (parts[0] ?? "").toLowerCase();
+	if (ALLOWED_NUMERIC_DIRECTIVES.has(first)) {
+		return parts.length === 2 && POSITIVE_INT_REGEX.test(parts[1] ?? "");
+	}
+	if (first === "http-reuse") {
+		return (
+			parts.length === 2 &&
+			ALLOWED_HTTP_REUSE_MODES.has((parts[1] ?? "").toLowerCase())
+		);
+	}
+	if (first === "balance") {
+		return (
+			parts.length === 2 &&
+			ALLOWED_BALANCE_MODES.has((parts[1] ?? "").toLowerCase())
+		);
+	}
+	if (first === "timeout") {
+		return (
+			parts.length === 3 &&
+			ALLOWED_TIMEOUT_SUBTYPES.has((parts[1] ?? "").toLowerCase()) &&
+			DURATION_REGEX.test(parts[2] ?? "")
+		);
+	}
+	if (first === "option") {
+		return (
+			parts.length === 2 &&
+			ALLOWED_OPTION_SUBTYPES.has((parts[1] ?? "").toLowerCase())
+		);
+	}
+	if (first === "no") {
+		return (
+			parts.length === 3 &&
+			(parts[1] ?? "").toLowerCase() === "option" &&
+			ALLOWED_OPTION_SUBTYPES.has((parts[2] ?? "").toLowerCase())
+		);
+	}
+	if (first === "compression") {
+		const sub = (parts[1] ?? "").toLowerCase();
+		if (sub === "offload") return parts.length === 2;
+		if (sub === "algo")
+			return parts.length === 3 && (parts[2] ?? "").toLowerCase() === "gzip";
+		if (sub === "minsize-res")
+			return parts.length === 3 && POSITIVE_INT_REGEX.test(parts[2] ?? "");
+		if (sub === "type") return parts.length >= 3;
+		return false;
+	}
+	if (ALLOWED_TUNE_DIRECTIVES.has(first)) {
+		return parts.length === 2;
+	}
+	return false;
+};
+
+const safeCustomDirectiveSchema = z
+	.string()
+	.max(500)
+	.refine(
+		isSafeHaproxyCustomDirective,
+		"Directive is not permitted in HAProxy custom tuning",
+	);
+
+export const haproxyTuningSchema = z.object({
+	maxconn: z.number().int().min(100).max(1_000_000).default(20000),
+	nbthread: z.number().int().min(0).max(128).default(0),
+	http3: z.boolean().default(true),
+	defaultBalance: z
+		.enum(["leastconn", "roundrobin", "source", "uri", "first", "random"])
+		.default("leastconn"),
+	timeoutConnect: z.string().regex(DURATION_REGEX).default("5s"),
+	timeoutClient: z.string().regex(DURATION_REGEX).default("60s"),
+	timeoutServer: z.string().regex(DURATION_REGEX).default("60s"),
+	timeoutTunnel: z.string().regex(DURATION_REGEX).default("1h"),
+	timeoutHttpRequest: z.string().regex(DURATION_REGEX).default("10s"),
+	timeoutHttpKeepAlive: z.string().regex(DURATION_REGEX).default("15s"),
+	tlsMinVersion: z.enum(["TLSv1.2", "TLSv1.3"]).default("TLSv1.2"),
+	enableCompression: z.boolean().default(true),
+	enableSecurityHeaders: z.boolean().default(true),
+	hstsMaxAge: z.number().int().min(0).max(63_072_000).default(0),
+	customGlobal: z.array(safeCustomDirectiveSchema).max(50).optional(),
+	customDefaults: z.array(safeCustomDirectiveSchema).max(50).optional(),
+});
+
+export type HaproxyTuningConfig = z.infer<typeof haproxyTuningSchema>;
+
+export const DEFAULT_HAPROXY_TUNING: HaproxyTuningConfig =
+	haproxyTuningSchema.parse({});
+
+export interface HaproxyRuntimeStatus {
+	engine: "haproxy";
+	haproxy: {
+		running: boolean;
+		pid: number;
+		version: string;
+		startedAt: string;
+		reloadCount: number;
+		lastReloadAt: string;
+		lastError?: string;
+		configHash: string;
+		info?: Record<string, string>;
+	};
+	routers: number;
+	services: number;
+	middlewares: number;
+	certificates: {
+		total: number;
+		acme: number;
+		custom: number;
+		domains: string[];
+		lastError?: string;
+	};
+	tuning: HaproxyTuningConfig;
+	warnings: string[];
+}
+
+export const haproxyTuningFilePath = (serverId?: string | null) =>
+	path.join(paths(!!serverId).DYNAMIC_TRAEFIK_PATH, "haproxy-tuning.yml");
+
+export const readHaproxyTuning = async (
+	serverId?: string | null,
+): Promise<HaproxyTuningConfig> => {
+	const file = haproxyTuningFilePath(serverId);
+	let raw = "";
+	if (serverId) {
+		const { stdout } = await execAsyncRemote(
+			serverId,
+			`cat ${quote([file])} 2>/dev/null || true`,
+		);
+		raw = stdout;
+	} else if (existsSync(file)) {
+		raw = readFileSync(file, "utf8");
+	}
+	if (!raw.trim()) {
+		return { ...DEFAULT_HAPROXY_TUNING };
+	}
+	try {
+		const parsed = parse(raw) ?? {};
+		const result = haproxyTuningSchema.safeParse({
+			...DEFAULT_HAPROXY_TUNING,
+			...parsed,
+		});
+		return result.success ? result.data : { ...DEFAULT_HAPROXY_TUNING };
+	} catch {
+		return { ...DEFAULT_HAPROXY_TUNING };
+	}
+};
+
+export const writeHaproxyTuning = async (
+	input: HaproxyTuningConfig,
+	serverId?: string | null,
+): Promise<HaproxyTuningConfig> => {
+	const validated = haproxyTuningSchema.parse(input);
+	const yamlStr = stringify(validated);
+	const file = haproxyTuningFilePath(serverId);
+	const tmp = `${file}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}.tmp`;
+
+	if (serverId) {
+		const dir = path.dirname(file);
+		await execAsyncRemote(
+			serverId,
+			`mkdir -p ${quote([dir])} && cat > ${quote([tmp])} && mv ${quote([tmp])} ${quote([file])}`,
+			undefined,
+			yamlStr,
+		);
+		return validated;
+	}
+
+	mkdirSync(path.dirname(file), { recursive: true });
+	writeFileSync(tmp, yamlStr, "utf8");
+	renameSync(tmp, file);
+	return validated;
+};
+
+export const resolveActiveProxyContainerName = async (
+	serverId?: string,
+): Promise<string> => {
+	const cmd = `
+for name in ${PROXY_CONTAINER_NAME} ${HAPROXY_CONTAINER_NAME} ${LEGACY_TRAEFIK_CONTAINER_NAME}; do
+	if docker service inspect "$name" >/dev/null 2>&1 || docker container inspect "$name" >/dev/null 2>&1; then
+		echo "$name"
+		exit 0
+	fi
+done
+echo "${PROXY_CONTAINER_NAME}"`;
+	try {
+		const { stdout } = serverId
+			? await execAsyncRemote(serverId, cmd)
+			: await execAsync(cmd);
+		return stdout.trim() || PROXY_CONTAINER_NAME;
+	} catch {
+		return PROXY_CONTAINER_NAME;
+	}
+};
+
+const runInProxyContainer = async (innerCmd: string, serverId?: string) => {
+	const cmd = `
+cid=$(docker ps -q --filter "name=^/?${HAPROXY_CONTAINER_NAME}(\\.|$)" --filter "status=running" | head -n 1)
+if [ -z "$cid" ]; then
+	cid=$(docker ps -q --filter "name=^/?${LEGACY_TRAEFIK_CONTAINER_NAME}(\\.|$)" --filter "status=running" | head -n 1)
+fi
+if [ -z "$cid" ]; then
+	echo "__NOT_RUNNING__"
+	exit 0
+fi
+docker exec "$cid" sh -c ${quote([innerCmd])}`;
+	let timer: ReturnType<typeof setTimeout> | undefined;
+	try {
+		const execPromise = serverId
+			? execAsyncRemote(serverId, cmd)
+			: execAsync(cmd);
+		const timeoutPromise = new Promise<never>((_, reject) => {
+			timer = setTimeout(
+				() => reject(new Error("Proxy command timed out")),
+				15_000,
+			);
+		});
+		const { stdout } = await Promise.race([execPromise, timeoutPromise]);
+		return stdout;
+	} catch {
+		return "__UNAVAILABLE__";
+	} finally {
+		if (timer) clearTimeout(timer);
+	}
+};
+
+export const getHaproxyRuntimeStatus = async (
+	serverId?: string,
+): Promise<HaproxyRuntimeStatus | null> => {
+	const out = await runInProxyContainer(
+		'/usr/local/bin/dokploy-haproxy-ctrl -status 2>/dev/null || wget -qO- http://127.0.0.1:9402/api/haproxy/status 2>/dev/null || echo "__UNAVAILABLE__"',
+		serverId,
+	);
+	const trimmed = out.trim();
+	if (
+		!trimmed ||
+		trimmed === "__NOT_RUNNING__" ||
+		trimmed === "__UNAVAILABLE__"
+	) {
+		return null;
+	}
+	try {
+		return JSON.parse(trimmed) as HaproxyRuntimeStatus;
+	} catch {
+		return null;
+	}
+};
+
+export const readGeneratedHaproxyConfig = async (
+	serverId?: string,
+): Promise<string | null> => {
+	const out = await runInProxyContainer(
+		"cat /var/lib/dokploy-haproxy/haproxy.cfg 2>/dev/null || true",
+		serverId,
+	);
+	const trimmed = out.trim();
+	if (
+		!trimmed ||
+		trimmed === "__NOT_RUNNING__" ||
+		trimmed === "__UNAVAILABLE__"
+	) {
+		return null;
+	}
+	return out;
+};

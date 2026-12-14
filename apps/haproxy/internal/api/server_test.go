@@ -1,0 +1,65 @@
+package api
+
+import (
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+
+	"github.com/dokploy/dokploy-haproxy/internal/config"
+	"github.com/dokploy/dokploy-haproxy/internal/haproxy"
+)
+
+type stubProvider struct {
+	dyn *config.DynamicConfig
+}
+
+func (s *stubProvider) HAProxyStatus() haproxy.StatusSnapshot {
+	return haproxy.StatusSnapshot{Running: true, Version: "3.4.7"}
+}
+func (s *stubProvider) CurrentDynamic() *config.DynamicConfig { return s.dyn }
+func (s *stubProvider) CurrentTuning() config.TuningConfig    { return config.DefaultTuning() }
+func (s *stubProvider) CurrentConfig() (string, error)        { return "global\n", nil }
+func (s *stubProvider) CertSummary() CertSummary              { return CertSummary{} }
+func (s *stubProvider) Warnings() []string                    { return nil }
+
+func TestAPIRedactsBasicAuthPasswordHashes(t *testing.T) {
+	dyn := config.NewDynamicConfig()
+	secretHash := "$2b$10$abcdefghijklmnopqrstuv1234567890ABCDEFGHIJKLMNOPQRSTUV"
+	dyn.HTTP.Middlewares["admin-auth@file"] = &config.HTTPMiddleware{
+		Provider: "file",
+		BasicAuth: &config.BasicAuthMW{
+			Users: []string{"alice:" + secretHash, "bob:{SHA}secretsha1hash"},
+			Realm: "Restricted",
+		},
+	}
+
+	srv := NewServer("127.0.0.1:0", &stubProvider{dyn: dyn})
+	handler := srv.Handler()
+
+	for _, ep := range []string{"/api/rawdata", "/api/http/middlewares"} {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodGet, ep, nil)
+		handler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("%s returned status %d", ep, rec.Code)
+		}
+		body := rec.Body.String()
+		if strings.Contains(body, secretHash) || strings.Contains(body, "secretsha1hash") {
+			t.Fatalf("%s leaked password hash in response: %s", ep, body)
+		}
+		if !strings.Contains(body, "alice:[redacted]") || !strings.Contains(body, "bob:[redacted]") {
+			t.Fatalf("%s expected redacted usernames, got: %s", ep, body)
+		}
+		var parsed any
+		if err := json.Unmarshal([]byte(body), &parsed); err != nil {
+			t.Fatalf("%s returned invalid JSON: %v", ep, err)
+		}
+	}
+
+	// Ensure original in-memory BasicAuth config was NOT mutated by redaction
+	if dyn.HTTP.Middlewares["admin-auth@file"].BasicAuth.Users[0] != "alice:"+secretHash {
+		t.Fatalf("redaction mutated original BasicAuth users slice")
+	}
+}

@@ -1,0 +1,1111 @@
+package docker
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/url"
+	"os"
+	"regexp"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/dokploy/dokploy-haproxy/internal/config"
+)
+
+var (
+	validLabelNameRe  = regexp.MustCompile(`^[A-Za-z0-9_-]+$`)
+	containerIDHexRe  = regexp.MustCompile(`[0-9a-f]{64}`)
+)
+
+type Watcher struct {
+	mu               sync.Mutex
+	socketPath       string
+	defaultNetwork   string
+	exposedByDefault bool
+	enableDocker     bool
+	enableSwarm      bool
+	defaultRule      string
+	lastInternalNets map[string]bool
+	hasInternalNets  bool
+	client           *http.Client
+	streamClient     *http.Client
+}
+
+type Options struct {
+	SocketPath       string
+	DefaultNetwork   string
+	ExposedByDefault bool
+	EnableDocker     bool
+	EnableSwarm      bool
+	DefaultRule      string
+}
+
+func NewWatcher(opts Options) *Watcher {
+	sock := opts.SocketPath
+	if sock == "" {
+		sock = "/var/run/docker.sock"
+	}
+	sock = strings.TrimPrefix(sock, "unix://")
+	if opts.DefaultNetwork == "" {
+		opts.DefaultNetwork = "dokploy-network"
+	}
+
+	dial := func(ctx context.Context, _, _ string) (net.Conn, error) {
+		var d net.Dialer
+		return d.DialContext(ctx, "unix", sock)
+	}
+
+	return &Watcher{
+		socketPath:       sock,
+		defaultNetwork:   opts.DefaultNetwork,
+		exposedByDefault: opts.ExposedByDefault,
+		enableDocker:     opts.EnableDocker,
+		enableSwarm:      opts.EnableSwarm,
+		defaultRule:      opts.DefaultRule,
+		client: &http.Client{
+			Timeout:   10 * time.Second,
+			Transport: &http.Transport{DialContext: dial},
+		},
+		streamClient: &http.Client{
+			Transport: &http.Transport{DialContext: dial},
+		},
+	}
+}
+
+type dockerContainer struct {
+	ID              string            `json:"Id"`
+	Names           []string          `json:"Names"`
+	State           string            `json:"State"`
+	Status          string            `json:"Status"`
+	Labels          map[string]string `json:"Labels"`
+	Ports           []dockerPort      `json:"Ports"`
+	NetworkSettings struct {
+		Networks map[string]struct {
+			IPAddress string `json:"IPAddress"`
+		} `json:"Networks"`
+	} `json:"NetworkSettings"`
+}
+
+type dockerNetwork struct {
+	Name     string `json:"Name"`
+	Internal bool   `json:"Internal"`
+}
+
+type dockerPort struct {
+	PrivatePort int    `json:"PrivatePort"`
+	Type        string `json:"Type"`
+}
+
+type swarmService struct {
+	ID   string `json:"ID"`
+	Spec struct {
+		Name   string            `json:"Name"`
+		Labels map[string]string `json:"Labels"`
+	} `json:"Spec"`
+	Endpoint struct {
+		VirtualIPs []struct {
+			NetworkID string `json:"NetworkID"`
+			Addr      string `json:"Addr"`
+		} `json:"VirtualIPs"`
+	} `json:"Endpoint"`
+}
+
+// Watch streams Docker container/service/network events and invokes onChange (debounced).
+func (w *Watcher) Watch(ctx context.Context, onChange func()) {
+	if !w.enableDocker && !w.enableSwarm {
+		return
+	}
+
+	filters := url.QueryEscape(`{"type":["container","service","network"]}`)
+	endpoint := "http://docker/events?filters=" + filters
+	backoff := time.Second
+
+	for {
+		if ctx.Err() != nil {
+			return
+		}
+		err := w.streamEvents(ctx, endpoint, onChange)
+		if ctx.Err() != nil {
+			return
+		}
+		if err != nil {
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(backoff):
+				if backoff < 15*time.Second {
+					backoff *= 2
+				}
+			}
+		} else {
+			backoff = time.Second
+		}
+	}
+}
+
+func (w *Watcher) streamEvents(ctx context.Context, endpoint string, onChange func()) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return err
+	}
+	resp, err := w.streamClient.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("docker events status %d", resp.StatusCode)
+	}
+
+	scanner := bufio.NewScanner(resp.Body)
+	scanner.Buffer(make([]byte, 0, 16*1024), 256*1024)
+	for scanner.Scan() {
+		var evt struct {
+			Type   string `json:"Type"`
+			Action string `json:"Action"`
+			Actor  struct {
+				Attributes map[string]string `json:"Attributes"`
+			} `json:"Actor"`
+		}
+		if json.Unmarshal(scanner.Bytes(), &evt) != nil {
+			continue
+		}
+		// Match Docker's "health_status: healthy" / "health_status: unhealthy" prefix as well as core lifecycle events.
+		relevant := strings.HasPrefix(evt.Action, "health_status")
+		if !relevant {
+			switch evt.Action {
+			case "start", "stop", "die", "destroy", "pause", "unpause",
+				"update", "remove", "connect", "disconnect":
+				relevant = true
+			}
+		}
+		if !relevant {
+			continue
+		}
+		// Skip container events for unlabeled containers when exposedByDefault=false to avoid churn during builds/crons.
+		if evt.Type == "container" && !w.exposedByDefault && len(evt.Actor.Attributes) > 0 {
+			if !isEnabled(evt.Actor.Attributes, false) {
+				continue
+			}
+		}
+		onChange()
+	}
+	return scanner.Err()
+}
+
+// Discover fetches current Docker containers & Swarm services and converts their labels into DynamicConfig.
+func (w *Watcher) Discover(ctx context.Context) (*config.DynamicConfig, []string) {
+	out := config.NewDynamicConfig()
+	var errs []string
+
+	if w.enableDocker {
+		internalNets, netErr := w.listInternalNetworks(ctx)
+		if netErr != nil {
+			errs = append(errs, fmt.Sprintf("docker list networks: %v", netErr))
+			w.mu.Lock()
+			if w.hasInternalNets {
+				internalNets = w.lastInternalNets
+			}
+			hasPrev := w.hasInternalNets
+			w.mu.Unlock()
+			if !hasPrev {
+				// Fail closed: never expose containers without knowing which Docker networks are `internal: true`.
+				goto discoverSwarm
+			}
+		} else {
+			w.mu.Lock()
+			w.lastInternalNets = internalNets
+			w.hasInternalNets = true
+			w.mu.Unlock()
+		}
+
+		containers, err := w.listContainers(ctx)
+		if err != nil {
+			errs = append(errs, fmt.Sprintf("docker list containers: %v", err))
+		} else {
+			proxyNets := detectProxyNetworks(containers, w.defaultNetwork)
+			sort.Slice(containers, func(i, j int) bool { return containers[i].ID < containers[j].ID })
+			for _, c := range containers {
+				if strings.ToLower(c.State) != "running" {
+					continue
+				}
+				// Skip containers failing their Docker HEALTHCHECK so failing replicas don't receive traffic.
+				if strings.Contains(strings.ToLower(c.Status), "(unhealthy)") {
+					continue
+				}
+				if !isEnabled(c.Labels, w.exposedByDefault) {
+					continue
+				}
+				targetNet, explicitNet := w.resolveNetworkName(c.Labels, "traefik.docker.network")
+				ip := pickContainerIP(c, targetNet, explicitNet, internalNets, proxyNets)
+				if ip == "" {
+					continue
+				}
+				defaultPort := pickDefaultPort(c.Ports)
+				name := cleanContainerName(c.Names, c.ID)
+				doc := ParseLabels(name, ip, defaultPort, c.Labels, "docker", w.defaultRule)
+				config.MergeDynamic(out, doc, "docker")
+			}
+		}
+	}
+
+discoverSwarm:
+	if w.enableSwarm {
+		services, err := w.listSwarmServices(ctx)
+		if err == nil {
+			sort.Slice(services, func(i, j int) bool { return services[i].ID < services[j].ID })
+			for _, svc := range services {
+				if !isEnabled(svc.Spec.Labels, w.exposedByDefault) {
+					continue
+				}
+				// In Docker Swarm, service name resolves via Docker embedded DNS (127.0.0.11) on overlay networks.
+				host := svc.Spec.Name
+				if host == "" {
+					continue
+				}
+				doc := ParseLabels(host, host, 80, svc.Spec.Labels, "swarm", w.defaultRule)
+				config.MergeDynamic(out, doc, "swarm")
+			}
+		}
+	}
+
+	return out, errs
+}
+
+func (w *Watcher) listContainers(ctx context.Context) ([]dockerContainer, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://docker/containers/json", nil)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := w.client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+		return nil, fmt.Errorf("status %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+	}
+	var list []dockerContainer
+	if err := json.NewDecoder(resp.Body).Decode(&list); err != nil {
+		return nil, err
+	}
+	return list, nil
+}
+
+func (w *Watcher) listSwarmServices(ctx context.Context) ([]swarmService, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://docker/services", nil)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := w.client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("swarm unavailable (status %d)", resp.StatusCode)
+	}
+	var list []swarmService
+	if err := json.NewDecoder(resp.Body).Decode(&list); err != nil {
+		return nil, err
+	}
+	return list, nil
+}
+
+func isEnabled(labels map[string]string, exposedByDefault bool) bool {
+	if v, ok := labels["haproxy.enable"]; ok {
+		return strings.EqualFold(strings.TrimSpace(v), "true")
+	}
+	if v, ok := labels["traefik.enable"]; ok {
+		return strings.EqualFold(strings.TrimSpace(v), "true")
+	}
+	return exposedByDefault
+}
+
+func (w *Watcher) listInternalNetworks(ctx context.Context) (map[string]bool, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://docker/networks", nil)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := w.client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("status %d", resp.StatusCode)
+	}
+	var nets []dockerNetwork
+	if err := json.NewDecoder(resp.Body).Decode(&nets); err != nil {
+		return nil, err
+	}
+	out := make(map[string]bool)
+	for _, n := range nets {
+		if n.Internal && n.Name != "" {
+			out[n.Name] = true
+		}
+	}
+	return out, nil
+}
+
+// detectProxyNetworks discovers the Docker networks attached to this proxy container so we never
+// route to containers on isolated networks that HAProxy cannot (and must not) reach.
+// Fails closed to defaultNetwork when self-identity cannot be resolved.
+func detectProxyNetworks(containers []dockerContainer, defaultNetwork string) map[string]bool {
+	candidates := selfContainerIDCandidates()
+	for _, c := range containers {
+		matched := false
+		for _, id := range candidates {
+			if id != "" && (c.ID == id || strings.HasPrefix(c.ID, id)) {
+				matched = true
+				break
+			}
+		}
+		if matched {
+			nets := make(map[string]bool, len(c.NetworkSettings.Networks))
+			for name := range c.NetworkSettings.Networks {
+				nets[name] = true
+			}
+			if len(nets) > 0 {
+				return nets
+			}
+		}
+	}
+	if defaultNetwork != "" {
+		return map[string]bool{defaultNetwork: true}
+	}
+	return nil
+}
+
+func selfContainerIDCandidates() []string {
+	seen := make(map[string]bool)
+	var out []string
+	add := func(s string) {
+		s = strings.TrimSpace(s)
+		if s != "" && !seen[s] {
+			seen[s] = true
+			out = append(out, s)
+		}
+	}
+	if host, err := os.Hostname(); err == nil {
+		add(host)
+	}
+	for _, procPath := range []string{"/proc/self/mountinfo", "/proc/self/cgroup"} {
+		if b, err := os.ReadFile(procPath); err == nil {
+			for _, m := range containerIDHexRe.FindAllString(string(b), -1) {
+				add(m)
+			}
+		}
+	}
+	return out
+}
+
+func (w *Watcher) resolveNetworkName(labels map[string]string, labelKey string) (string, bool) {
+	if v := strings.TrimSpace(labels["haproxy.network"]); v != "" {
+		return v, true
+	}
+	if v := strings.TrimSpace(labels[labelKey]); v != "" {
+		return v, true
+	}
+	return w.defaultNetwork, false
+}
+
+// pickContainerIP enforces strict network isolation:
+// 1. Never selects an IP from any Docker network marked `internal: true`.
+// 2. If the container explicitly pinned `traefik.docker.network` / `haproxy.network`, strictly requires that network.
+// 3. Otherwise prefers defaultNetwork (`dokploy-network`), and falls back ONLY to non-internal networks
+//    shared with the proxy container (preserving Dokploy `isolatedDeployment` networks while isolating internal-only containers).
+func pickContainerIP(c dockerContainer, preferredNetwork string, explicitNetwork bool, internalNets, proxyNets map[string]bool) string {
+	isAllowedNet := func(name string) bool {
+		if internalNets[name] {
+			return false
+		}
+		if len(proxyNets) > 0 && !proxyNets[name] {
+			return false
+		}
+		return true
+	}
+
+	if preferredNetwork != "" {
+		if n, ok := c.NetworkSettings.Networks[preferredNetwork]; ok && n.IPAddress != "" && isAllowedNet(preferredNetwork) {
+			return n.IPAddress
+		}
+		// If the container explicitly pinned a network, never fall back to a different network.
+		if explicitNetwork {
+			return ""
+		}
+	}
+	if n, ok := c.NetworkSettings.Networks["dokploy-network"]; ok && n.IPAddress != "" && isAllowedNet("dokploy-network") {
+		return n.IPAddress
+	}
+
+	keys := make([]string, 0, len(c.NetworkSettings.Networks))
+	for k := range c.NetworkSettings.Networks {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		if !isAllowedNet(k) {
+			continue
+		}
+		if ip := c.NetworkSettings.Networks[k].IPAddress; ip != "" {
+			return ip
+		}
+	}
+	return ""
+}
+
+func pickDefaultPort(ports []dockerPort) int {
+	for _, p := range ports {
+		if p.Type == "" || p.Type == "tcp" {
+			if p.PrivatePort > 0 {
+				return p.PrivatePort
+			}
+		}
+	}
+	return 80
+}
+
+func cleanContainerName(names []string, id string) string {
+	if len(names) > 0 && names[0] != "" {
+		return strings.TrimPrefix(names[0], "/")
+	}
+	if len(id) > 12 {
+		return id[:12]
+	}
+	return id
+}
+
+// ParseLabels translates Traefik v2/v3 Docker/Swarm labels AND native haproxy.* tuning labels into DynamicConfig.
+func ParseLabels(resourceName, targetHost string, defaultPort int, labels map[string]string, provider, defaultRule string) *config.DynamicConfig {
+	doc := config.NewDynamicConfig()
+	if defaultPort <= 0 {
+		defaultPort = 80
+	}
+
+	// Normalize label keys (preserve original value casing)
+	svcPorts := make(map[string]int)
+	svcSchemes := make(map[string]string)
+	svcPassHost := make(map[string]bool)
+	svcSetPassHost := make(map[string]bool)
+	svcTune := &config.ServiceTune{}
+	routerTune := &config.RouterTune{}
+
+	// Native haproxy.* tuning overrides
+	if v := strings.TrimSpace(labels["haproxy.balance"]); v != "" {
+		svcTune.Balance = v
+	}
+	if v := strings.TrimSpace(labels["haproxy.maxconn"]); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 {
+			svcTune.MaxConn = n
+		}
+	}
+	if v := strings.TrimSpace(labels["haproxy.backend.proto"]); v != "" {
+		svcTune.Proto = v
+	}
+	if v := strings.TrimSpace(labels["haproxy.timeout.server"]); v != "" {
+		svcTune.TimeoutServer = v
+	}
+	if v := strings.TrimSpace(labels["haproxy.timeout.tunnel"]); v != "" {
+		svcTune.TimeoutTunnel = v
+	}
+	if v := strings.TrimSpace(labels["haproxy.ratelimit.rate"]); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 {
+			routerTune.RateLimitRate = n
+		}
+	}
+	if v := strings.TrimSpace(labels["haproxy.ratelimit.period"]); v != "" {
+		routerTune.RateLimitPeriod = v
+	}
+
+	keys := make([]string, 0, len(labels))
+	for k := range labels {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+
+	for _, rawKey := range keys {
+		val := strings.TrimSpace(labels[rawKey])
+		lowerKey := strings.ToLower(rawKey)
+		if !strings.HasPrefix(lowerKey, "traefik.") {
+			continue
+		}
+		parts := strings.Split(rawKey, ".")
+		if len(parts) < 4 {
+			continue
+		}
+		section := strings.ToLower(parts[1])
+		kind := strings.ToLower(parts[2])
+		name := parts[3]
+		if !validLabelNameRe.MatchString(name) {
+			continue
+		}
+
+		switch section {
+		case "http":
+			switch kind {
+			case "routers":
+				r := doc.HTTP.Routers[name]
+				if r == nil {
+					r = &config.HTTPRouter{Provider: provider}
+					doc.HTTP.Routers[name] = r
+				}
+				rest := strings.ToLower(strings.Join(parts[4:], "."))
+				switch rest {
+				case "rule":
+					r.Rule = val
+				case "entrypoints":
+					r.EntryPoints = splitCSV(val)
+				case "service":
+					r.Service = val
+				case "middlewares":
+					r.Middlewares = splitCSV(val)
+				case "priority":
+					if p, err := strconv.Atoi(val); err == nil {
+						r.Priority = p
+					}
+				case "tls":
+					if strings.EqualFold(val, "true") && r.TLS == nil {
+						r.TLS = &config.RouterTLS{}
+					}
+				case "tls.certresolver":
+					if r.TLS == nil {
+						r.TLS = &config.RouterTLS{}
+					}
+					r.TLS.CertResolver = val
+				case "tls.options":
+					if r.TLS == nil {
+						r.TLS = &config.RouterTLS{}
+					}
+					r.TLS.Options = val
+				default:
+					if strings.HasPrefix(rest, "tls.domains[") {
+						applyRouterTLSDomainLabel(r, rest, val)
+					}
+				}
+			case "services":
+				rest := strings.ToLower(strings.Join(parts[4:], "."))
+				svc := doc.HTTP.Services[name]
+				if svc == nil {
+					svc = &config.HTTPService{
+						Provider:     provider,
+						LoadBalancer: &config.HTTPLoadBalancer{},
+					}
+					doc.HTTP.Services[name] = svc
+				}
+				switch rest {
+				case "loadbalancer.server.port":
+					if p, err := strconv.Atoi(val); err == nil && p > 0 {
+						svcPorts[name] = p
+					}
+				case "loadbalancer.server.scheme":
+					svcSchemes[name] = val
+				case "loadbalancer.passhostheader":
+					svcPassHost[name] = strings.EqualFold(val, "true")
+					svcSetPassHost[name] = true
+				case "loadbalancer.sticky.cookie.name":
+					ensureSticky(svc).Cookie.Name = val
+				case "loadbalancer.sticky.cookie.secure":
+					ensureSticky(svc).Cookie.Secure = strings.EqualFold(val, "true")
+				case "loadbalancer.sticky.cookie.httponly":
+					ensureSticky(svc).Cookie.HTTPOnly = strings.EqualFold(val, "true")
+				case "loadbalancer.sticky.cookie.samesite":
+					ensureSticky(svc).Cookie.SameSite = val
+				case "loadbalancer.healthcheck.path":
+					ensureHC(svc).Path = val
+				case "loadbalancer.healthcheck.interval":
+					ensureHC(svc).Interval = val
+				case "loadbalancer.healthcheck.timeout":
+					ensureHC(svc).Timeout = val
+				case "loadbalancer.healthcheck.method":
+					ensureHC(svc).Method = val
+				case "loadbalancer.healthcheck.hostname":
+					ensureHC(svc).Hostname = val
+				}
+			case "middlewares":
+				applyMiddlewareLabel(doc, name, parts[4:], val, provider)
+			}
+		case "tcp":
+			switch kind {
+			case "routers":
+				r := doc.TCP.Routers[name]
+				if r == nil {
+					r = &config.TCPRouter{Provider: provider}
+					doc.TCP.Routers[name] = r
+				}
+				rest := strings.ToLower(strings.Join(parts[4:], "."))
+				switch rest {
+				case "rule":
+					r.Rule = val
+				case "entrypoints":
+					r.EntryPoints = splitCSV(val)
+				case "service":
+					r.Service = val
+				case "priority":
+					if p, err := strconv.Atoi(val); err == nil {
+						r.Priority = p
+					}
+				case "tls":
+					if strings.EqualFold(val, "true") && r.TLS == nil {
+						r.TLS = &config.TCPRouterTLS{}
+					}
+				case "tls.passthrough":
+					if r.TLS == nil {
+						r.TLS = &config.TCPRouterTLS{}
+					}
+					r.TLS.Passthrough = strings.EqualFold(val, "true")
+				case "tls.certresolver":
+					if r.TLS == nil {
+						r.TLS = &config.TCPRouterTLS{}
+					}
+					r.TLS.CertResolver = val
+				}
+			case "services":
+				rest := strings.ToLower(strings.Join(parts[4:], "."))
+				svc := doc.TCP.Services[name]
+				if svc == nil {
+					svc = &config.TCPService{
+						Provider:     provider,
+						LoadBalancer: &config.TCPLoadBalancer{},
+					}
+					doc.TCP.Services[name] = svc
+				}
+				if rest == "loadbalancer.server.port" {
+					if p, err := strconv.Atoi(val); err == nil && p > 0 {
+						svc.LoadBalancer.Servers = []config.TCPServer{{
+							Address: fmt.Sprintf("%s:%d", targetHost, p),
+						}}
+					}
+				}
+			}
+		}
+	}
+
+	// If no explicit router was declared but container is enabled and defaultRule is configured
+	if len(doc.HTTP.Routers) == 0 && len(doc.TCP.Routers) == 0 && defaultRule != "" {
+		ruleVal := strings.ReplaceAll(defaultRule, "{{ trimPrefix `/` .Name }}", resourceName)
+		ruleVal = strings.ReplaceAll(ruleVal, "{{ normalize .Name }}", resourceName)
+		doc.HTTP.Routers[resourceName] = &config.HTTPRouter{
+			Rule:     ruleVal,
+			Service:  resourceName,
+			Provider: provider,
+		}
+	}
+
+	// Ensure default service exists if routers omit explicit service or reference container service
+	defaultSvcName := resourceName
+	if len(doc.HTTP.Services) == 0 && len(doc.HTTP.Routers) > 0 {
+		doc.HTTP.Services[defaultSvcName] = &config.HTTPService{
+			Provider:     provider,
+			LoadBalancer: &config.HTTPLoadBalancer{},
+		}
+	}
+
+	// Populate server URLs and apply tuning for all discovered HTTP services
+	for svcName, svc := range doc.HTTP.Services {
+		if svc.LoadBalancer == nil {
+			svc.LoadBalancer = &config.HTTPLoadBalancer{}
+		}
+		port := defaultPort
+		if p, ok := svcPorts[svcName]; ok {
+			port = p
+		}
+		scheme := "http"
+		if s, ok := svcSchemes[svcName]; ok && s != "" {
+			scheme = s
+		}
+		if len(svc.LoadBalancer.Servers) == 0 {
+			svc.LoadBalancer.Servers = []config.HTTPServer{{
+				URL: fmt.Sprintf("%s://%s:%d", scheme, targetHost, port),
+			}}
+		}
+		if svcSetPassHost[svcName] {
+			ph := svcPassHost[svcName]
+			svc.LoadBalancer.PassHostHeader = &ph
+		}
+		if svcTune.Balance != "" || svcTune.MaxConn > 0 || svcTune.Proto != "" || svcTune.TimeoutServer != "" || svcTune.TimeoutTunnel != "" {
+			cp := *svcTune
+			svc.HAProxy = &cp
+		}
+	}
+
+	// Link routers without explicit service name to the container's single/default service
+	var singleSvc string
+	if len(doc.HTTP.Services) == 1 {
+		for k := range doc.HTTP.Services {
+			singleSvc = k
+		}
+	} else {
+		singleSvc = defaultSvcName
+	}
+
+	for _, r := range doc.HTTP.Routers {
+		if r.Service == "" {
+			r.Service = singleSvc
+		}
+		if routerTune.RateLimitRate > 0 {
+			cp := *routerTune
+			r.HAProxy = &cp
+		}
+	}
+
+	// Link TCP routers without explicit service name to the container's single TCP service.
+	if len(doc.TCP.Services) == 1 {
+		var singleTCPSvc string
+		for k := range doc.TCP.Services {
+			singleTCPSvc = k
+		}
+		for _, tr := range doc.TCP.Routers {
+			if tr.Service == "" {
+				tr.Service = singleTCPSvc
+			}
+		}
+	}
+
+	return doc
+}
+
+func ensureSticky(svc *config.HTTPService) *config.StickyConfig {
+	if svc.LoadBalancer.Sticky == nil {
+		svc.LoadBalancer.Sticky = &config.StickyConfig{Cookie: &config.StickyCookie{}}
+	}
+	if svc.LoadBalancer.Sticky.Cookie == nil {
+		svc.LoadBalancer.Sticky.Cookie = &config.StickyCookie{}
+	}
+	return svc.LoadBalancer.Sticky
+}
+
+func ensureHC(svc *config.HTTPService) *config.HealthCheckCfg {
+	if svc.LoadBalancer.HealthCheck == nil {
+		svc.LoadBalancer.HealthCheck = &config.HealthCheckCfg{}
+	}
+	return svc.LoadBalancer.HealthCheck
+}
+
+func applyRouterTLSDomainLabel(r *config.HTTPRouter, rest, val string) {
+	// rest looks like tls.domains[0].main or tls.domains[0].sans
+	start := strings.IndexByte(rest, '[')
+	end := strings.IndexByte(rest, ']')
+	if start < 0 || end <= start {
+		return
+	}
+	idx, err := strconv.Atoi(rest[start+1 : end])
+	if err != nil || idx < 0 || idx > 32 {
+		return
+	}
+	if r.TLS == nil {
+		r.TLS = &config.RouterTLS{}
+	}
+	for len(r.TLS.Domains) <= idx {
+		r.TLS.Domains = append(r.TLS.Domains, config.TLSDomain{})
+	}
+	field := strings.TrimPrefix(rest[end+1:], ".")
+	switch field {
+	case "main":
+		r.TLS.Domains[idx].Main = val
+	case "sans":
+		r.TLS.Domains[idx].SANs = splitCSV(val)
+	}
+}
+
+func applyMiddlewareLabel(doc *config.DynamicConfig, name string, restParts []string, val, provider string) {
+	if len(restParts) < 2 {
+		return
+	}
+	mw := doc.HTTP.Middlewares[name]
+	if mw == nil {
+		mw = &config.HTTPMiddleware{Provider: provider}
+		doc.HTTP.Middlewares[name] = mw
+	}
+	mwType := strings.ToLower(restParts[0])
+	field := strings.ToLower(restParts[1])
+	extra := ""
+	if len(restParts) >= 3 {
+		extra = strings.Join(restParts[2:], ".")
+	}
+
+	switch mwType {
+	case "stripprefix":
+		if mw.StripPrefix == nil {
+			mw.StripPrefix = &config.StripPrefixMW{}
+		}
+		if field == "prefixes" {
+			mw.StripPrefix.Prefixes = splitCSV(val)
+		}
+	case "stripprefixregex":
+		if mw.StripPrefixRegex == nil {
+			mw.StripPrefixRegex = &config.StripPrefixRegexMW{}
+		}
+		if field == "regex" {
+			mw.StripPrefixRegex.Regex = splitCSV(val)
+		}
+	case "addprefix":
+		if mw.AddPrefix == nil {
+			mw.AddPrefix = &config.AddPrefixMW{}
+		}
+		if field == "prefix" {
+			mw.AddPrefix.Prefix = val
+		}
+	case "replacepath":
+		if mw.ReplacePath == nil {
+			mw.ReplacePath = &config.ReplacePathMW{}
+		}
+		if field == "path" {
+			mw.ReplacePath.Path = val
+		}
+	case "replacepathregex":
+		if mw.ReplacePathRegex == nil {
+			mw.ReplacePathRegex = &config.ReplacePathRegexMW{}
+		}
+		switch field {
+		case "regex":
+			mw.ReplacePathRegex.Regex = val
+		case "replacement":
+			mw.ReplacePathRegex.Replacement = val
+		}
+	case "redirectscheme":
+		if mw.RedirectScheme == nil {
+			mw.RedirectScheme = &config.RedirectSchemeMW{}
+		}
+		switch field {
+		case "scheme":
+			mw.RedirectScheme.Scheme = val
+		case "port":
+			mw.RedirectScheme.Port = val
+		case "permanent":
+			mw.RedirectScheme.Permanent = strings.EqualFold(val, "true")
+		}
+	case "redirectregex":
+		if mw.RedirectRegex == nil {
+			mw.RedirectRegex = &config.RedirectRegexMW{}
+		}
+		switch field {
+		case "regex":
+			mw.RedirectRegex.Regex = val
+		case "replacement":
+			mw.RedirectRegex.Replacement = val
+		case "permanent":
+			mw.RedirectRegex.Permanent = strings.EqualFold(val, "true")
+		}
+	case "basicauth":
+		if mw.BasicAuth == nil {
+			mw.BasicAuth = &config.BasicAuthMW{}
+		}
+		switch field {
+		case "users":
+			mw.BasicAuth.Users = splitCSV(val)
+		case "usersfile":
+			// Untrusted container/swarm labels must never point basicAuth at arbitrary host files.
+			if provider != "docker" && provider != "swarm" {
+				mw.BasicAuth.UsersFile = val
+			}
+		case "realm":
+			mw.BasicAuth.Realm = val
+		case "headerfield":
+			mw.BasicAuth.HeaderField = val
+		case "removeheader":
+			mw.BasicAuth.RemoveHeader = strings.EqualFold(val, "true")
+		}
+	case "forwardauth":
+		if mw.ForwardAuth == nil {
+			mw.ForwardAuth = &config.ForwardAuthMW{}
+		}
+		switch field {
+		case "address":
+			mw.ForwardAuth.Address = val
+		case "trustforwardheader":
+			mw.ForwardAuth.TrustForwardHeader = strings.EqualFold(val, "true")
+		case "authresponseheaders":
+			mw.ForwardAuth.AuthResponseHeaders = splitCSV(val)
+		case "authresponseheadersregex":
+			mw.ForwardAuth.AuthResponseHeadersRegex = val
+		case "authrequestheaders":
+			mw.ForwardAuth.AuthRequestHeaders = splitCSV(val)
+		case "tls":
+			if strings.EqualFold(extra, "insecureskipverify") {
+				if mw.ForwardAuth.TLS == nil {
+					mw.ForwardAuth.TLS = &config.ForwardAuthTLS{}
+				}
+				mw.ForwardAuth.TLS.InsecureSkipVerify = strings.EqualFold(val, "true")
+			}
+		}
+	case "headers":
+		if mw.Headers == nil {
+			mw.Headers = &config.HeadersMW{}
+		}
+		switch field {
+		case "customrequestheaders":
+			if extra != "" {
+				if mw.Headers.CustomRequestHeaders == nil {
+					mw.Headers.CustomRequestHeaders = make(map[string]string)
+				}
+				mw.Headers.CustomRequestHeaders[extra] = val
+			}
+		case "customresponseheaders":
+			if extra != "" {
+				if mw.Headers.CustomResponseHeaders == nil {
+					mw.Headers.CustomResponseHeaders = make(map[string]string)
+				}
+				mw.Headers.CustomResponseHeaders[extra] = val
+			}
+		case "sslredirect":
+			mw.Headers.SSLRedirect = strings.EqualFold(val, "true")
+		case "ssltemporaryredirect":
+			mw.Headers.SSLTemporaryRedirect = strings.EqualFold(val, "true")
+		case "sslhost":
+			mw.Headers.SSLHost = val
+		case "stsseconds":
+			if n, err := strconv.Atoi(val); err == nil {
+				mw.Headers.STSSeconds = n
+			}
+		case "stsincludesubdomains":
+			mw.Headers.STSIncludeSubdomains = strings.EqualFold(val, "true")
+		case "stspreload":
+			mw.Headers.STSPreload = strings.EqualFold(val, "true")
+		case "framedeny":
+			mw.Headers.FrameDeny = strings.EqualFold(val, "true")
+		case "customframeoptionsvalue":
+			mw.Headers.CustomFrameOptionsValue = val
+		case "contenttypenosniff":
+			mw.Headers.ContentTypeNosniff = strings.EqualFold(val, "true")
+		case "browserxssfilter":
+			mw.Headers.BrowserXSSFilter = strings.EqualFold(val, "true")
+		case "referrerpolicy":
+			mw.Headers.ReferrerPolicy = val
+		case "permissionspolicy":
+			mw.Headers.PermissionsPolicy = val
+		case "contentsecuritypolicy":
+			mw.Headers.ContentSecurityPolicy = val
+		case "accesscontrolallowcredentials":
+			mw.Headers.AccessControlAllowCredentials = strings.EqualFold(val, "true")
+		case "accesscontrolallowheaders":
+			mw.Headers.AccessControlAllowHeaders = splitCSV(val)
+		case "accesscontrolallowmethods":
+			mw.Headers.AccessControlAllowMethods = splitCSV(val)
+		case "accesscontrolalloworiginlist":
+			mw.Headers.AccessControlAllowOriginList = splitCSV(val)
+		case "accesscontrolalloworiginlistregex":
+			mw.Headers.AccessControlAllowOriginListRegex = splitCSV(val)
+		case "accesscontrolexposeheaders":
+			mw.Headers.AccessControlExposeHeaders = splitCSV(val)
+		case "accesscontrolmaxage":
+			if n, err := strconv.Atoi(val); err == nil {
+				mw.Headers.AccessControlMaxAge = n
+			}
+		case "addvaryheader":
+			mw.Headers.AddVaryHeader = strings.EqualFold(val, "true")
+		}
+	case "ipwhitelist", "ipallowlist":
+		if mw.IPAllowList == nil {
+			mw.IPAllowList = &config.IPAllowListMW{}
+		}
+		if field == "sourcerange" {
+			mw.IPAllowList.SourceRange = splitCSV(val)
+		}
+	case "ratelimit":
+		if mw.RateLimit == nil {
+			mw.RateLimit = &config.RateLimitMW{}
+		}
+		switch field {
+		case "average":
+			if n, err := strconv.Atoi(val); err == nil {
+				mw.RateLimit.Average = n
+			}
+		case "period":
+			mw.RateLimit.Period = val
+		case "burst":
+			if n, err := strconv.Atoi(val); err == nil {
+				mw.RateLimit.Burst = n
+			}
+		}
+	case "compress":
+		if mw.Compress == nil {
+			mw.Compress = &config.CompressMW{}
+		}
+		switch field {
+		case "excludedcontenttypes":
+			mw.Compress.ExcludedContentTypes = splitCSV(val)
+		case "minresponsebodybytes":
+			if n, err := strconv.Atoi(val); err == nil && n > 0 {
+				mw.Compress.MinResponseBodyBytes = n
+			}
+		}
+	case "buffering":
+		if mw.Buffering == nil {
+			mw.Buffering = &config.BufferingMW{}
+		}
+		if field == "maxrequestbodybytes" {
+			if n, err := strconv.ParseInt(val, 10, 64); err == nil {
+				mw.Buffering.MaxRequestBodyBytes = n
+			}
+		}
+	case "inflightreq":
+		if mw.InFlightReq == nil {
+			mw.InFlightReq = &config.InFlightReqMW{}
+		}
+		if field == "amount" {
+			if n, err := strconv.Atoi(val); err == nil {
+				mw.InFlightReq.Amount = n
+			}
+		}
+	case "retry":
+		if mw.Retry == nil {
+			mw.Retry = &config.RetryMW{}
+		}
+		if field == "attempts" {
+			if n, err := strconv.Atoi(val); err == nil {
+				mw.Retry.Attempts = n
+			}
+		}
+	case "chain":
+		if mw.Chain == nil {
+			mw.Chain = &config.ChainMW{}
+		}
+		if field == "middlewares" {
+			mw.Chain.Middlewares = splitCSV(val)
+		}
+	case "errors":
+		if mw.Errors == nil {
+			mw.Errors = &config.ErrorsMW{}
+		}
+		switch field {
+		case "status":
+			mw.Errors.Status = splitCSV(val)
+		case "service":
+			mw.Errors.Service = val
+		case "query":
+			mw.Errors.Query = val
+		case "statusrewrites":
+			if extra != "" {
+				if code, err := strconv.Atoi(val); err == nil && code > 0 {
+					if mw.Errors.StatusRewrites == nil {
+						mw.Errors.StatusRewrites = make(map[string]int)
+					}
+					mw.Errors.StatusRewrites[extra] = code
+				}
+			}
+		}
+	}
+}
+
+func splitCSV(s string) []string {
+	raw := strings.Split(s, ",")
+	out := make([]string, 0, len(raw))
+	for _, item := range raw {
+		trimmed := strings.TrimSpace(item)
+		if trimmed != "" {
+			out = append(out, trimmed)
+		}
+	}
+	return out
+}

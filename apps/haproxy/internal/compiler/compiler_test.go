@@ -1,0 +1,503 @@
+package compiler
+
+import (
+	"strings"
+	"testing"
+
+	"github.com/dokploy/dokploy-haproxy/internal/config"
+)
+
+func TestCompileFullDokployScenario(t *testing.T) {
+	static := &config.StaticConfig{
+		EntryPoints: map[string]*config.EntryPoint{
+			"web":       {Address: ":80"},
+			"websecure": {Address: ":443", HTTP3: &config.EntryPointHTTP3{AdvertisedPort: 443}},
+		},
+		API:       &config.APIConfig{Insecure: true},
+		AccessLog: &config.AccessLogConfig{FilePath: "/etc/dokploy/traefik/dynamic/access.log", Format: "json"},
+	}
+
+	dyn := config.NewDynamicConfig()
+	passHost := true
+	dyn.HTTP.Middlewares["redirect-to-https@file"] = &config.HTTPMiddleware{
+		Provider:       "file",
+		RedirectScheme: &config.RedirectSchemeMW{Scheme: "https", Permanent: true},
+	}
+	dyn.HTTP.Middlewares["stripprefix-app-1@file"] = &config.HTTPMiddleware{
+		Provider:    "file",
+		StripPrefix: &config.StripPrefixMW{Prefixes: []string{"/api"}},
+	}
+	dyn.HTTP.Middlewares["addprefix-app-1@file"] = &config.HTTPMiddleware{
+		Provider:  "file",
+		AddPrefix: &config.AddPrefixMW{Prefix: "/internal"},
+	}
+	dyn.HTTP.Middlewares["auth-app@file"] = &config.HTTPMiddleware{
+		Provider:  "file",
+		BasicAuth: &config.BasicAuthMW{RemoveHeader: true, Users: []string{"admin:$2b$10$hash"}},
+	}
+	dyn.HTTP.Middlewares["sec-headers@file"] = &config.HTTPMiddleware{
+		Provider: "file",
+		Headers: &config.HeadersMW{
+			CustomResponseHeaders: map[string]string{"X-Powered-By": "", "X-Custom": "ok"},
+			STSSeconds:            31536000,
+			ContentTypeNosniff:    true,
+			FrameDeny:             true,
+		},
+	}
+	dyn.HTTP.Services["app-service-1@file"] = &config.HTTPService{
+		Provider: "file",
+		LoadBalancer: &config.HTTPLoadBalancer{
+			Servers:        []config.HTTPServer{{URL: "http://my-app:3000"}},
+			PassHostHeader: &passHost,
+		},
+	}
+	dyn.HTTP.Routers["app-router-1@file"] = &config.HTTPRouter{
+		Provider:    "file",
+		EntryPoints: []string{"web"},
+		Rule:        "Host(`app.example.com`) && PathPrefix(`/api`)",
+		Service:     "app-service-1",
+		Middlewares: []string{"redirect-to-https"},
+	}
+	dyn.HTTP.Routers["app-router-websecure-1@file"] = &config.HTTPRouter{
+		Provider:    "file",
+		EntryPoints: []string{"websecure"},
+		Rule:        "Host(`app.example.com`) && PathPrefix(`/api`)",
+		Service:     "app-service-1",
+		Middlewares: []string{"stripprefix-app-1", "addprefix-app-1", "auth-app", "sec-headers"},
+		TLS:         &config.RouterTLS{CertResolver: "letsencrypt"},
+	}
+
+	res, err := Compile(static, dyn, config.DefaultTuning(), Options{
+		AdminSocketPath: "/tmp/admin.sock",
+		CrtListPath:     "/tmp/crt-list.txt",
+		LuaAuthPath:     "/tmp/dokploy_auth.lua",
+	})
+	if err != nil {
+		t.Fatalf("Compile failed: %v", err)
+	}
+	if !res.UsesLua {
+		t.Fatalf("expected UsesLua=true when basicAuth is configured")
+	}
+	if res.RouterCount != 2 {
+		t.Fatalf("expected 2 routers, got %d", res.RouterCount)
+	}
+
+	mustContain := []string{
+		"resolvers docker",
+		"bind *:80 tfo",
+		"bind *:443 tfo ssl crt-list /tmp/crt-list.txt alpn h2,http/1.1",
+		"bind quic4@*:443 ssl crt-list /tmp/crt-list.txt alpn h3",
+		"maxcompcpuusage 85",
+		"use_backend be_acme_http01 if is_acme_http01",
+		"http-request redirect scheme https code 301",
+		"http-request lua.dokploy_basic_auth auth-app@file",
+		"http-request replace-path ^/api(?:/(.*))?$ /\\1",
+		"http-request set-path /internal%[path]",
+		"http-response del-header X-Powered-By",
+		"http-response set-header X-Custom \"ok\"",
+		"server s0 my-app:3000 resolvers docker init-addr libc,none resolve-prefer ipv4",
+		"prometheus-exporter",
+		"log 127.0.0.1:9514",
+	}
+	for _, needle := range mustContain {
+		if !strings.Contains(res.Config, needle) {
+			t.Errorf("compiled haproxy.cfg missing %q\n--- CONFIG ---\n%s", needle, res.Config)
+		}
+	}
+}
+
+func TestInjectionPrevention(t *testing.T) {
+	if _, err := EscapeToken("evil.com\n    http-request allow"); err == nil {
+		t.Fatalf("expected newline injection to be rejected")
+	}
+	blocked := []string{
+		"lua-load /tmp/pwn.lua",
+		"lua-load-per-thread /tmp/pwn.lua",
+		"stats    socket /tmp/pwn.sock",
+		"option   external-check",
+		"frontend evil_fe",
+		"backend evil_be",
+		"user root",
+		"group root",
+		"setenv FOO bar",
+		"presetenv DOKPLOY_INTERNAL_AUTH_TOKEN hacked",
+		"chroot /",
+		"maxconn 100\nfrontend evil",
+	}
+	for _, dir := range blocked {
+		if _, err := SanitizeCustomDirective(dir); err == nil {
+			t.Fatalf("expected forbidden custom directive %q to be rejected", dir)
+		}
+	}
+	if _, err := SanitizeCustomDirective("tune.maxrewrite 2048"); err != nil {
+		t.Fatalf("expected safe tuning directive to be allowed, got: %v", err)
+	}
+	if ValidateHeaderName("Bad\r\nHeader") {
+		t.Fatalf("expected CRLF header name to be rejected")
+	}
+	if ValidatePortString("443 code 302") || !ValidatePortString("8443") {
+		t.Fatalf("unexpected ValidatePortString behavior")
+	}
+	if ValidateHostname("evil.com code 302") || !ValidateHostname("app.example.com") {
+		t.Fatalf("unexpected ValidateHostname behavior")
+	}
+	if got := ConvertGoReplacementToHAProxy("https://www.$1/${2}/$$ok"); got != `https://www.\1/\2/$ok` {
+		t.Fatalf("unexpected regex replacement conversion: %q", got)
+	}
+}
+
+func TestSecurityPerformanceAndEdgeCases(t *testing.T) {
+	perm := true
+	static := &config.StaticConfig{
+		EntryPoints: map[string]*config.EntryPoint{
+			"web": {
+				Address: ":80",
+				HTTP: &config.EntryPointHTTP{
+					Redirections: &config.EntryPointRedirections{
+						EntryPoint: &config.RedirectionEntryPoint{Scheme: "https", Permanent: &perm},
+					},
+				},
+				ForwardedHeaders: &config.ForwardedHeadersCfg{
+					TrustedIPs: []string{"10.0.0.0/8", "172.16.0.0/12"},
+				},
+			},
+			"websecure": {Address: ":443", HTTP3: &config.EntryPointHTTP3{AdvertisedPort: 443}},
+		},
+	}
+
+	dyn := config.NewDynamicConfig()
+	dyn.HTTP.Middlewares["unused-auth@file"] = &config.HTTPMiddleware{
+		Provider:  "file",
+		BasicAuth: &config.BasicAuthMW{Users: []string{"u:$2b$10$h"}},
+	}
+	dyn.HTTP.Middlewares["buf-mw@file"] = &config.HTTPMiddleware{
+		Provider:  "file",
+		Buffering: &config.BufferingMW{MaxRequestBodyBytes: 1048576},
+	}
+	dyn.HTTP.Services["secure-up@file"] = &config.HTTPService{
+		Provider: "file",
+		LoadBalancer: &config.HTTPLoadBalancer{
+			Servers: []config.HTTPServer{{URL: "https://api.internal.example:8443"}},
+		},
+	}
+	dyn.HTTP.Routers["api@file"] = &config.HTTPRouter{
+		Provider:    "file",
+		EntryPoints: []string{"websecure"},
+		Rule:        "Host(`api.example.com`)",
+		Service:     "secure-up",
+		Middlewares: []string{"buf-mw"},
+		TLS:         &config.RouterTLS{CertResolver: "letsencrypt"},
+	}
+	dyn.TCP.Services["pg-svc@file"] = &config.TCPService{
+		Provider:     "file",
+		LoadBalancer: &config.TCPLoadBalancer{Servers: []config.TCPServer{{Address: "postgres:5432"}}},
+	}
+	dyn.TCP.Routers["pg-rt@file"] = &config.TCPRouter{
+		Provider:    "file",
+		EntryPoints: []string{"websecure"},
+		Rule:        "HostSNI(`pg.example.com`)",
+		Service:     "pg-svc",
+		TLS:         &config.TCPRouterTLS{Passthrough: true},
+	}
+
+	res, err := Compile(static, dyn, config.DefaultTuning(), Options{
+		AdminSocketPath: "/tmp/admin.sock",
+		CrtListPath:     "/tmp/crt-list.txt",
+		LuaAuthPath:     "/tmp/dokploy_auth.lua",
+	})
+	if err != nil {
+		t.Fatalf("Compile failed: %v", err)
+	}
+	if res.UsesLua {
+		t.Fatalf("unused basicAuth middleware must NOT load Lua runtime")
+	}
+	mustContain := []string{
+		"hard-stop-after 30s",
+		"maxconn 20000",
+		"http-reuse aggressive",
+		"option prefer-last-server",
+		"option splice-auto",
+		"compression algo gzip",
+		"compression minsize-res 1024",
+		"tune.listener.default-shards by-thread",
+		"http-request redirect scheme https code 301 if !{ ssl_fc } !is_acme_path",
+		"acl trusted_fwd_proxy src 10.0.0.0/8 172.16.0.0/12",
+		"option http-buffer-request",
+		"http-request deny deny_status 413 if { req.hdr_val(Content-Length) gt 1048576 } || { req.body_size gt 1048576 }",
+		"ssl verify required ca-file /etc/ssl/certs/ca-certificates.crt sni str(api.internal.example) verifyhost api.internal.example alpn h2,http/1.1",
+		"server https_term abns@dokploy_sni_sni_websecure_",
+		"bind abns@dokploy_sni_sni_websecure_",
+		"bind quic4@*:443 ssl crt-list /tmp/crt-list.txt alpn h3 quic-cc-algo bbr",
+	}
+	for _, needle := range mustContain {
+		if !strings.Contains(res.Config, needle) {
+			t.Errorf("compiled config missing %q\n%s", needle, res.Config)
+		}
+	}
+
+	// Router attached to both web and websecure with tls:{} must NEVER turn :80 into TLS
+	dynDual := config.NewDynamicConfig()
+	dynDual.HTTP.Services["s@file"] = &config.HTTPService{
+		Provider:     "file",
+		LoadBalancer: &config.HTTPLoadBalancer{Servers: []config.HTTPServer{{URL: "http://app:3000"}}},
+	}
+	dynDual.HTTP.Routers["dual@file"] = &config.HTTPRouter{
+		Provider:    "file",
+		EntryPoints: []string{"web", "websecure"},
+		Rule:        "Host(`dual.example.com`)",
+		Service:     "s",
+		TLS:         &config.RouterTLS{},
+	}
+	dualRes, err := Compile(static, dynDual, config.DefaultTuning(), Options{})
+	if err != nil {
+		t.Fatalf("Compile dual failed: %v", err)
+	}
+	if strings.Contains(dualRes.Config, "bind *:80 ssl") || strings.Contains(dualRes.Config, "bind *:80 tfo ssl") {
+		t.Fatalf("web (:80) must never become TLS when router lists both web and websecure")
+	}
+}
+
+func TestO1HostMapAndZeroOverheadHotPath(t *testing.T) {
+	static := &config.StaticConfig{
+		EntryPoints: map[string]*config.EntryPoint{
+			"web":       {Address: ":80"},
+			"websecure": {Address: ":443", HTTP3: &config.EntryPointHTTP3{AdvertisedPort: 443}},
+		},
+	}
+	dyn := config.NewDynamicConfig()
+	for i := 0; i < 50; i++ {
+		name := "app" + string(rune('a'+i/26)) + string(rune('a'+i%26))
+		dyn.HTTP.Services[name+"-svc@file"] = &config.HTTPService{
+			Provider:     "file",
+			LoadBalancer: &config.HTTPLoadBalancer{Servers: []config.HTTPServer{{URL: "http://" + name + ":3000"}}},
+		}
+		dyn.HTTP.Routers[name+"-rt@file"] = &config.HTTPRouter{
+			Provider:    "file",
+			EntryPoints: []string{"web"},
+			Rule:        "Host(`" + name + ".prod.example`) && PathPrefix(`/`)",
+			Service:     name + "-svc",
+		}
+	}
+
+	res, err := Compile(static, dyn, config.DefaultTuning(), Options{MapsDir: "/tmp/maps"})
+	if err != nil {
+		t.Fatalf("Compile 50 projects failed: %v", err)
+	}
+	if res.UsesLua {
+		t.Fatalf("expected UsesLua=false for pure HTTP projects")
+	}
+	if res.MapHostCount != 50 || len(res.Maps) != 1 {
+		t.Fatalf("expected 1 O(1) host map with 50 entries, got maps=%d count=%d", len(res.Maps), res.MapHostCount)
+	}
+	if !strings.Contains(res.Config, "use_backend %[req.hdr(host),field(1,:),lower,map_str(/tmp/maps/") {
+		t.Fatalf("expected O(1) map_str use_backend directive in config:\n%s", res.Config)
+	}
+	// Zero per-request variable allocations or Lua when accessLog/auth/redirectRegex are unused
+	for _, overhead := range []string{"set-var(txn.", "lua-load", "capture request header"} {
+		if strings.Contains(res.Config, overhead) {
+			t.Fatalf("unexpected hot-path overhead %q in bare config", overhead)
+		}
+	}
+}
+
+func TestAntiSpoofingForwardHeadersAndFailClosedIPAllowList(t *testing.T) {
+	static := &config.StaticConfig{
+		EntryPoints: map[string]*config.EntryPoint{
+			"web":       {Address: ":80"},
+			"websecure": {Address: ":443", ForwardedHeaders: &config.ForwardedHeadersCfg{TrustedIPs: []string{"173.245.48.0/20"}}},
+		},
+	}
+	dyn := config.NewDynamicConfig()
+	dyn.HTTP.Services["panel@file"] = &config.HTTPService{
+		Provider:     "file",
+		LoadBalancer: &config.HTTPLoadBalancer{Servers: []config.HTTPServer{{URL: "http://dokploy:3000"}}},
+	}
+	dyn.HTTP.Middlewares["vpn-only@file"] = &config.HTTPMiddleware{
+		Provider:    "file",
+		IPAllowList: &config.IPAllowListMW{SourceRange: []string{"100.64.0.0/10", "fd7a:115c:a1e0::/48"}},
+	}
+	dyn.HTTP.Middlewares["bad-allow@file"] = &config.HTTPMiddleware{
+		Provider:    "file",
+		IPAllowList: &config.IPAllowListMW{SourceRange: []string{"not-a-valid-ip"}},
+	}
+	dyn.HTTP.Routers["panel-vpn@file"] = &config.HTTPRouter{
+		Provider:    "file",
+		EntryPoints: []string{"web"},
+		Rule:        "Host(`panel.example.com`)",
+		Service:     "panel",
+		Middlewares: []string{"vpn-only"},
+	}
+	dyn.HTTP.Routers["panel-bad@file"] = &config.HTTPRouter{
+		Provider:    "file",
+		EntryPoints: []string{"websecure"},
+		Rule:        "Host(`locked.example.com`)",
+		Service:     "panel",
+		Middlewares: []string{"bad-allow"},
+		TLS:         &config.RouterTLS{},
+	}
+
+	res, err := Compile(static, dyn, config.DefaultTuning(), Options{})
+	if err != nil {
+		t.Fatalf("Compile failed: %v", err)
+	}
+	mustContain := []string{
+		// Default untrusted frontend atomically strips & overwrites all forwarding headers
+		"    http-request del-header Forwarded\n    http-request set-header X-Forwarded-For %[src]\n    http-request set-header X-Real-IP %[src]\n    http-request set-header X-Forwarded-Proto http\n",
+		// Trusted proxy frontend strips forwarding headers from untrusted peers only
+		"    acl trusted_fwd_proxy src 173.245.48.0/20\n    http-request del-header X-Forwarded-For if !trusted_fwd_proxy\n",
+		// VPN IPv4 + IPv6 allowlist
+		"    http-request deny deny_status 403 unless { src 100.64.0.0/10 fd7a:115c:a1e0::/48 }\n",
+		// Invalid/empty ipAllowList MUST fail closed (403), never fail open
+		"    http-request deny deny_status 403\n",
+	}
+	for _, needle := range mustContain {
+		if !strings.Contains(res.Config, needle) {
+			t.Errorf("compiled config missing %q\n--- CONFIG ---\n%s", needle, res.Config)
+		}
+	}
+}
+
+func TestDeepHardeningCompatAndDisjointHoisting(t *testing.T) {
+	// 1. Strict allowlist rejects injection directives & quotes/env/format tokens
+	for _, bad := range []string{
+		"server evil 1.2.3.4:80",
+		"bind *:9999",
+		"http-request deny",
+		"stats uri /pwn",
+		"tune.lua.maxmem 100",
+		`maxconn "${SECRET}"`,
+		"maxconn %[env(SECRET)]",
+		"option httpchk;frontend x",
+	} {
+		if _, err := SanitizeCustomDirective(bad); err == nil {
+			t.Fatalf("allowlist should reject %q", bad)
+		}
+	}
+	for _, good := range []string{
+		"tune.maxrewrite 4096",
+		"http-reuse aggressive",
+		"option prefer-last-server",
+		"timeout server 90s",
+	} {
+		if _, err := SanitizeCustomDirective(good); err != nil {
+			t.Fatalf("allowlist should accept %q, got %v", good, err)
+		}
+	}
+
+	// 2. Escape $VAR & %[...] in quoted/log-format tokens and regex replacements
+	if v, err := EscapeLogFormatValue("${SECRET}%[env(TOKEN)]"); err != nil || v != `"\${SECRET}%%[env(TOKEN)]"` {
+		t.Fatalf("unexpected EscapeLogFormatValue: %q err=%v", v, err)
+	}
+	if v, err := ConvertAndEscapeRegexReplacement("https://www.$1/%[env(TOKEN)]/$$ok"); err != nil || v != `https://www.\1/%%[env(TOKEN)]/\$ok` {
+		t.Fatalf("unexpected ConvertAndEscapeRegexReplacement: %q err=%v", v, err)
+	}
+	if got := SanitizeDuration("60", "5s"); got != "60s" {
+		t.Fatalf("expected bare numeric duration 60 -> 60s, got %q", got)
+	}
+
+	// 3. Disjoint-host hoisting + guarded map_str + dashboard gating + CORS preflight + redirectRegex loop guard + IDN + Traefik v3 matchers
+	static := &config.StaticConfig{
+		EntryPoints: map[string]*config.EntryPoint{
+			"web":       {Address: ":80"},
+			"websecure": {Address: ":443"},
+		},
+		// Dashboard=true WITHOUT Insecure=true must NOT bind unauthenticated *:8080!
+		API: &config.APIConfig{Dashboard: true, Insecure: false},
+	}
+	dyn := config.NewDynamicConfig()
+	dyn.HTTP.Services["svc@file"] = &config.HTTPService{
+		Provider:     "file",
+		LoadBalancer: &config.HTTPLoadBalancer{Servers: []config.HTTPServer{{URL: "http://app:3000"}}},
+	}
+	dyn.HTTP.Middlewares["redir@file"] = &config.HTTPMiddleware{
+		Provider:      "file",
+		RedirectRegex: &config.RedirectRegexMW{Regex: `^https://www\.(.*)`, Replacement: "https://$1", Permanent: true},
+	}
+	dyn.HTTP.Middlewares["cors@file"] = &config.HTTPMiddleware{
+		Provider: "file",
+		Headers: &config.HeadersMW{
+			AccessControlAllowOriginList:      []string{"https://app.example.com"},
+			AccessControlAllowOriginListRegex: []string{`^https://.*\.trusted\.org$`},
+			AccessControlAllowMethods:         []string{"GET", "POST"},
+			AccessControlAllowCredentials:     true,
+		},
+	}
+	dyn.HTTP.Middlewares["rl@file"] = &config.HTTPMiddleware{
+		Provider:  "file",
+		RateLimit: &config.RateLimitMW{Average: 10, Burst: 50, Period: "1s"},
+	}
+	dyn.HTTP.Middlewares["spr@file"] = &config.HTTPMiddleware{
+		Provider:         "file",
+		StripPrefixRegex: &config.StripPrefixRegexMW{Regex: []string{"/v{ver:[0-9]+}"}},
+	}
+	// Complex router on api.example.com with higher priority than pure Host routers
+	dyn.HTTP.Routers["api-v2@file"] = &config.HTTPRouter{
+		Provider:    "file",
+		EntryPoints: []string{"web"},
+		Rule:        "Host(`api.example.com`) && PathPrefix(`/v2`) && Header(`X-Mode`, `fast`) && Query(`debug`)",
+		Service:     "svc",
+		Middlewares: []string{"redir", "cors", "rl", "spr"},
+	}
+	// Conflicting fallback for api.example.com MUST stay below api-v2
+	dyn.HTTP.Routers["api-root@file"] = &config.HTTPRouter{
+		Provider:    "file",
+		EntryPoints: []string{"web"},
+		Rule:        "Host(`api.example.com`)",
+		Service:     "svc",
+	}
+	// Independent pure-Host routers (including IDN domain) MUST hoist into ONE O(1) guarded map!
+	for _, h := range []string{"shop.example.com", "blog.example.com", "münchen.de"} {
+		dyn.HTTP.Routers["rt-"+h+"@file"] = &config.HTTPRouter{
+			Provider:    "file",
+			EntryPoints: []string{"web"},
+			Rule:        "Host(`" + h + "`)",
+			Service:     "svc",
+		}
+	}
+	// Router targeting api@internal
+	dyn.HTTP.Routers["dash@file"] = &config.HTTPRouter{
+		Provider:    "file",
+		EntryPoints: []string{"web"},
+		Rule:        "Host(`dash.example.com`)",
+		Service:     "api@internal",
+	}
+
+	res, err := Compile(static, dyn, config.DefaultTuning(), Options{MapsDir: "/tmp/maps"})
+	if err != nil {
+		t.Fatalf("Compile failed: %v", err)
+	}
+	if strings.Contains(res.Config, "frontend fe_dashboard") {
+		t.Fatalf("fe_dashboard must NOT be emitted when api.insecure=false")
+	}
+	if res.MapHostCount != 4 {
+		t.Fatalf("expected 4 disjoint hosts hoisted into O(1) map, got %d (maps=%v)", res.MapHostCount, res.Maps)
+	}
+	mustContain := []string{
+		"if { req.hdr(host),field(1,:),lower,map_str(/tmp/maps/",
+		"map_str(/tmp/maps/",
+		"req.hdr(X-Mode) -m str -- fast",
+		"urlp(debug) -m found",
+		"!{ var(txn.redir_new),strcmp(txn.full_url) eq 0 }",
+		"http-request return status 200 hdr Access-Control-Allow-Origin %[var(txn.cors_origin)]",
+		"stick-table type ipv6 size 20k expire 60s store http_req_rate(1s)",
+		"http-request track-sc0 src,ipmask(32,64)",
+		"http-request deny deny_status 429 if { sc_http_req_rate(0) gt 10 }",
+		"http-request replace-path ^/v(?:[0-9]+)(.*) /\\1",
+		"server ctrl_api 127.0.0.1:9402",
+	}
+	for _, needle := range mustContain {
+		if !strings.Contains(res.Config, needle) {
+			t.Errorf("missing %q in compiled config:\n%s", needle, res.Config)
+		}
+	}
+	// Verify Punycode IDN normalization in map
+	foundPunycode := false
+	for _, content := range res.Maps {
+		if strings.Contains(content, "xn--mnchen-3ya.de ") {
+			foundPunycode = true
+		}
+	}
+	if !foundPunycode {
+		t.Fatalf("expected xn--mnchen-3ya.de in O(1) host map, got %v", res.Maps)
+	}
+}
