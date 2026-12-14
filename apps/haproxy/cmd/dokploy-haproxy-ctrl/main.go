@@ -2,8 +2,10 @@ package main
 
 import (
 	"context"
+	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"flag"
 	"fmt"
@@ -14,6 +16,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 	"sync"
@@ -162,20 +165,26 @@ func (c *controller) reconcile(ctx context.Context) {
 		warnings = append(warnings, "cert sync: "+certErr.Error())
 	}
 
+	// Load optional Edge Ghost Mode / Stealth Entry Gate credentials from host-mounted secret files.
+	stealthPath, stealthCookie, stealthDrop := loadStealthGateConfig()
+
 	// Compile HAProxy configuration (workers drop privileges to haproxy + chroot auto when running as root)
 	runAsRoot := os.Geteuid() == 0
 	compiled, err := compiler.Compile(staticCfg, merged, tuning, compiler.Options{
-		AdminSocketPath: "/var/run/haproxy/admin.sock",
-		CrtListPath:     c.acmeMgr.CrtListPath(),
-		MapsDir:         "/var/lib/dokploy-haproxy/maps",
-		LuaAuthPath:     c.luaAuthPath,
-		AuthServerAddr:  "127.0.0.1:9401",
-		APIServerAddr:   "127.0.0.1:9402",
-		LogSinkAddr:     "127.0.0.1:9514",
-		RunUser:         condStr(runAsRoot, "haproxy"),
-		RunGroup:        condStr(runAsRoot, "haproxy"),
-		ChrootAuto:      runAsRoot,
-		SNISocketPrefix: c.sniSockPrefix,
+		AdminSocketPath:      "/var/run/haproxy/admin.sock",
+		CrtListPath:          c.acmeMgr.CrtListPath(),
+		MapsDir:              "/var/lib/dokploy-haproxy/maps",
+		LuaAuthPath:          c.luaAuthPath,
+		AuthServerAddr:       "127.0.0.1:9401",
+		APIServerAddr:        "127.0.0.1:9402",
+		LogSinkAddr:          "127.0.0.1:9514",
+		RunUser:              condStr(runAsRoot, "haproxy"),
+		RunGroup:             condStr(runAsRoot, "haproxy"),
+		ChrootAuto:           runAsRoot,
+		SNISocketPrefix:      c.sniSockPrefix,
+		StealthEntryPath:     stealthPath,
+		StealthGateCookie:    stealthCookie,
+		StealthDropUnmatched: stealthDrop,
 	})
 	if err != nil {
 		log.Printf("[ctrl] compile error: %v", err)
@@ -534,7 +543,7 @@ func pollFilesystemMetadata(ctx context.Context, staticPath, dynamicDir, tuningP
 	fingerprint := func() string {
 		h := sha256.New()
 		var entries []string
-		for _, single := range []string{staticPath, tuningPath} {
+		for _, single := range []string{staticPath, tuningPath, stealthEntryPathFile(), stealthAuthSecretFile()} {
 			if single == "" {
 				continue
 			}
@@ -577,4 +586,59 @@ func pollFilesystemMetadata(ctx context.Context, staticPath, dynamicDir, tuningP
 			}
 		}
 	}
+}
+
+var validStealthPathRe = regexp.MustCompile(`^[A-Za-z0-9._~-]{8,128}$`)
+
+func stealthEntryPathFile() string {
+	if p := strings.TrimSpace(os.Getenv("DOKPLOY_ENTRY_PATH_FILE")); p != "" {
+		return p
+	}
+	return "/etc/dokploy/entry-path"
+}
+
+func stealthAuthSecretFile() string {
+	if p := strings.TrimSpace(os.Getenv("DOKPLOY_AUTH_SECRET_FILE")); p != "" {
+		return p
+	}
+	return "/etc/dokploy/.better_auth_secret"
+}
+
+// loadStealthGateConfig reads the host-mounted secret entry path + Better-Auth secret
+// and derives the exact HMAC-SHA256 base64url cookie value expected by Dokploy's entry-gate.ts.
+func loadStealthGateConfig() (entryPath, gateCookie string, dropUnmatched bool) {
+	explicitDrop := strings.ToLower(strings.TrimSpace(os.Getenv("DOKPLOY_STEALTH_DROP")))
+	if explicitDrop == "true" || explicitDrop == "1" {
+		dropUnmatched = true
+	}
+
+	rawPath := strings.TrimSpace(os.Getenv("DOKPLOY_ENTRY_PATH"))
+	if rawPath == "" {
+		if b, err := os.ReadFile(stealthEntryPathFile()); err == nil {
+			rawPath = strings.TrimSpace(string(b))
+		}
+	}
+	rawPath = strings.Trim(rawPath, "/")
+	if rawPath == "" || !validStealthPathRe.MatchString(rawPath) {
+		return "", "", dropUnmatched
+	}
+
+	rawSecret := strings.TrimSpace(os.Getenv("BETTER_AUTH_SECRET"))
+	if rawSecret == "" {
+		if b, err := os.ReadFile(stealthAuthSecretFile()); err == nil {
+			rawSecret = strings.TrimSpace(string(b))
+		}
+	}
+	if rawSecret == "" {
+		return "", "", dropUnmatched
+	}
+
+	mac := hmac.New(sha256.New, []byte(rawSecret))
+	_, _ = mac.Write([]byte("dokploy-entry-gate:v1:" + rawPath))
+	gateCookie = base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
+
+	if explicitDrop != "false" && explicitDrop != "0" {
+		dropUnmatched = true
+	}
+	return rawPath, gateCookie, dropUnmatched
 }

@@ -139,6 +139,14 @@ const recreateStandaloneTraefik = async ({
 				`${MAIN_TRAEFIK_PATH}/traefik.yml:/etc/traefik/traefik.yml`,
 				`${DYNAMIC_TRAEFIK_PATH}:/etc/dokploy/traefik/dynamic`,
 				"/var/run/docker.sock:/var/run/docker.sock",
+				...(!serverId &&
+				existsSync("/etc/dokploy/entry-path") &&
+				existsSync("/etc/dokploy/.better_auth_secret")
+					? [
+							"/etc/dokploy/entry-path:/etc/dokploy/entry-path:ro",
+							"/etc/dokploy/.better_auth_secret:/etc/dokploy/.better_auth_secret:ro",
+						]
+					: []),
 			],
 			PortBindings: portBindings,
 		},

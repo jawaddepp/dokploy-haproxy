@@ -501,3 +501,61 @@ func TestDeepHardeningCompatAndDisjointHoisting(t *testing.T) {
 		t.Fatalf("expected xn--mnchen-3ya.de in O(1) host map, got %v", res.Maps)
 	}
 }
+
+func TestStealthGhostMode(t *testing.T) {
+	static := &config.StaticConfig{
+		EntryPoints: map[string]*config.EntryPoint{
+			"web":       {Address: ":80"},
+			"websecure": {Address: ":443", HTTP3: &config.EntryPointHTTP3{AdvertisedPort: 443}},
+		},
+	}
+	dyn := config.NewDynamicConfig()
+	dyn.HTTP.Routers["dokploy-ip-entry"] = &config.HTTPRouter{
+		Rule:        "Host(`187.126.31.113`)",
+		EntryPoints: []string{"web"},
+		Service:     "dokploy-entry-service",
+		Priority:    10,
+	}
+	dyn.HTTP.Services["dokploy-entry-service"] = &config.HTTPService{
+		LoadBalancer: &config.HTTPLoadBalancer{
+			Servers: []config.HTTPServer{{URL: "http://dokploy:3000"}},
+		},
+	}
+	dyn.HTTP.Routers["shop-router"] = &config.HTTPRouter{
+		Rule:        "Host(`shop.example.com`)",
+		EntryPoints: []string{"web"},
+		Service:     "shop-service",
+	}
+	dyn.HTTP.Services["shop-service"] = &config.HTTPService{
+		LoadBalancer: &config.HTTPLoadBalancer{
+			Servers: []config.HTTPServer{{URL: "http://shop:8080"}},
+		},
+	}
+
+	res, err := Compile(static, dyn, config.DefaultTuning(), Options{
+		StealthEntryPath:     "MagicSecretPath2026",
+		StealthGateCookie:    "TestHmacTokenValue_123456",
+		StealthDropUnmatched: true,
+	})
+	if err != nil {
+		t.Fatalf("Compile failed: %v", err)
+	}
+
+	for _, needle := range []string{
+		"strict-sni alpn h2,http/1.1",
+		"strict-sni alpn h3 quic-cc-algo bbr",
+		"backend be_default_404\n    http-request silent-drop",
+		"acl __stealth_magic_path path -m str -- /MagicSecretPath2026 /MagicSecretPath2026/",
+		"acl __stealth_magic_method method GET HEAD",
+		"acl __stealth_valid_cookie req.cook(__dokploy_gate) -m str -- TestHmacTokenValue_123456",
+		"http-request silent-drop unless __stealth_magic_path __stealth_magic_method || __stealth_valid_cookie",
+	} {
+		if !strings.Contains(res.Config, needle) {
+			t.Errorf("missing %q in stealth config:\n%s", needle, res.Config)
+		}
+	}
+	// Ensure silent-drop gate is ONLY injected into the Dokploy panel backend, not shop-service.
+	if strings.Count(res.Config, "__stealth_valid_cookie") != 2 { // 1 acl + 1 silent-drop line
+		t.Errorf("expected stealth ACL only on Dokploy panel backend, got config:\n%s", res.Config)
+	}
+}

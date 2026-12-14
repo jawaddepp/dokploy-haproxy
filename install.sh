@@ -428,7 +428,7 @@ EOF
         docker rm -f dokploy-haproxy >/dev/null 2>&1 || true
     fi
 
-    log "Starting dokploy-haproxy (HAProxy 3.4 LTS)..."
+    log "Starting dokploy-haproxy (HAProxy 3.4 LTS with Edge Ghost Mode)..."
     docker run -d \
         --name dokploy-haproxy \
         --restart unless-stopped \
@@ -440,6 +440,8 @@ EOF
         -p 443:443/udp \
         -v "${TRAEFIK_DIR}/traefik.yml:/etc/traefik/traefik.yml:ro" \
         -v "${DYNAMIC_DIR}:/etc/dokploy/traefik/dynamic" \
+        -v "${ENTRY_PATH_FILE}:/etc/dokploy/entry-path:ro" \
+        -v "${AUTH_SECRET_FILE}:/etc/dokploy/.better_auth_secret:ro" \
         -v /var/run/docker.sock:/var/run/docker.sock \
         "$HAPROXY_IMAGE_FULL" >/dev/null
 
@@ -500,9 +502,14 @@ EOF
         warn "Check logs with: docker service logs -f dokploy"
     fi
     printf '======================================================================\n'
+    root_status="HTTP ${root_code}"
+    if [ "$root_code" = "000" ]; then
+        root_status="SILENT-DROP (0 bytes — server looks completely offline to scanners)"
+    fi
     printf '  Fixed Secret Login URL : \033[1;32mhttp://%s/%s\033[0m\n' "$PUBLIC_IP" "$MAGIC_PATH"
-    printf '  Public Root "/" Status : HTTP %s (stealth 404 — hidden from scanners)\n' "$root_code"
+    printf '  Unauthorized Traffic   : %s\n' "$root_status"
     printf '  Port 3000 Exposure     : CLOSED (internal dokploy-network only)\n'
+    printf '  TLS Unknown SNI (:443) : STRICT-SNI REJECT (0 certs exposed)\n'
     printf '  Reverse Proxy Engine   : HAProxy 3.4.7 LTS (HTTP/2, HTTP/3 QUIC, Gzip)\n'
     printf '  Saved Entry Path File  : %s (chmod 600)\n' "$ENTRY_PATH_FILE"
     printf '======================================================================\n'

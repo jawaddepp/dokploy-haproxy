@@ -119,8 +119,12 @@ const extractCookieValue = (
 	return null;
 };
 
-const isWebhookBypass = (method: string, pathname: string): boolean => {
-	if (method !== "POST") return false;
+const isWebhookBypass = (
+	method: string,
+	pathname: string,
+	allowWebhooks: boolean,
+): boolean => {
+	if (!allowWebhooks || method !== "POST") return false;
 	if (
 		pathname === "/api/deploy/github" ||
 		pathname === "/api/providers/github/webhook" ||
@@ -159,7 +163,11 @@ const sendStealthNotFound = (res: http.ServerResponse) => {
 export const createEntryGate = (options: {
 	entryPath: string | null;
 	secret: string;
+	allowWebhooks?: boolean;
 }): EntryGate => {
+	const allowWebhooks =
+		options.allowWebhooks ??
+		process.env.DOKPLOY_ENTRY_ALLOW_WEBHOOKS === "true";
 	if (!options.entryPath) {
 		return {
 			enabled: false,
@@ -224,7 +232,7 @@ export const createEntryGate = (options: {
 				return false;
 			}
 
-			if (isWebhookBypass(method, pathname)) {
+			if (isWebhookBypass(method, pathname, allowWebhooks)) {
 				return false;
 			}
 

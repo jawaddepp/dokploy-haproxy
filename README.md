@@ -14,12 +14,13 @@ With your own fixed custom magic entry string:
 curl -sSL https://raw.githubusercontent.com/jawaddepp/dokploy-haproxy/main/install.sh | sudo DOKPLOY_ENTRY_PATH=hereisamagicstring sh
 ```
 
-### 🔒 Stealth Entry Path Gate
+### 🔒 Edge Ghost Mode & Stealth Entry Path Gate
 
 - Port `3000` is **never published** to the internet (`dokploy` stays strictly internal on `dokploy-network`).
-- Visiting `http://<SERVER_IP>/`, `/register`, `/dashboard`, `/api/*`, or WebSocket endpoints without unlocking returns a bare **`404 Not Found`** with zero Dokploy headers or fingerprint.
-- Opening your fixed secret URL (`http://<SERVER_IP>/<MAGIC_STRING>`, persisted in `/etc/dokploy/entry-path` with `chmod 600` and mounted as a Docker Swarm secret) sets an HMAC-signed `HttpOnly; SameSite=Lax` session cookie and unlocks the login/register portal.
-- Works identically even after assigning a custom HTTPS domain in Dokploy Settings (`https://panel.example.com/<MAGIC_STRING>`).
+- **Zero-byte HAProxy `silent-drop`:** Any probe to `http://<SERVER_IP>/`, `/register`, `/dashboard`, `/api/*`, forged cookies, or unknown hostnames is **dropped immediately inside HAProxy's C engine with 0 response bytes** — Node.js is never even woken up, making the server look completely offline to scanners.
+- **Zero-cert TLS `strict-sni`:** Connecting to port `443` by IP or unknown SNI immediately aborts the TLS handshake without presenting any fallback certificate.
+- Opening your fixed secret URL (`http://<SERVER_IP>/<MAGIC_STRING>`, persisted in `/etc/dokploy/entry-path` with `chmod 600` and mounted as a Docker Swarm secret) sets an HMAC-signed `HttpOnly; SameSite=Lax` session cookie verified in C by HAProxy and unlocks the login/register portal.
+- Works identically even after assigning a custom HTTPS domain in Dokploy Settings (`https://panel.example.com/<MAGIC_STRING>`), with zero impact on co-hosted projects.
 - See [HAPROXY_FORK.md](./HAPROXY_FORK.md) for full architecture, tuning, security hardening, and benchmark details.
 
 ---

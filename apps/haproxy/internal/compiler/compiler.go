@@ -26,10 +26,13 @@ type Options struct {
 	APIServerAddr   string // e.g. "127.0.0.1:9402"
 	LogSinkAddr     string // e.g. "127.0.0.1:9514"
 	ResolvConfPath  string // default "/etc/resolv.conf"
-	RunUser         string // optional non-root worker user, e.g. "haproxy"
-	RunGroup        string // optional non-root worker group, e.g. "haproxy"
-	ChrootAuto      bool   // enable HAProxy 3.4+ `chroot auto` worker isolation
-	SNISocketPrefix string // per-boot prefix for internal abns@ SNI passthrough sockets
+	RunUser              string // optional non-root worker user, e.g. "haproxy"
+	RunGroup             string // optional non-root worker group, e.g. "haproxy"
+	ChrootAuto           bool   // enable HAProxy 3.4+ `chroot auto` worker isolation
+	SNISocketPrefix      string // per-boot prefix for internal abns@ SNI passthrough sockets
+	StealthEntryPath     string // single-segment secret path that unlocks Dokploy panel
+	StealthGateCookie    string // expected HMAC-SHA256 base64url token for __dokploy_gate cookie
+	StealthDropUnmatched bool   // silent-drop unmatched HTTP hosts & enforce strict-sni on TLS
 }
 
 type CompileResult struct {
@@ -302,8 +305,13 @@ func Compile(static *config.StaticConfig, dynamic *config.DynamicConfig, tuning 
 			tfoOpt = " tfo"
 		}
 
+		strictSNIOpt := ""
+		if opts.StealthDropUnmatched && !hasExplicitDefaultCert(dynamic) {
+			strictSNIOpt = " strict-sni"
+		}
+
 		if isHTTPS {
-			fmt.Fprintf(&sb, "    bind %s%s%s ssl crt-list %s alpn h2,http/1.1\n", httpBindAddr, tfoOpt, proxyOpt, opts.CrtListPath)
+			fmt.Fprintf(&sb, "    bind %s%s%s ssl crt-list %s%s alpn h2,http/1.1\n", httpBindAddr, tfoOpt, proxyOpt, opts.CrtListPath, strictSNIOpt)
 			if http3Enabled && ep.HTTP3 != nil {
 				// QUIC runs over UDP and never conflicts with TCP SNI passthrough on the same port.
 				advPort := ep.HTTP3.AdvertisedPort
@@ -314,7 +322,7 @@ func Compile(static *config.StaticConfig, dynamic *config.DynamicConfig, tuning 
 				if !strings.HasPrefix(quicAddr, "quic4@") {
 					quicAddr = "quic4@" + quicAddr
 				}
-				fmt.Fprintf(&sb, "    bind %s ssl crt-list %s alpn h3 quic-cc-algo bbr\n", quicAddr, opts.CrtListPath)
+				fmt.Fprintf(&sb, "    bind %s ssl crt-list %s%s alpn h3 quic-cc-algo bbr\n", quicAddr, opts.CrtListPath, strictSNIOpt)
 				fmt.Fprintf(&sb, "    http-response set-header alt-svc 'h3=\":%d\"; ma=2592000'\n", advPort)
 			}
 		} else {
@@ -607,7 +615,11 @@ func Compile(static *config.StaticConfig, dynamic *config.DynamicConfig, tuning 
 	fmt.Fprintf(&sb, "    server acme_ctrl %s maxconn 200\n\n", opts.AuthServerAddr)
 
 	sb.WriteString("backend be_default_404\n")
-	sb.WriteString("    http-request return status 404 content-type text/plain string \"404 page not found\\n\"\n\n")
+	if opts.StealthDropUnmatched {
+		sb.WriteString("    http-request silent-drop\n\n")
+	} else {
+		sb.WriteString("    http-request return status 404 content-type text/plain string \"404 page not found\\n\"\n\n")
+	}
 
 	// Append compiled application backends
 	sb.WriteString(backendBlocks.String())
@@ -713,6 +725,12 @@ func compileHTTPBackend(
 	fmt.Fprintf(sb, "backend %s\n", beID)
 	sb.WriteString("    option tcp-smart-connect\n")
 	sb.WriteString("    option prefer-last-server\n")
+	if opts.StealthEntryPath != "" && opts.StealthGateCookie != "" && isDokployPanelBackend(svcKey, svc) {
+		fmt.Fprintf(sb, "    acl __stealth_magic_path path -m str -- /%s /%s/\n", opts.StealthEntryPath, opts.StealthEntryPath)
+		sb.WriteString("    acl __stealth_magic_method method GET HEAD\n")
+		fmt.Fprintf(sb, "    acl __stealth_valid_cookie req.cook(__dokploy_gate) -m str -- %s\n", opts.StealthGateCookie)
+		sb.WriteString("    http-request silent-drop unless __stealth_magic_path __stealth_magic_method || __stealth_valid_cookie\n")
+	}
 	if accessLogEnabled {
 		fmt.Fprintf(sb, "    http-request set-var(txn.router) str(%s)\n", safeFetchStr(routerName))
 		fmt.Fprintf(sb, "    http-request set-var(txn.service) str(%s)\n", safeFetchStr(svcKey))
@@ -2313,4 +2331,41 @@ func sortedKeys(m map[string]string) []string {
 	}
 	sort.Strings(keys)
 	return keys
+}
+
+func hasExplicitDefaultCert(dynamic *config.DynamicConfig) bool {
+	if dynamic == nil || dynamic.TLS == nil || dynamic.TLS.Stores == nil {
+		return false
+	}
+	defStore := dynamic.TLS.Stores["default"]
+	return defStore != nil && defStore.DefaultCertificate != nil &&
+		strings.TrimSpace(defStore.DefaultCertificate.CertFile) != "" &&
+		strings.TrimSpace(defStore.DefaultCertificate.KeyFile) != ""
+}
+
+func isDokployPanelBackend(svcKey string, svc *config.HTTPService) bool {
+	base := strings.ToLower(strings.TrimSpace(svcKey))
+	if idx := strings.IndexByte(base, '@'); idx >= 0 {
+		base = base[:idx]
+	}
+	if base == "dokploy-entry-service" || base == "dokploy-service-app" {
+		return true
+	}
+	if svc == nil || svc.LoadBalancer == nil {
+		return false
+	}
+	for _, srv := range svc.LoadBalancer.Servers {
+		rawURL := strings.TrimSpace(srv.URL)
+		if rawURL == "" {
+			continue
+		}
+		u, err := url.Parse(rawURL)
+		if err != nil {
+			continue
+		}
+		if strings.EqualFold(u.Hostname(), "dokploy") {
+			return true
+		}
+	}
+	return false
 }

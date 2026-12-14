@@ -143,11 +143,11 @@ describe("Stealth Entry Path Gate", () => {
 			});
 			expect(health.status).toBe(200);
 
-			// Signed/token webhook POSTs pass, but GET is blocked
-			const webhookPost = await request(port, "/api/deploy/github", {
+			// Webhook POSTs are blocked by default (zero Dokploy fingerprint)
+			const webhookPostBlocked = await request(port, "/api/deploy/github", {
 				method: "POST",
 			});
-			expect(webhookPost.status).toBe(200);
+			expect(webhookPostBlocked.status).toBe(404);
 			const webhookGet = await request(port, "/api/deploy/github", {
 				method: "GET",
 			});

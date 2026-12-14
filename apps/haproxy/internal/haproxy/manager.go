@@ -157,7 +157,7 @@ func (m *Manager) Apply(cfgContent, hash string, maps map[string]string) (reload
 	}
 
 	candidate := m.configPath + ".candidate"
-	if err := os.WriteFile(candidate, []byte(cfgContent), 0o640); err != nil {
+	if err := os.WriteFile(candidate, []byte(cfgContent), 0o600); err != nil {
 		m.lastError = err.Error()
 		return false, fmt.Errorf("write candidate: %w", err)
 	}
