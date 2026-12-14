@@ -137,7 +137,7 @@ export const ShowHighAvailability = ({ applicationId }: Props) => {
 							Run replicas only on worker nodes
 						</Label>
 						<span className="text-sm text-muted-foreground">
-							All traffic enters through Traefik on the manager. Keeping
+							All traffic enters through HAProxy on the manager. Keeping
 							replicas off the manager leaves its CPU and network for routing.
 							Needs at least 2 workers.
 						</span>
@@ -215,7 +215,7 @@ export const ShowHighAvailability = ({ applicationId }: Props) => {
 							<Loading label="Loading replicas..." />
 						)}
 						<span className="text-xs text-muted-foreground">
-							Protects against an application or worker node going down. Traefik
+							Protects against an application or worker node going down. HAProxy
 							runs on the manager node, so if the manager goes down, traffic
 							stops.
 						</span>

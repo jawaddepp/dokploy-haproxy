@@ -179,7 +179,7 @@ export const UpdateWebServer = ({
 							{modalState === "checking" && (
 								<span className="flex items-center gap-2">
 									<Loader2 className="animate-spin h-4 w-4" />
-									Checking PostgreSQL and Traefik...
+									Checking PostgreSQL and HAProxy...
 								</span>
 							)}
 
@@ -191,7 +191,7 @@ export const UpdateWebServer = ({
 											service={healthResult.postgres}
 										/>
 										<ServiceStatusItem
-											name="Traefik"
+											name="HAProxy"
 											service={healthResult.traefik}
 										/>
 									</div>

@@ -629,7 +629,7 @@ export const ShowDomains = ({ id, type }: Props) => {
 																	</Badge>
 																</TooltipTrigger>
 																<TooltipContent>
-																	<p>Traefik middleware reference</p>
+																	<p>HAProxy middleware reference</p>
 																</TooltipContent>
 															</Tooltip>
 														</TooltipProvider>

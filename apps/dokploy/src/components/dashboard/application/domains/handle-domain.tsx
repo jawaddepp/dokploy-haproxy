@@ -813,7 +813,7 @@ export const AddDomain = ({ id, type, domainId = "", children }: Props) => {
 																		Certificates
 																	</Link>{" "}
 																	section whose CN/SAN matches this host —
-																	Traefik selects it automatically via SNI.
+																	HAProxy selects it automatically via SNI.
 																</>
 															)}
 															{field.value === "letsencrypt" && (
@@ -826,7 +826,7 @@ export const AddDomain = ({ id, type, domainId = "", children }: Props) => {
 																<>
 																	<strong>Custom Resolver</strong> gets a
 																	certificate from a cert resolver you added to
-																	Traefik's static configuration (
+																	HAProxy's static configuration (
 																	<code>traefik.yml</code>). For a certificate
 																	you uploaded, use <strong>None</strong>.
 																</>
@@ -849,7 +849,7 @@ export const AddDomain = ({ id, type, domainId = "", children }: Props) => {
 														<FormItem>
 															<FormLabel>Resolver Name</FormLabel>
 															<FormDescription>
-																The resolver's name in your Traefik static
+																The resolver's name in your HAProxy static
 																configuration, e.g. <code>myresolver</code>.
 															</FormDescription>
 															<FormControl>
@@ -888,8 +888,8 @@ export const AddDomain = ({ id, type, domainId = "", children }: Props) => {
 														</TooltipTrigger>
 														<TooltipContent className="max-w-[300px]">
 															<p>
-																Add Traefik middleware references. Middlewares
-																must be defined in your Traefik configuration.
+																Add HAProxy middleware references. Middlewares
+																must be defined in your HAProxy configuration.
 															</p>
 														</TooltipContent>
 													</Tooltip>

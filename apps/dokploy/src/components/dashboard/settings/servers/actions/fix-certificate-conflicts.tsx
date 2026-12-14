@@ -17,7 +17,7 @@ export const showCertificateConflictsHint = (hosts?: string[]) => {
 		`An old Let's Encrypt certificate is still served for ${describeHosts(hosts)}`,
 		{
 			description:
-				"Use Fix Certificate Conflicts in this server's Traefik actions to remove it.",
+				"Use Fix Certificate Conflicts in this server's HAProxy actions to remove it.",
 			duration: 10000,
 		},
 	);
@@ -49,8 +49,8 @@ export const FixCertificateConflicts = ({
 			description={
 				<span className="block space-y-4">
 					<AlertBlock type="warning">
-						Traefik will restart. Sites on this server will be down until it is
-						back up.
+						HAProxy will reload. Sites on this server may briefly reconnect
+						until it is back up.
 					</AlertBlock>
 					<span className="block">
 						An old Let's Encrypt certificate is served instead of the one you

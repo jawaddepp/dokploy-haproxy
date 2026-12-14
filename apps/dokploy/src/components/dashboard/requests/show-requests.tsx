@@ -133,7 +133,7 @@ export const ShowRequests = () => {
 													<p className="max-w-80">
 														At the scheduled time, the cleanup job will keep
 														only the last 1000 entries in the access log file
-														and signal Traefik to reopen its log files. The
+														and signal HAProxy to reopen its log files. The
 														default schedule is daily at midnight (0 0 * * *).
 													</p>
 												</TooltipContent>
@@ -174,7 +174,7 @@ export const ShowRequests = () => {
 								</div>
 								<DialogAction
 									title={isActive ? "Deactivate Requests" : "Activate Requests"}
-									description="You will also need to restart Traefik to apply the changes"
+									description="You will also need to reload HAProxy to apply the changes"
 									type={isActive ? "destructive" : "default"}
 									onClick={async () => {
 										await toggleRequests({ enable: !isActive })
@@ -257,7 +257,7 @@ export const ShowRequests = () => {
 										<p className="text-sm max-w-md">
 											Activate requests to see incoming traffic statistics and
 											monitor your application's usage. After activation, you'll
-											need to reload Traefik for the changes to take effect.
+											need to reload HAProxy for the changes to take effect.
 										</p>
 									</div>
 								</div>

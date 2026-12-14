@@ -491,7 +491,8 @@ EOF
         sleep 2
     done
 
-    root_code="$(curl -s -o /dev/null -w '%{http_code}' -H "Host: ${PUBLIC_IP}" "http://127.0.0.1/" 2>/dev/null || echo 000)"
+    root_code="$(curl -s -o /dev/null -w '%{http_code}' -H "Host: ${PUBLIC_IP}" "http://127.0.0.1/" 2>/dev/null || true)"
+    root_code="${root_code:-000}"
 
     printf '\n'
     printf '======================================================================\n'

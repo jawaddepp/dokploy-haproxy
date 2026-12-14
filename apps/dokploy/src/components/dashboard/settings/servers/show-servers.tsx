@@ -231,7 +231,7 @@ export const ShowServers = () => {
 																				</p>
 																				<p className="text-xs text-muted-foreground">
 																					Configure and initialize your server
-																					with Docker, Traefik, and other
+																					with Docker, HAProxy, and other
 																					essential services
 																				</p>
 																			</div>

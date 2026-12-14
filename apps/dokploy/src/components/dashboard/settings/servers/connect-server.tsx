@@ -129,8 +129,8 @@ export const ConnectServer = ({ session, onCompleteSetup, onClose }: Props) => {
 						</span>
 						<span className="text-muted-foreground">
 							{pending.runSetup
-								? "Dokploy is installing Docker, Traefik and the rest of the server requirements. This takes a few minutes."
-								: "Complete the setup to install Docker, Traefik and the rest of the server requirements. If the IP address is not right, fix it with Edit Server first."}
+								? "Dokploy is installing Docker, HAProxy and the rest of the server requirements. This takes a few minutes."
+								: "Complete the setup to install Docker, HAProxy and the rest of the server requirements. If the IP address is not right, fix it with Edit Server first."}
 						</span>
 					</div>
 				</div>
@@ -322,7 +322,7 @@ export const ConnectServer = ({ session, onCompleteSetup, onClose }: Props) => {
 							<div className="space-y-0.5">
 								<FormLabel>Run the server setup</FormLabel>
 								<FormDescription>
-									Dokploy installs Docker, Traefik and the rest of the server
+									Dokploy installs Docker, HAProxy and the rest of the server
 									requirements as soon as the server connects.
 								</FormDescription>
 							</div>

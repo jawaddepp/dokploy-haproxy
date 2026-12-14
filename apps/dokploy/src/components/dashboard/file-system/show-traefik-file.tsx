@@ -86,11 +86,11 @@ export const ShowTraefikFile = ({ path, serverId }: Props) => {
 			serverId,
 		})
 			.then(async () => {
-				toast.success("Traefik config Updated");
+				toast.success("HAProxy config updated");
 				refetch();
 			})
 			.catch(() => {
-				toast.error("Error updating the Traefik config");
+				toast.error("Error updating the HAProxy config");
 			});
 	};
 
@@ -116,7 +116,7 @@ export const ShowTraefikFile = ({ path, serverId }: Props) => {
 								name="traefikConfig"
 								render={({ field }) => (
 									<FormItem className="relative">
-										<FormLabel>Traefik config</FormLabel>
+										<FormLabel>HAProxy config</FormLabel>
 										<FormDescription className="break-all">
 											{path}
 										</FormDescription>
@@ -175,7 +175,7 @@ routers:
 							</Label>
 						</div>
 						<p className="text-sm text-muted-foreground -mt-2">
-							Traefik supports Go templating in dynamic configs (e.g.{" "}
+							HAProxy supports Go templating in dynamic configs (e.g.{" "}
 							<code className="text-xs">{"{{range}}"}</code>). Configs using
 							templates will fail standard YAML validation. Check this to save
 							without validation.

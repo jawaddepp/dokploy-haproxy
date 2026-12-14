@@ -114,7 +114,7 @@ export const ManageTraefikPorts = ({ children, serverId }: Props) => {
 			);
 			setOpen(false);
 		} catch (error) {
-			toast.error((error as Error).message || "Error updating Traefik ports");
+			toast.error((error as Error).message || "Error updating HAProxy ports");
 		}
 	};
 
@@ -132,7 +132,7 @@ export const ManageTraefikPorts = ({ children, serverId }: Props) => {
 						<DialogDescription className="text-base w-full">
 							<div className="flex items-center justify-between">
 								<div className="flex flex-col gap-1">
-									Add or remove additional ports for Traefik
+									Add or remove additional ports for HAProxy
 									<span className="text-sm text-muted-foreground">
 										{fields.length} port mapping{fields.length !== 1 ? "s" : ""}{" "}
 										configured
@@ -286,7 +286,7 @@ export const ManageTraefikPorts = ({ children, serverId }: Props) => {
 											<span className="text-sm">
 												<strong>
 													Each port mapping defines how external traffic reaches
-													your containers through Traefik.
+													your containers through HAProxy.
 												</strong>
 												<ul className="pt-2">
 													<li>
@@ -300,7 +300,7 @@ export const ManageTraefikPorts = ({ children, serverId }: Props) => {
 												</ul>
 												<p className="mt-2">
 													All ports are bound directly to the host machine,
-													allowing Traefik to handle incoming traffic and route
+													allowing HAProxy to handle incoming traffic and route
 													it appropriately to your services.
 												</p>
 											</span>
@@ -309,7 +309,7 @@ export const ManageTraefikPorts = ({ children, serverId }: Props) => {
 								)}
 
 								<AlertBlock type="warning">
-									The Traefik container will be recreated from scratch. This
+									The HAProxy container will be recreated from scratch. This
 									means the container will be deleted and created again, which
 									may cause downtime in your applications.
 								</AlertBlock>

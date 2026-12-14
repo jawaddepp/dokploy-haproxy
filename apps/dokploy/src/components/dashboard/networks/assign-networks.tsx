@@ -139,7 +139,7 @@ export const AssignNetworks = ({ id, type }: Props) => {
 				{detached && hasDomains && (
 					<AlertBlock type="warning">
 						Warning: this service has domains. Detaching it from dokploy-network
-						will break Traefik routing, and its domains will stop working.
+						will break HAProxy routing, and its domains will stop working.
 					</AlertBlock>
 				)}
 

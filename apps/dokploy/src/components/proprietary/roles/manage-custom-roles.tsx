@@ -87,8 +87,8 @@ const RESOURCE_META: Record<string, { label: string; description: string }> = {
 		description: "Access to Git providers (GitHub, GitLab, Bitbucket, Gitea)",
 	},
 	traefikFiles: {
-		label: "Traefik Files",
-		description: "Access to the Traefik file system configuration",
+		label: "HAProxy Files",
+		description: "Access to the HAProxy file system configuration",
 	},
 	api: {
 		label: "API / CLI",
@@ -278,11 +278,11 @@ const ACTION_META: Record<
 	traefikFiles: {
 		read: {
 			label: "Read",
-			description: "View Traefik configuration files",
+			description: "View HAProxy configuration files",
 		},
 		write: {
 			label: "Write",
-			description: "Edit and save Traefik configuration files",
+			description: "Edit and save HAProxy configuration files",
 		},
 	},
 	api: {
@@ -945,9 +945,9 @@ function HandleCustomRole({
 							</div>
 							{allowedDomains.length > 0 && (
 								<p className="text-xs text-muted-foreground">
-									Traefik labels inside compose files are not validated. Roles
-									with allowed domains cannot write Traefik files, use the
-									server terminal or set Traefik labels.
+									Proxy labels inside compose files are not validated. Roles
+									with allowed domains cannot write HAProxy files, use the
+									server terminal or set proxy labels.
 								</p>
 							)}
 						</div>

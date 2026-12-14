@@ -106,13 +106,13 @@ export const UpdateTraefikConfig = ({ applicationId }: Props) => {
 			traefikConfig: data.traefikConfig,
 		})
 			.then(async () => {
-				toast.success("Traefik config Updated");
+				toast.success("HAProxy config updated");
 				refetch();
 				setOpen(false);
 				form.reset();
 			})
 			.catch(() => {
-				toast.error("Error updating the Traefik config");
+				toast.error("Error updating the HAProxy config");
 			});
 	};
 
@@ -134,8 +134,10 @@ export const UpdateTraefikConfig = ({ applicationId }: Props) => {
 			)}
 			<DialogContent className="sm:max-w-4xl">
 				<DialogHeader>
-					<DialogTitle>Update traefik config</DialogTitle>
-					<DialogDescription>Update the traefik config</DialogDescription>
+					<DialogTitle>Update HAProxy config</DialogTitle>
+					<DialogDescription>
+						Update the HAProxy routing config
+					</DialogDescription>
 				</DialogHeader>
 				{isError && <AlertBlock type="error">{error?.message}</AlertBlock>}
 
@@ -151,7 +153,7 @@ export const UpdateTraefikConfig = ({ applicationId }: Props) => {
 								name="traefikConfig"
 								render={({ field }) => (
 									<FormItem>
-										<FormLabel>Traefik config</FormLabel>
+										<FormLabel>HAProxy config</FormLabel>
 										<FormControl>
 											<CodeEditor
 												lineWrapping

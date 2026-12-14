@@ -46,13 +46,13 @@ export const ShowCertificates = () => {
 							Certificates
 						</CardTitle>
 						<CardDescription>
-							Create certificates in the Traefik directory
+							Create certificates in the HAProxy directory
 						</CardDescription>
 
 						<AlertBlock type="warning">
-							Certificates are created in the Traefik directory. Traefik uses
+							Certificates are created in the HAProxy directory. HAProxy uses
 							these certificates to secure your applications. Using invalid
-							certificates can break your Traefik instance, preventing access to
+							certificates can break your HAProxy instance, preventing access to
 							your applications.
 						</AlertBlock>
 					</CardHeader>

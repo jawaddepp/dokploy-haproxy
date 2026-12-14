@@ -210,7 +210,7 @@ export const SearchCommand = () => {
 										setOpen(false);
 									}}
 								>
-									Traefik
+									HAProxy File System
 								</CommandItem>
 								<CommandItem
 									onSelect={() => {

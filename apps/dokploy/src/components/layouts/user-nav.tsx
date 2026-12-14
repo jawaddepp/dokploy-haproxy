@@ -111,7 +111,7 @@ export const UserNav = () => {
 										navigate({ to: "/dashboard/traefik" });
 									}}
 								>
-									Traefik
+									HAProxy File System
 								</DropdownMenuItem>
 							)}
 							{permissions?.docker.read && (
