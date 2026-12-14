@@ -214,8 +214,8 @@ export const TransferOwnership = () => {
 							<AlertBlock type="warning">
 								Your account has no password, so ownership can't be transferred
 								from here. Someone with access to the server can run{" "}
-								<code>pnpm run transfer-ownership &lt;email&gt;</code> inside
-								the Dokploy container instead.
+								<code>bun run transfer-ownership &lt;email&gt;</code> inside the
+								Dokploy container instead.
 							</AlertBlock>
 						) : (
 							<Form {...form}>

@@ -316,6 +316,7 @@ func (m *Manager) dumpServerState() {
 
 // ForceReload sends SIGUSR2 to HAProxy master (used when external cert files change and Runtime API push fails).
 func (m *Manager) ForceReload() error {
+	m.dumpServerState()
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.cmd == nil || m.cmd.Process == nil {
@@ -333,6 +334,11 @@ func (m *Manager) startLocked() error {
 	_ = os.MkdirAll(filepath.Dir(m.masterSock), 0o755)
 	_ = os.Remove(m.masterSock)
 	_ = os.Remove(m.adminSock)
+	// Reset server-state before a cold start so stale IPs from a previous dead process are never reused.
+	if m.serverState != "" {
+		_ = os.MkdirAll(filepath.Dir(m.serverState), 0o755)
+		_ = os.WriteFile(m.serverState, []byte("1\n"), 0o600)
+	}
 	cmd := exec.Command(
 		m.binaryPath,
 		"-W",
@@ -426,6 +432,9 @@ func (m *Manager) Supervise(ctx context.Context) {
 			}
 		}
 
+		if ctx.Err() != nil {
+			return
+		}
 		m.mu.Lock()
 		if m.cmd == nil && m.lastHash != "" {
 			log.Printf("[haproxy] master process down; restarting with last known good config")

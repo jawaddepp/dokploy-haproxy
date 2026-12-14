@@ -11,7 +11,7 @@ import { db } from "@dokploy/server/db";
 		const email = process.argv[2]?.trim().toLowerCase();
 
 		if (!email) {
-			console.log("Usage: pnpm run transfer-ownership <new-owner-email>");
+			console.log("Usage: bun run transfer-ownership <new-owner-email>");
 			process.exit(1);
 		}
 

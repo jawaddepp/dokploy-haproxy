@@ -239,6 +239,10 @@ func Compile(static *config.StaticConfig, dynamic *config.DynamicConfig, tuning 
 			res.Warnings = append(res.Warnings, fmt.Sprintf("skipped custom defaults directive: %v", err))
 			continue
 		}
+		if strings.HasPrefix(clean, "hard-stop-after ") {
+			res.Warnings = append(res.Warnings, "skipped custom defaults directive: hard-stop-after is only permitted in global")
+			continue
+		}
 		if clean != "" {
 			fmt.Fprintf(&sb, "    %s\n", clean)
 		}
@@ -428,37 +432,65 @@ func Compile(static *config.StaticConfig, dynamic *config.DynamicConfig, tuning 
 		}
 
 		// Intercept ACME HTTP-01 challenges strictly on GET/HEAD + valid token path before redirects.
-		// In Ghost Mode, restrict HTTP-01 to configured non-IP domain hosts so IP/scanner probes silent-drop.
+		// Emit all ACLs and `http-request redirect` BEFORE `use_backend be_acme_http01` so HAProxy never warns
+		// about `http-request` rules appearing after `use_backend`.
 		if !isHTTPS {
+			hasAcmeBackend := false
 			if opts.StealthDropUnmatched {
-				acmeHosts := collectConfiguredDomainHosts(dynamic)
+				acmeHosts := collectConfiguredDomainHosts(static, dynamic)
 				if len(acmeHosts) > 0 {
 					sb.WriteString("    acl is_acme_http01 method GET HEAD\n")
 					sb.WriteString("    acl is_acme_path path_reg ^/\\.well-known/acme-challenge/[A-Za-z0-9_-]{1,256}$\n")
-					fmt.Fprintf(&sb, "    acl is_acme_host req.hdr(host),field(1,:),lower -m str -- %s\n", strings.Join(acmeHosts, " "))
-					sb.WriteString("    use_backend be_acme_http01 if is_acme_http01 is_acme_path is_acme_host\n")
+					writeChunkedHostACL(&sb, "is_acme_host", acmeHosts, 32)
+					hasAcmeBackend = true
 				}
 			} else {
 				sb.WriteString("    acl is_acme_http01 method GET HEAD\n")
 				sb.WriteString("    acl is_acme_path path_reg ^/\\.well-known/acme-challenge/[A-Za-z0-9_-]{1,256}$\n")
-				sb.WriteString("    use_backend be_acme_http01 if is_acme_http01 is_acme_path\n")
+				hasAcmeBackend = true
 			}
-		}
 
-		// Entrypoint-level redirection (supports both `scheme` and `to` target entrypoint/port).
-		// In Ghost Mode, skip global entrypoint redirect so unknown hosts fall through to silent-drop.
-		if !isHTTPS && !opts.StealthDropUnmatched && ep.HTTP != nil && ep.HTTP.Redirections != nil && ep.HTTP.Redirections.EntryPoint != nil {
-			red := ep.HTTP.Redirections.EntryPoint
-			targetScheme, targetPort := resolveEntryPointRedirectTarget(red, static)
-			if targetScheme == "https" || targetScheme == "http" {
-				code := 301
-				if red.Permanent != nil && !*red.Permanent {
-					code = 302
+			// Entrypoint-level redirection (supports both `scheme` and `to` target entrypoint/port).
+			// In Ghost Mode, restrict the global entrypoint redirect strictly to configured non-panel hosts
+			// so unknown hosts and unauthorized panel probes still fall through to silent-drop.
+			if ep.HTTP != nil && ep.HTTP.Redirections != nil && ep.HTTP.Redirections.EntryPoint != nil {
+				red := ep.HTTP.Redirections.EntryPoint
+				targetScheme, targetPort := resolveEntryPointRedirectTarget(red, static)
+				if targetScheme == "https" || targetScheme == "http" {
+					code := 301
+					if red.Permanent != nil && !*red.Permanent {
+						code = 302
+					}
+					cond := "!{ ssl_fc } !is_acme_path"
+					emitRedirect := true
+					if opts.StealthDropUnmatched {
+						redirectHosts := collectNonPanelConfiguredHosts(static, dynamic)
+						if len(redirectHosts) == 0 {
+							emitRedirect = false
+						} else {
+							writeChunkedHostACL(&sb, "is_ep_redirect_host", redirectHosts, 32)
+							if hasAcmeBackend {
+								cond = "!{ ssl_fc } !is_acme_path is_ep_redirect_host"
+							} else {
+								cond = "!{ ssl_fc } is_ep_redirect_host"
+							}
+						}
+					}
+					if emitRedirect {
+						if targetPort != "" {
+							fmt.Fprintf(&sb, "    http-request redirect location %s://%%[req.hdr(Host),field(1,:)]:%s%%[pathq] code %d if %s\n", targetScheme, targetPort, code, cond)
+						} else {
+							fmt.Fprintf(&sb, "    http-request redirect scheme %s code %d if %s\n", targetScheme, code, cond)
+						}
+					}
 				}
-				if targetPort != "" {
-					fmt.Fprintf(&sb, "    http-request redirect location %s://%%[req.hdr(Host),field(1,:)]:%s%%[pathq] code %d if !{ ssl_fc } !is_acme_path\n", targetScheme, targetPort, code)
+			}
+
+			if hasAcmeBackend {
+				if opts.StealthDropUnmatched {
+					sb.WriteString("    use_backend be_acme_http01 if is_acme_http01 is_acme_path is_acme_host\n")
 				} else {
-					fmt.Fprintf(&sb, "    http-request redirect scheme %s code %d if !{ ssl_fc } !is_acme_path\n", targetScheme, code)
+					sb.WriteString("    use_backend be_acme_http01 if is_acme_http01 is_acme_path\n")
 				}
 			}
 		}
@@ -828,7 +860,7 @@ func compileHTTPBackend(
 		if opts.StealthAllowWebhooks {
 			sb.WriteString("    acl __stealth_wh_method method POST\n")
 			sb.WriteString("    acl __stealth_wh_path path -m str -- /api/deploy/github /api/providers/github/webhook /api/stripe/webhook\n")
-			sb.WriteString("    acl __stealth_wh_deploy path_beg /api/deploy/\n")
+			sb.WriteString("    acl __stealth_wh_deploy path_reg ^/api/deploy/(compose/)?[A-Za-z0-9._~-]+$\n")
 			sb.WriteString("    http-request silent-drop unless __stealth_magic_path __stealth_magic_method || __stealth_valid_cookie || __stealth_wh_method __stealth_wh_path || __stealth_wh_method __stealth_wh_deploy\n")
 		} else {
 			sb.WriteString("    http-request silent-drop unless __stealth_magic_path __stealth_magic_method || __stealth_valid_cookie\n")
@@ -1053,7 +1085,7 @@ func compileHTTPBackend(
 		line := fmt.Sprintf("    server %s %s:%d", srvName, addrHost, srv.port)
 		if !IsIPLiteral(srv.host) {
 			if opts.ServerStateFile != "" {
-				line += " resolvers docker init-addr last,none resolve-prefer ipv4"
+				line += " resolvers docker init-addr last,libc,none resolve-prefer ipv4"
 			} else {
 				line += " resolvers docker init-addr libc,none resolve-prefer ipv4"
 			}
@@ -1755,7 +1787,7 @@ func compileTCPBackend(sb *strings.Builder, beID string, rt *config.TCPRouter, d
 		line := fmt.Sprintf("    server s%d %s:%d", i, addrHost, port)
 		if !IsIPLiteral(host) {
 			if opts.ServerStateFile != "" {
-				line += " resolvers docker init-addr last,none resolve-prefer ipv4"
+				line += " resolvers docker init-addr last,libc,none resolve-prefer ipv4"
 			} else {
 				line += " resolvers docker init-addr libc,none resolve-prefer ipv4"
 			}
@@ -2536,19 +2568,120 @@ func isDokployPanelBackend(svcKey string, svc *config.HTTPService) bool {
 	return false
 }
 
-func collectConfiguredDomainHosts(dynamic *config.DynamicConfig) []string {
+func writeChunkedHostACL(sb *strings.Builder, aclName string, hosts []string, chunkSize int) {
+	if chunkSize <= 0 {
+		chunkSize = 32
+	}
+	for i := 0; i < len(hosts); i += chunkSize {
+		end := i + chunkSize
+		if end > len(hosts) {
+			end = len(hosts)
+		}
+		fmt.Fprintf(sb, "    acl %s req.hdr(host),field(1,:),lower -m str -- %s\n", aclName, strings.Join(hosts[i:end], " "))
+	}
+}
+
+func collectConfiguredDomainHosts(static *config.StaticConfig, dynamic *config.DynamicConfig) []string {
+	seen := make(map[string]bool)
+	var hosts []string
+	addHost := func(raw string) {
+		norm := NormalizeHostASCII(strings.TrimPrefix(strings.TrimSpace(raw), "*."))
+		if norm == "" || IsIPLiteral(norm) || seen[norm] {
+			return
+		}
+		if tok, err := EscapeToken(norm); err == nil && tok != "" {
+			seen[norm] = true
+			hosts = append(hosts, tok)
+		}
+	}
+	addTLSDomains := func(domains []config.TLSDomain) {
+		for _, d := range domains {
+			addHost(d.Main)
+			for _, san := range d.SANs {
+				addHost(san)
+			}
+		}
+	}
+
+	if static != nil {
+		for _, ep := range static.EntryPoints {
+			if ep != nil && ep.HTTP != nil && ep.HTTP.TLS != nil {
+				addTLSDomains(ep.HTTP.TLS.Domains)
+			}
+		}
+	}
+	if dynamic != nil {
+		if dynamic.TLS != nil && dynamic.TLS.Stores != nil {
+			if st := dynamic.TLS.Stores["default"]; st != nil && st.DefaultGeneratedCert != nil && st.DefaultGeneratedCert.Domain != nil {
+				addHost(st.DefaultGeneratedCert.Domain.Main)
+				for _, san := range st.DefaultGeneratedCert.Domain.SANs {
+					addHost(san)
+				}
+			}
+		}
+		if dynamic.HTTP != nil {
+			for _, rt := range dynamic.HTTP.Routers {
+				if rt == nil {
+					continue
+				}
+				if rt.Rule != "" {
+					for _, h := range rule.ExtractHosts(rt.Rule) {
+						addHost(h)
+					}
+				}
+				if rt.TLS != nil {
+					addTLSDomains(rt.TLS.Domains)
+				}
+			}
+		}
+		if dynamic.TCP != nil {
+			for _, rt := range dynamic.TCP.Routers {
+				if rt == nil || rt.Rule == "" {
+					continue
+				}
+				for _, h := range rule.ExtractHosts(rt.Rule) {
+					addHost(h)
+				}
+			}
+		}
+	}
+	sort.Strings(hosts)
+	return hosts
+}
+
+func collectNonPanelConfiguredHosts(static *config.StaticConfig, dynamic *config.DynamicConfig) []string {
 	if dynamic == nil || dynamic.HTTP == nil {
 		return nil
 	}
+	panelHosts := make(map[string]bool)
+	for _, rt := range dynamic.HTTP.Routers {
+		if rt == nil || rt.Rule == "" {
+			continue
+		}
+		svcKey, svc, ok := config.ResolveServiceRef(dynamic.HTTP.Services, rt.Service, rt.Provider)
+		if !ok || !isDokployPanelBackend(svcKey, svc) {
+			continue
+		}
+		for _, h := range rule.ExtractHosts(rt.Rule) {
+			if norm := NormalizeHostASCII(h); norm != "" {
+				panelHosts[norm] = true
+			}
+		}
+	}
+
 	seen := make(map[string]bool)
 	var hosts []string
 	for _, rt := range dynamic.HTTP.Routers {
 		if rt == nil || rt.Rule == "" {
 			continue
 		}
+		svcKey, svc, ok := config.ResolveServiceRef(dynamic.HTTP.Services, rt.Service, rt.Provider)
+		if ok && isDokployPanelBackend(svcKey, svc) {
+			continue
+		}
 		for _, h := range rule.ExtractHosts(rt.Rule) {
 			norm := NormalizeHostASCII(h)
-			if norm == "" || IsIPLiteral(norm) || seen[norm] {
+			if norm == "" || panelHosts[norm] || seen[norm] {
 				continue
 			}
 			if tok, err := EscapeToken(norm); err == nil && tok != "" {

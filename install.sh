@@ -90,16 +90,61 @@ is_valid_ip() {
     if printf '%s\n' "$val" | awk -F. 'NF==4 { for(i=1;i<=4;i++){ if($i !~ /^[0-9]+$/ || $i+0 < 0 || $i+0 > 255) exit 1 } exit 0 } { exit 1 }'; then
         return 0
     fi
-    # Basic IPv6 literal validation (hex digits and colons only, at least 2 colons)
+    # Strict IPv6 literal validation (hex digits + colons, at least one hex digit, no ":::", at most one "::")
     case "$val" in
         *:*:*)
             case "$val" in
-                *[!0-9a-fA-F:]*) return 1 ;;
-                *) return 0 ;;
+                *[!0-9a-fA-F:]*|*:::*) return 1 ;;
+                *[0-9a-fA-F]*)
+                    # Reject more than one "::" compression group
+                    rest="${val#*::}"
+                    if [ "$rest" != "$val" ]; then
+                        case "$rest" in
+                            *::*) return 1 ;;
+                        esac
+                    fi
+                    return 0
+                    ;;
+                *) return 1 ;;
             esac
             ;;
     esac
     return 1
+}
+
+is_valid_advertise_addr() {
+    val="$1"
+    if [ -z "$val" ]; then
+        return 1
+    fi
+    if is_valid_ip "$val"; then
+        return 0
+    fi
+    # Accept [ipv6]:port or ipv4:port forms supported by docker swarm init
+    case "$val" in
+        \[*\]:*)
+            ip_part="${val#\[}"
+            ip_part="${ip_part%\]:*}"
+            port_part="${val##*\]:}"
+            if is_valid_ip "$ip_part" && printf '%s\n' "$port_part" | awk '$0 ~ /^[0-9]+$/ && $0+0 >= 1 && $0+0 <= 65535 { exit 0 } { exit 1 }'; then
+                return 0
+            fi
+            return 1
+            ;;
+        *:*)
+            ip_part="${val%:*}"
+            port_part="${val##*:}"
+            if is_valid_ip "$ip_part" && printf '%s\n' "$port_part" | awk '$0 ~ /^[0-9]+$/ && $0+0 >= 1 && $0+0 <= 65535 { exit 0 } { exit 1 }'; then
+                return 0
+            fi
+            return 1
+            ;;
+    esac
+    # Accept Linux network interface names (e.g. eth0, ens3, wg0)
+    case "$val" in
+        *[!A-Za-z0-9._:-]*) return 1 ;;
+        *) return 0 ;;
+    esac
 }
 
 detect_private_ip() {
@@ -130,6 +175,10 @@ detect_public_ip() {
 }
 
 enable_tcp_bbr() {
+    if [ "${DOKPLOY_SKIP_SYSCTL:-0}" = "1" ]; then
+        log "Skipping host sysctl tuning (DOKPLOY_SKIP_SYSCTL=1)."
+        return 0
+    fi
     if ! command_exists sysctl; then
         return 0
     fi
@@ -244,11 +293,17 @@ main() {
     PRIVATE_IP="$(detect_private_ip)"
     PUBLIC_IP="$(detect_public_ip)"
     ADVERTISE_ADDR="${ADVERTISE_ADDR:-${PRIVATE_IP:-${PUBLIC_IP}}}"
-    if ! is_valid_ip "$ADVERTISE_ADDR"; then
-        fail "Could not detect a valid server IP ('${ADVERTISE_ADDR}'). Re-run with ADVERTISE_ADDR=<your-server-ip>."
+    if ! is_valid_advertise_addr "$ADVERTISE_ADDR"; then
+        fail "Could not detect a valid advertise address ('${ADVERTISE_ADDR}'). Re-run with ADVERTISE_ADDR=<your-server-ip>."
     fi
     if ! is_valid_ip "$PUBLIC_IP"; then
-        PUBLIC_IP="$ADVERTISE_ADDR"
+        if is_valid_ip "$ADVERTISE_ADDR"; then
+            PUBLIC_IP="$ADVERTISE_ADDR"
+        elif is_valid_ip "$PRIVATE_IP"; then
+            PUBLIC_IP="$PRIVATE_IP"
+        else
+            fail "Could not detect a valid server IP for panel routing. Re-run with PUBLIC_IP=<your-server-ip>."
+        fi
     fi
 
     enable_tcp_bbr
@@ -479,6 +534,7 @@ EOF
         docker rm -f dokploy-haproxy >/dev/null 2>&1 || true
     fi
 
+    ALLOW_WEBHOOKS="${DOKPLOY_ENTRY_ALLOW_WEBHOOKS:-false}"
     log "Starting dokploy-haproxy (HAProxy 3.4 LTS with Edge Ghost Mode)..."
     docker run -d \
         --name dokploy-haproxy \
@@ -486,6 +542,7 @@ EOF
         --network dokploy-network \
         --network-alias dokploy-haproxy \
         --network-alias dokploy-traefik \
+        -e DOKPLOY_ENTRY_ALLOW_WEBHOOKS="${ALLOW_WEBHOOKS}" \
         -p 80:80/tcp \
         -p 443:443/tcp \
         -p 443:443/udp \
@@ -526,6 +583,7 @@ EOF
         --env POSTGRES_PASSWORD_FILE=/run/secrets/dokploy_postgres_password \
         --env BETTER_AUTH_SECRET_FILE=/run/secrets/dokploy_better_auth_secret \
         --env DOKPLOY_ENTRY_PATH_FILE=/run/secrets/dokploy_entry_path \
+        --env DOKPLOY_ENTRY_ALLOW_WEBHOOKS="${ALLOW_WEBHOOKS}" \
         "$DOKPLOY_IMAGE" >/dev/null
 
     # 8. Wait for Dokploy + HAProxy end-to-end readiness

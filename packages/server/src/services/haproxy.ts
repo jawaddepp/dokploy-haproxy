@@ -42,9 +42,12 @@ const ALLOWED_RETRY_ON_TOKENS = new Set([
 	"response-timeout",
 	"0rtt-rejected",
 	"all-retryable-errors",
+	"401",
+	"403",
 	"404",
 	"408",
 	"425",
+	"429",
 	"500",
 	"501",
 	"502",
@@ -224,12 +227,22 @@ export const isSafeHaproxyCustomDirective = (line: string): boolean => {
 	return false;
 };
 
-const safeCustomDirectiveSchema = z
+const safeCustomGlobalDirectiveSchema = z
 	.string()
 	.max(500)
 	.refine(
 		isSafeHaproxyCustomDirective,
 		"Directive is not permitted in HAProxy custom tuning",
+	);
+
+const safeCustomDefaultsDirectiveSchema = z
+	.string()
+	.max(500)
+	.refine(
+		(line) =>
+			isSafeHaproxyCustomDirective(line) &&
+			!line.trim().toLowerCase().startsWith("hard-stop-after"),
+		"Directive is not permitted in HAProxy defaults custom tuning",
 	);
 
 export const haproxyTuningSchema = z.object({
@@ -249,8 +262,8 @@ export const haproxyTuningSchema = z.object({
 	enableCompression: z.boolean().default(true),
 	enableSecurityHeaders: z.boolean().default(true),
 	hstsMaxAge: z.number().int().min(0).max(63_072_000).default(0),
-	customGlobal: z.array(safeCustomDirectiveSchema).max(50).optional(),
-	customDefaults: z.array(safeCustomDirectiveSchema).max(50).optional(),
+	customGlobal: z.array(safeCustomGlobalDirectiveSchema).max(50).optional(),
+	customDefaults: z.array(safeCustomDefaultsDirectiveSchema).max(50).optional(),
 });
 
 export type HaproxyTuningConfig = z.infer<typeof haproxyTuningSchema>;

@@ -142,18 +142,16 @@ func (w *Watcher) Watch(ctx context.Context, onChange func()) {
 			return
 		}
 		started := time.Now()
-		_ = w.streamEvents(ctx, endpoint, onChange)
+		connected, _ := w.streamEvents(ctx, endpoint, onChange, !firstConnect)
 		if ctx.Err() != nil {
 			return
+		}
+		if connected {
+			firstConnect = false
 		}
 		if time.Since(started) > 30*time.Second {
 			backoff = time.Second
 		}
-		if !firstConnect {
-			// Reconcile once after reconnecting in case events were missed while disconnected.
-			onChange()
-		}
-		firstConnect = false
 		select {
 		case <-ctx.Done():
 			return
@@ -165,19 +163,23 @@ func (w *Watcher) Watch(ctx context.Context, onChange func()) {
 	}
 }
 
-func (w *Watcher) streamEvents(ctx context.Context, endpoint string, onChange func()) error {
+func (w *Watcher) streamEvents(ctx context.Context, endpoint string, onChange func(), isReconnect bool) (bool, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
-		return err
+		return false, err
 	}
 	resp, err := w.streamClient.Do(req)
 	if err != nil {
-		return err
+		return false, err
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("docker events status %d", resp.StatusCode)
+		return false, fmt.Errorf("docker events status %d", resp.StatusCode)
+	}
+	if isReconnect {
+		// Reconcile immediately after reconnecting so events missed while disconnected are never delayed.
+		onChange()
 	}
 
 	scanner := bufio.NewScanner(resp.Body)
@@ -213,7 +215,7 @@ func (w *Watcher) streamEvents(ctx context.Context, endpoint string, onChange fu
 		}
 		onChange()
 	}
-	return scanner.Err()
+	return true, scanner.Err()
 }
 
 // Discover fetches current Docker containers & Swarm services and converts their labels into DynamicConfig.

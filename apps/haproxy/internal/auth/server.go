@@ -526,8 +526,11 @@ func (s *Server) readJailedUsersFile(rawPath string) []string {
 	}
 
 	s.mu.Lock()
-	if len(s.usersFileCache) >= 16 {
-		s.usersFileCache = make(map[string]cachedUsersFile)
+	if _, exists := s.usersFileCache[resolvedPath]; !exists && len(s.usersFileCache) >= 16 {
+		for k := range s.usersFileCache {
+			delete(s.usersFileCache, k)
+			break
+		}
 	}
 	s.usersFileCache[resolvedPath] = cachedUsersFile{
 		size:        fi.Size(),

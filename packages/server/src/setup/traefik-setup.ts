@@ -88,6 +88,22 @@ const runQueued = (serverId: string | undefined, task: () => Promise<void>) => {
 	return run;
 };
 
+const withForwardedProxyEnv = (
+	env: string[] | undefined,
+	serverId: string | undefined,
+): string[] | undefined => {
+	if (serverId || process.env.DOKPLOY_ENTRY_ALLOW_WEBHOOKS !== "true") {
+		return env;
+	}
+	const list = env ? [...env] : [];
+	if (
+		!list.some((entry) => entry.startsWith("DOKPLOY_ENTRY_ALLOW_WEBHOOKS="))
+	) {
+		list.push("DOKPLOY_ENTRY_ALLOW_WEBHOOKS=true");
+	}
+	return list;
+};
+
 const recreateStandaloneTraefik = async ({
 	env,
 	serverId,
@@ -157,11 +173,11 @@ const recreateStandaloneTraefik = async ({
 			],
 			PortBindings: portBindings,
 		},
-		Env: env,
+		Env: withForwardedProxyEnv(env, serverId),
 	};
 
 	const docker = await getRemoteDocker(serverId);
-	await restoreBackupTraefik(serverId);
+	await restoreBackupTraefikUnlocked(serverId);
 	await ensureTraefikImage(serverId);
 
 	// Kept until the new container stays up, so it can be restored on failure.
@@ -239,8 +255,11 @@ const recreateStandaloneTraefik = async ({
 	console.log(`${proxyLabel} Started ✅`);
 };
 
-// Undoes an update interrupted by a Dokploy restart.
-export const restoreBackupTraefik = async (serverId?: string) => {
+// Undoes an update interrupted by a Dokploy restart (serialized via runQueued).
+export const restoreBackupTraefik = (serverId?: string) =>
+	runQueued(serverId, () => restoreBackupTraefikUnlocked(serverId));
+
+const restoreBackupTraefikUnlocked = async (serverId?: string) => {
 	const docker = await getRemoteDocker(serverId);
 	const inspect = (name: string) =>
 		docker
@@ -256,7 +275,8 @@ export const restoreBackupTraefik = async (serverId?: string) => {
 	if (
 		currentInfo &&
 		backupInfo &&
-		(!currentInfo.State.Running || currentInfo.State.Restarting)
+		(currentInfo.State.Status === "created" ||
+			(nextInfo !== null && !currentInfo.State.Running))
 	) {
 		await docker.getContainer(currentInfo.Id).remove({ force: true });
 		currentInfo = null;
@@ -367,7 +387,7 @@ export const initializeTraefikService = async ({
 		TaskTemplate: {
 			ContainerSpec: {
 				Image: imageName,
-				Env: env,
+				Env: withForwardedProxyEnv(env, serverId),
 				Mounts: [
 					{
 						Type: "bind",

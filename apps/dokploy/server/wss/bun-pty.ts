@@ -70,7 +70,18 @@ export const spawnPty = (
 		const bufferedChunks: string[] = [];
 		const decoder = new TextDecoder("utf-8");
 		let exited = false;
+		let terminalClosed = false;
 		let exitResult: { exitCode: number } | null = null;
+
+		const closeTerminal = () => {
+			if (terminalClosed) return;
+			terminalClosed = true;
+			try {
+				proc.terminal?.close();
+			} catch {
+				// Ignore already-closed PTY.
+			}
+		};
 
 		const emitData = (chunk: string) => {
 			if (!chunk) return;
@@ -109,6 +120,7 @@ export const spawnPty = (
 				const tail = decoder.decode();
 				if (tail) emitData(tail);
 				exited = true;
+				closeTerminal();
 				exitResult = { exitCode: typeof exitCode === "number" ? exitCode : 0 };
 				for (const listener of exitListeners) {
 					listener(exitResult);
@@ -116,6 +128,7 @@ export const spawnPty = (
 			})
 			.catch(() => {
 				exited = true;
+				closeTerminal();
 				exitResult = { exitCode: 1 };
 				for (const listener of exitListeners) {
 					listener(exitResult);
@@ -156,12 +169,8 @@ export const spawnPty = (
 				}
 			},
 			kill(signal) {
+				closeTerminal();
 				if (exited) return;
-				try {
-					proc.terminal?.close();
-				} catch {
-					// Ignore already-closed PTY.
-				}
 				try {
 					proc.kill(signal);
 				} catch {

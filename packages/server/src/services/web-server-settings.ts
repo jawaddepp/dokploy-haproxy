@@ -75,6 +75,7 @@ export const setWebServerProviderIds = async (
 		)
 		.returning();
 
+	webServerSettingsVersion++;
 	return updated ?? null;
 };
 
@@ -87,4 +88,5 @@ export const releaseWebServerAgent = async (organizationId: string) => {
 			updatedAt: new Date(),
 		})
 		.where(eq(webServerSettings.vectorAgentOrganizationId, organizationId));
+	webServerSettingsVersion++;
 };

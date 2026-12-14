@@ -1,6 +1,7 @@
 package compiler
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 
@@ -563,5 +564,106 @@ func TestStealthGhostMode(t *testing.T) {
 	// Ensure silent-drop gate is ONLY injected into the Dokploy panel backend, not shop-service.
 	if strings.Count(res.Config, "__stealth_valid_cookie") != 2 { // 1 acl + 1 silent-drop line
 		t.Errorf("expected stealth ACL only on Dokploy panel backend, got config:\n%s", res.Config)
+	}
+}
+
+func TestGhostModeScale100HostsRedirectsAndACME(t *testing.T) {
+	static := &config.StaticConfig{
+		EntryPoints: map[string]*config.EntryPoint{
+			"web": {
+				Address: ":80",
+				HTTP: &config.EntryPointHTTP{
+					Redirections: &config.EntryPointRedirections{
+						EntryPoint: &config.RedirectionEntryPoint{To: "websecure", Scheme: "https"},
+					},
+				},
+			},
+			"websecure": {
+				Address: ":443",
+				HTTP: &config.EntryPointHTTP{
+					TLS: &config.RouterTLS{
+						CertResolver: "letsencrypt",
+						Domains:      []config.TLSDomain{{Main: "ep-domain.example.com", SANs: []string{"san.example.com"}}},
+					},
+				},
+			},
+		},
+	}
+	dyn := config.NewDynamicConfig()
+	dyn.TLS.Stores["default"] = &config.TLSStore{
+		DefaultGeneratedCert: &config.DefaultGeneratedCert{
+			Resolver: "letsencrypt",
+			Domain:   &config.TLSDomain{Main: "dgc.example.com", SANs: []string{"*.wild.example.com"}},
+		},
+	}
+	dyn.HTTP.Services["dokploy-service@file"] = &config.HTTPService{
+		LoadBalancer: &config.HTTPLoadBalancer{Servers: []config.HTTPServer{{URL: "http://dokploy:3000"}}},
+	}
+	dyn.HTTP.Routers["dokploy-panel@file"] = &config.HTTPRouter{
+		Provider: "file", Rule: "Host(`panel.example.com`)", EntryPoints: []string{"web", "websecure"}, Service: "dokploy-service@file",
+	}
+	dyn.HTTP.Services["app-svc@file"] = &config.HTTPService{
+		LoadBalancer: &config.HTTPLoadBalancer{Servers: []config.HTTPServer{{URL: "http://app:8080"}}},
+	}
+	for i := 0; i < 100; i++ {
+		name := fmt.Sprintf("app-%03d@file", i)
+		dyn.HTTP.Routers[name] = &config.HTTPRouter{
+			Provider:    "file",
+			Rule:        fmt.Sprintf("Host(`app-%03d.example.com`)", i),
+			EntryPoints: []string{"websecure"},
+			Service:     "app-svc@file",
+		}
+	}
+	dyn.TCP.Services["pg-svc@file"] = &config.TCPService{
+		LoadBalancer: &config.TCPLoadBalancer{Servers: []config.TCPServer{{Address: "pg:5432"}}},
+	}
+	dyn.TCP.Routers["pg-rt@file"] = &config.TCPRouter{
+		Provider: "file", Rule: "HostSNI(`tcp-acme.example.com`)", EntryPoints: []string{"websecure"}, Service: "pg-svc@file",
+		TLS: &config.TCPRouterTLS{CertResolver: "letsencrypt"},
+	}
+
+	res, err := Compile(static, dyn, config.DefaultTuning(), Options{
+		StealthEntryPath:     "MagicSecretPath2026",
+		StealthGateCookie:    "TestHmacTokenValue_123456",
+		StealthDropUnmatched: true,
+		StealthAllowWebhooks: true,
+		ServerStateFile:      "/var/run/haproxy/server-state",
+	})
+	if err != nil {
+		t.Fatalf("Compile 100 hosts failed: %v", err)
+	}
+
+	// H1: Every emitted line must stay strictly below HAProxy's 64-word parser limit!
+	for lineNo, line := range strings.Split(res.Config, "\n") {
+		words := strings.Fields(line)
+		if len(words) > 50 {
+			t.Errorf("line %d exceeds safe HAProxy word count (%d words): %s", lineNo+1, len(words), line)
+		}
+	}
+	if strings.Count(res.Config, "acl is_acme_host ") < 4 {
+		t.Errorf("expected chunked is_acme_host ACL lines for 100+ hosts")
+	}
+	// M2: init-addr must include last,libc,none
+	if !strings.Contains(res.Config, "init-addr last,libc,none") {
+		t.Errorf("expected init-addr last,libc,none")
+	}
+	// M3: ACME allow-list must include entrypoint, defaultGeneratedCert, and TCP hosts
+	for _, h := range []string{"ep-domain.example.com", "san.example.com", "dgc.example.com", "wild.example.com", "tcp-acme.example.com"} {
+		if !strings.Contains(res.Config, h) {
+			t.Errorf("expected ACME host %q in config", h)
+		}
+	}
+	// M4: Entrypoint HTTP->HTTPS redirect emitted for non-panel hosts, excluding panel.example.com
+	if !strings.Contains(res.Config, "http-request redirect scheme https code 301 if !{ ssl_fc } !is_acme_path is_ep_redirect_host") {
+		t.Errorf("expected guarded entrypoint redirect for non-panel hosts")
+	}
+	for _, line := range strings.Split(res.Config, "\n") {
+		if strings.Contains(line, "acl is_ep_redirect_host ") && strings.Contains(line, "panel.example.com") {
+			t.Errorf("panel host must NEVER be in is_ep_redirect_host: %s", line)
+		}
+	}
+	// M7: Strict webhook path regex at edge
+	if !strings.Contains(res.Config, "acl __stealth_wh_deploy path_reg ^/api/deploy/(compose/)?[A-Za-z0-9._~-]+$") {
+		t.Errorf("expected strict webhook path_reg ACL")
 	}
 }

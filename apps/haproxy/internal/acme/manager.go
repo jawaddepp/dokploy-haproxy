@@ -201,7 +201,9 @@ func (m *Manager) SyncStaticAndCustom(static *config.StaticConfig, dynamic *conf
 			if ref.CertFile != "" && ref.KeyFile != "" {
 				certPEM, err1 := readJailedCertFile(ref.CertFile)
 				keyPEM, err2 := readJailedCertFile(ref.KeyFile)
-				if err1 == nil && err2 == nil {
+				if err1 != nil || err2 != nil {
+					log.Printf("[acme] skipping rejected defaultCertificate (%s, %s): certErr=%v keyErr=%v", ref.CertFile, ref.KeyFile, err1, err2)
+				} else {
 					if _, kpErr := tls.X509KeyPair(certPEM, keyPEM); kpErr == nil {
 						combined := combinePEM(certPEM, keyPEM)
 						sum := sha256.Sum256(combined)
@@ -227,6 +229,7 @@ func (m *Manager) SyncStaticAndCustom(static *config.StaticConfig, dynamic *conf
 			certPEM, err1 := readJailedCertFile(ref.CertFile)
 			keyPEM, err2 := readJailedCertFile(ref.KeyFile)
 			if err1 != nil || err2 != nil {
+				log.Printf("[acme] skipping rejected custom certificate (%s, %s): certErr=%v keyErr=%v", ref.CertFile, ref.KeyFile, err1, err2)
 				continue
 			}
 			if _, kpErr := tls.X509KeyPair(certPEM, keyPEM); kpErr != nil {
@@ -747,27 +750,67 @@ func (m *Manager) acmeCertFilePath(resolver, mainDomain string) string {
 
 const maxCertFileBytes = 1 * 1024 * 1024
 
+var allowedCertRoots = []string{
+	"/etc/dokploy",
+	"/etc/traefik",
+	"/etc/letsencrypt",
+	"/etc/ssl",
+	"/var/lib/dokploy-haproxy",
+}
+
+func isWithinAllowedCertRoot(resolved string) bool {
+	roots := append([]string{}, allowedCertRoots...)
+	if tmpDir := filepath.Clean(os.TempDir()); tmpDir != "" && filepath.IsAbs(tmpDir) {
+		if realTmp, err := filepath.EvalSymlinks(tmpDir); err == nil {
+			roots = append(roots, realTmp)
+		} else {
+			roots = append(roots, tmpDir)
+		}
+	}
+	for _, root := range roots {
+		r := filepath.Clean(root)
+		if resolved == r || strings.HasPrefix(resolved, r+string(filepath.Separator)) {
+			return true
+		}
+	}
+	return false
+}
+
 func readJailedCertFile(rawPath string) ([]byte, error) {
 	clean := filepath.Clean(strings.TrimSpace(rawPath))
 	if clean == "" || !filepath.IsAbs(clean) {
 		return nil, fmt.Errorf("certificate path must be absolute")
 	}
-	lfi, err := os.Lstat(clean)
+	resolved, err := filepath.EvalSymlinks(clean)
 	if err != nil {
 		return nil, err
 	}
-	if lfi.Mode()&os.ModeSymlink != 0 || !lfi.Mode().IsRegular() {
-		return nil, fmt.Errorf("certificate path must be a regular non-symlink file")
+	if !isWithinAllowedCertRoot(resolved) {
+		return nil, fmt.Errorf("certificate path %q resolves outside allowed certificate directories", rawPath)
 	}
-	if lfi.Size() > maxCertFileBytes {
+	fi, err := os.Stat(resolved)
+	if err != nil {
+		return nil, err
+	}
+	if !fi.Mode().IsRegular() {
+		return nil, fmt.Errorf("certificate path must be a regular file")
+	}
+	if fi.Size() > maxCertFileBytes {
 		return nil, fmt.Errorf("certificate file exceeds 1 MiB limit")
 	}
-	f, err := os.Open(clean)
+	f, err := os.Open(resolved)
 	if err != nil {
 		return nil, err
 	}
 	defer f.Close()
-	return io.ReadAll(io.LimitReader(f, maxCertFileBytes+1))
+	data, err := io.ReadAll(io.LimitReader(f, maxCertFileBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > maxCertFileBytes {
+		return nil, fmt.Errorf("certificate file exceeds 1 MiB limit")
+	}
+	return data, nil
 }
 
 func (m *Manager) ensureDefaultCertLocked() error {
@@ -967,19 +1010,25 @@ func withAcmeStoreLock(storePath string, fn func() error) error {
 	// Non-blocking flock with bounded 10s deadline so an external lock holder can never deadlock reconcile.
 	deadline := time.Now().Add(10 * time.Second)
 	locked := false
+	var lastFlockErr error
 	for time.Now().Before(deadline) {
 		flockErr := syscall.Flock(int(lockFile.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
 		if flockErr == nil {
 			locked = true
 			break
 		}
-		if !errors.Is(flockErr, syscall.EWOULDBLOCK) && !errors.Is(flockErr, syscall.EAGAIN) {
-			break
+		if errors.Is(flockErr, syscall.ENOLCK) || errors.Is(flockErr, syscall.ENOTSUP) || errors.Is(flockErr, syscall.ENOSYS) {
+			// Filesystem does not support flock — proceed unlocked rather than failing ACME renewals.
+			return fn()
 		}
+		if !errors.Is(flockErr, syscall.EWOULDBLOCK) && !errors.Is(flockErr, syscall.EAGAIN) {
+			return fmt.Errorf("acme flock failed on %s: %w", storePath, flockErr)
+		}
+		lastFlockErr = flockErr
 		time.Sleep(50 * time.Millisecond)
 	}
 	if !locked {
-		return fmt.Errorf("timed out waiting for acme lock on %s", storePath)
+		return fmt.Errorf("timed out waiting for acme lock on %s: %v", storePath, lastFlockErr)
 	}
 	defer func() { _ = syscall.Flock(int(lockFile.Fd()), syscall.LOCK_UN) }()
 	return fn()

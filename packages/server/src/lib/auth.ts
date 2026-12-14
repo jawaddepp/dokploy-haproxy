@@ -99,10 +99,6 @@ let resolvedOriginsCache: {
 	settingsVersion: number;
 } | null = null;
 
-export const invalidateResolvedOriginsCache = () => {
-	resolvedOriginsCache = null;
-};
-
 const resolveTrustedOrigins = async () => {
 	try {
 		if (IS_CLOUD) {

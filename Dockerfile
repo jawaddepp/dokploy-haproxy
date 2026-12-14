@@ -26,7 +26,7 @@ RUN cd /prod/app/node_modules/.pnpm && rm -rf \
     && rm -rf /prod/app/node_modules/bcrypt /prod/app/node_modules/node-pty
 
 # Pure Bun production runtime — zero Node.js / V8 / pnpm / tsx / C++ addons.
-FROM oven/bun:1.3-slim AS dokploy
+FROM oven/bun:1.3.14-slim AS dokploy
 WORKDIR /app
 ENV NODE_ENV=production
 ENV DEBIAN_FRONTEND=noninteractive
