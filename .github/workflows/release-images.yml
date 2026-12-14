@@ -3,6 +3,10 @@ name: Build and Publish GHCR Images
 on:
   push:
     branches: [main]
+    paths-ignore:
+      - "README.md"
+      - "HAPROXY_FORK.md"
+      - "install.sh"
   workflow_dispatch:
 
 permissions:

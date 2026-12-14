@@ -217,6 +217,30 @@ main() {
     # 1. Initialize Docker Swarm & overlay network
     swarm_state="$(docker info --format '{{.Swarm.LocalNodeState}}' 2>/dev/null || echo inactive)"
     if [ "$swarm_state" != "active" ]; then
+        live_restore="$(docker info --format '{{.LiveRestoreEnabled}}' 2>/dev/null || echo false)"
+        if [ "$live_restore" = "true" ] && [ -f /etc/docker/daemon.json ]; then
+            warn "Docker live-restore is enabled (incompatible with Swarm mode). Disabling live-restore in /etc/docker/daemon.json..."
+            if command_exists python3; then
+                python3 -c '
+import json
+p = "/etc/docker/daemon.json"
+with open(p, "r") as f:
+    d = json.load(f)
+d["live-restore"] = False
+with open(p, "w") as f:
+    json.dump(d, f, indent=2)
+    f.write("\n")
+'
+            else
+                sed -i 's/"live-restore"[[:space:]]*:[[:space:]]*true/"live-restore": false/g' /etc/docker/daemon.json
+            fi
+            if command_exists systemctl; then
+                systemctl restart docker
+            elif command_exists service; then
+                service docker restart
+            fi
+            sleep 2
+        fi
         log "Initializing Docker Swarm on ${ADVERTISE_ADDR}..."
         docker swarm init --advertise-addr "$ADVERTISE_ADDR" >/dev/null
     else
