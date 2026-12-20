@@ -35,9 +35,11 @@ vi.mock("@dokploy/server/constants", async (importOriginal) => {
 	return {
 		...actual,
 		paths: () => {
-			const base =
-				tempDirs[tempDirs.length - 1] ??
-				mkdtempSync(path.join(tmpdir(), "dokploy-hp-test-"));
+			let base = tempDirs[tempDirs.length - 1];
+			if (!base) {
+				base = mkdtempSync(path.join(tmpdir(), "dokploy-hp-test-"));
+				tempDirs.push(base);
+			}
 			return {
 				...actual.paths(),
 				MAIN_TRAEFIK_PATH: base,
@@ -99,6 +101,10 @@ describe("haproxyTuningSchema & persistence", () => {
 			"tune.lua.maxmem 100",
 			'maxconn "${SECRET}"',
 			"maxconn %[env(SECRET)]",
+			"maxconn 50000",
+			"nbthread 4",
+			"tune.bufsize banana",
+			"http-reuse safe",
 		]) {
 			expect(() =>
 				haproxyTuningSchema.parse({
@@ -107,6 +113,26 @@ describe("haproxyTuningSchema & persistence", () => {
 				}),
 			).toThrow();
 		}
+		for (const badDefaults of [
+			"compression offload",
+			"option httplog",
+			"option forwardfor",
+			"maxpipes 100",
+			"tune.maxrewrite 4096",
+		]) {
+			expect(() =>
+				haproxyTuningSchema.parse({
+					...DEFAULT_HAPROXY_TUNING,
+					customDefaults: [badDefaults],
+				}),
+			).toThrow();
+		}
+		expect(() =>
+			haproxyTuningSchema.parse({
+				...DEFAULT_HAPROXY_TUNING,
+				timeoutTunnel: "25d",
+			}),
+		).toThrow();
 
 		// Safe allowlisted tuning directives succeed
 		expect(() =>
@@ -266,6 +292,63 @@ describe("edge traffic limits", () => {
 			);
 			expect(readFileSync(file, "utf8")).toBe(raw);
 		}
+	});
+
+	it("preserves inherited traefik.yml haproxy policy via sparse overrides and accepts YAML null/legacy entries", async () => {
+		const dir = mkdtempSync(path.join(tmpdir(), "dokploy-hp-test-"));
+		tempDirs.push(dir);
+
+		writeFileSync(
+			path.join(dir, "traefik.yml"),
+			[
+				"haproxy:",
+				"  maxconn: 1234",
+				"  maxConnPerIP: 123",
+				"  defaultBalance: static-rr",
+				"  trustedProxies:",
+				"    - 192.0.2.1",
+			].join("\n"),
+		);
+
+		const effective = await readHaproxyTuning();
+		expect(effective.maxconn).toBe(1234);
+		expect(effective.maxConnPerIP).toBe(123);
+		expect(effective.defaultBalance).toBe("static-rr");
+		expect(effective.trustedProxies).toEqual(["192.0.2.1"]);
+
+		// Toggling an unrelated field writes ONLY that override so traefik.yml policy is never masked.
+		await writeHaproxyTuning({ ...effective, http3: false });
+		const writtenRaw = readFileSync(
+			path.join(dir, "dynamic", "haproxy-tuning.yml"),
+			"utf8",
+		);
+		expect(writtenRaw).toContain("http3: false");
+		expect(writtenRaw).not.toContain("trustedProxies");
+		expect(writtenRaw).not.toContain("maxconn");
+		expect(writtenRaw).not.toContain("maxConnPerIP");
+
+		const reloaded = await readHaproxyTuning();
+		expect(reloaded.http3).toBe(false);
+		expect(reloaded.maxconn).toBe(1234);
+		expect(reloaded.maxConnPerIP).toBe(123);
+		expect(reloaded.trustedProxies).toEqual(["192.0.2.1"]);
+
+		// Null keys, maxconn: 0, tab-indented comments, and legacy removed directives load cleanly.
+		writeFileSync(
+			path.join(dir, "dynamic", "haproxy-tuning.yml"),
+			[
+				"maxconn: 0",
+				"trustedProxies:",
+				"customGlobal:",
+				'  - "\t# legacy note"',
+				"  - tune.quic.frontend.conn-tx-buffers.limit 20",
+				"  - tune.maxrewrite 4096",
+			].join("\n"),
+		);
+		const compat = await readHaproxyTuning();
+		expect(compat.maxconn).toBe(1234);
+		expect(compat.trustedProxies).toEqual(["192.0.2.1"]);
+		expect(compat.customGlobal).toEqual(["\t# legacy note", "tune.maxrewrite 4096"]);
 	});
 
 	it("redacts the exact path and cookie from generated configuration in the dashboard", async () => {

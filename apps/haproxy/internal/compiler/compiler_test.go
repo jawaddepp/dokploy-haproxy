@@ -484,7 +484,7 @@ func TestDeepHardeningCompatAndDisjointHoisting(t *testing.T) {
 		"http-request return status 200 hdr Access-Control-Allow-Origin %[var(txn.cors_origin)]",
 		"stick-table type ipv6 size 20k expire 60s store http_req_rate(1s)",
 		"http-request track-sc0 src,ipmask(32,64)",
-		"http-request deny deny_status 429 if { sc_http_req_rate(0) gt 10 }",
+		"http-request return status 429 content-type text/plain string \"429 Too Many Requests\\n\" if { sc_http_req_rate(0) gt 10 }",
 		"http-request replace-path ^/v(?:[0-9]+)(.*) /\\1",
 		"server ctrl_api 127.0.0.1:9402",
 	}

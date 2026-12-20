@@ -1,5 +1,7 @@
 import {
+	haproxyCoreTuningSchema,
 	haproxyLimitsSchema,
+	haproxyTimeoutSchema,
 	trustedProxySchema,
 } from "@dokploy/server/utils/traefik/haproxy-limits";
 import {
@@ -13,7 +15,7 @@ import {
 	RefreshCcw,
 	ShieldCheck,
 } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Controller, useForm } from "react-hook-form";
 import { toast } from "sonner";
 import { AlertBlock } from "~/components/shared/alert-block";
@@ -48,11 +50,6 @@ interface Props {
 	serverId?: string;
 }
 
-type BalanceAlgo =
-	"leastconn" | "roundrobin" | "source" | "uri" | "first" | "random";
-
-type TLSMinVersion = "TLSv1.2" | "TLSv1.3";
-
 const limitFields = [
 	["maxServerConn", "Connections per backend server"],
 	["floodTableSize", "IP table capacity"],
@@ -68,9 +65,18 @@ const splitProxies = (value: string) =>
 		.map((peer) => peer.trim())
 		.filter(Boolean);
 
+const defaultFormValues = {
+	...haproxyCoreTuningSchema.parse({}),
+	trustedProxies: "",
+};
+
+type TuningFormValues = typeof defaultFormValues;
+
 export const HaproxyTuningModal = ({ children, serverId }: Props) => {
 	const [isOpen, setIsOpen] = useState(false);
 	const [activeTab, setActiveTab] = useState("status");
+	// Track whether we have hydrated the form from a fresh read for the current modal open.
+	const hydratedOpenRef = useRef(false);
 
 	const {
 		data: status,
@@ -87,9 +93,18 @@ export const HaproxyTuningModal = ({ children, serverId }: Props) => {
 		data: tuning,
 		refetch: refetchTuning,
 		isError: tuningError,
+		error: tuningLoadError,
+		isFetching: tuningFetching,
 	} = api.settings.readHaproxyTuning.useQuery(
 		{ serverId },
-		{ enabled: isOpen, refetchOnWindowFocus: false },
+		{
+			enabled: isOpen,
+			staleTime: 0,
+			gcTime: 0,
+			retry: false,
+			refetchOnWindowFocus: false,
+			refetchOnReconnect: false,
+		},
 	);
 
 	const {
@@ -106,21 +121,6 @@ export const HaproxyTuningModal = ({ children, serverId }: Props) => {
 	const { mutateAsync: saveTuning, isPending: isSaving } =
 		api.settings.updateHaproxyTuning.useMutation();
 
-	const [maxconn, setMaxconn] = useState(20000);
-	const [nbthread, setNbthread] = useState(0);
-	const [http3, setHttp3] = useState(true);
-	const [defaultBalance, setDefaultBalance] =
-		useState<BalanceAlgo>("leastconn");
-	const [tlsMinVersion, setTlsMinVersion] = useState<TLSMinVersion>("TLSv1.2");
-	const [timeoutConnect, setTimeoutConnect] = useState("5s");
-	const [timeoutClient, setTimeoutClient] = useState("60s");
-	const [timeoutServer, setTimeoutServer] = useState("60s");
-	const [timeoutTunnel, setTimeoutTunnel] = useState("1h");
-	const [timeoutHttpRequest, setTimeoutHttpRequest] = useState("10s");
-	const [timeoutHttpKeepAlive, setTimeoutHttpKeepAlive] = useState("10s");
-	const [enableCompression, setEnableCompression] = useState(true);
-	const [enableSecurityHeaders, setEnableSecurityHeaders] = useState(true);
-	const [hstsMaxAge, setHstsMaxAge] = useState(0);
 	const {
 		register,
 		control,
@@ -129,32 +129,24 @@ export const HaproxyTuningModal = ({ children, serverId }: Props) => {
 		resetField,
 		reset,
 		watch,
-		formState: { errors },
-	} = useForm({
+		formState: { errors, isDirty },
+	} = useForm<TuningFormValues>({
 		mode: "onBlur",
-		defaultValues: { ...haproxyLimitsSchema.parse({}), trustedProxies: "" },
+		defaultValues: defaultFormValues,
 	});
 	const protectionEnabled = watch("enableFloodProtection");
 
 	useEffect(() => {
-		if (!isOpen || !tuning) return;
-		const limits = haproxyLimitsSchema.parse(tuning);
-		reset({ ...limits, trustedProxies: limits.trustedProxies.join("\n") });
-		setMaxconn(tuning.maxconn);
-		setNbthread(tuning.nbthread);
-		setHttp3(tuning.http3);
-		setDefaultBalance(tuning.defaultBalance);
-		setTlsMinVersion(tuning.tlsMinVersion);
-		setTimeoutConnect(tuning.timeoutConnect);
-		setTimeoutClient(tuning.timeoutClient);
-		setTimeoutServer(tuning.timeoutServer);
-		setTimeoutTunnel(tuning.timeoutTunnel);
-		setTimeoutHttpRequest(tuning.timeoutHttpRequest);
-		setTimeoutHttpKeepAlive(tuning.timeoutHttpKeepAlive);
-		setEnableCompression(tuning.enableCompression);
-		setEnableSecurityHeaders(tuning.enableSecurityHeaders);
-		setHstsMaxAge(tuning.hstsMaxAge);
-	}, [isOpen, reset, tuning]);
+		if (!isOpen) {
+			hydratedOpenRef.current = false;
+			return;
+		}
+		if (!tuning || tuningFetching) return;
+		if (hydratedOpenRef.current && isDirty) return;
+		const parsed = haproxyCoreTuningSchema.parse(tuning);
+		reset({ ...parsed, trustedProxies: parsed.trustedProxies.join("\n") });
+		hydratedOpenRef.current = true;
+	}, [isOpen, tuning, tuningFetching, isDirty, reset]);
 
 	// A disabled field cannot receive focus. Keep valid unsaved edits, but
 	// restore invalid entries to their last saved value before disabling.
@@ -177,31 +169,19 @@ export const HaproxyTuningModal = ({ children, serverId }: Props) => {
 		}
 	};
 
-	const handleSave = handleSubmit(async ({ trustedProxies, ...limits }) => {
-		if (!tuning) return;
+	const handleSave = handleSubmit(async ({ trustedProxies, ...values }) => {
+		if (!tuning || tuningFetching || tuningError) return;
 		try {
-			await saveTuning({
+			const saved = await saveTuning({
 				serverId,
 				tuning: {
 					...tuning,
-					...limits,
+					...values,
 					trustedProxies: splitProxies(trustedProxies),
-					maxconn,
-					nbthread,
-					http3,
-					defaultBalance,
-					tlsMinVersion,
-					timeoutConnect,
-					timeoutClient,
-					timeoutServer,
-					timeoutTunnel,
-					timeoutHttpRequest,
-					timeoutHttpKeepAlive,
-					enableCompression,
-					enableSecurityHeaders,
-					hstsMaxAge,
 				},
 			});
+			const parsed = haproxyCoreTuningSchema.parse(saved);
+			reset({ ...parsed, trustedProxies: parsed.trustedProxies.join("\n") });
 			toast.success(
 				"HAProxy tuning saved. The controller will validate it before applying.",
 			);
@@ -217,6 +197,12 @@ export const HaproxyTuningModal = ({ children, serverId }: Props) => {
 			);
 		}
 	});
+
+	const tuningErrorMessage = tuningLoadError?.message?.includes(
+		"Invalid haproxy-tuning.yml",
+	)
+		? "Invalid haproxy-tuning.yml on this server. Correct the file before editing it here."
+		: "Unable to load HAProxy tuning from this server. Verify connectivity and permissions, then retry.";
 
 	return (
 		<Dialog open={isOpen} onOpenChange={setIsOpen}>
@@ -355,18 +341,42 @@ export const HaproxyTuningModal = ({ children, serverId }: Props) => {
 					</TabsContent>
 
 					<TabsContent value="tuning" className="pt-4">
-						{tuningError ? (
+						{tuningFetching && !hydratedOpenRef.current ? (
+							<div
+								role="status"
+								className="flex items-center justify-center py-8 text-muted-foreground"
+							>
+								<Loader2 className="mr-2 size-4 animate-spin" />
+								Loading HAProxy tuning…
+							</div>
+						) : tuningError ? (
 							<AlertBlock type="error">
-								Unable to load HAProxy tuning. Check haproxy-tuning.yml and try
-								again.{" "}
-								<Button variant="link" onClick={() => refetchTuning()}>
+								{tuningErrorMessage}{" "}
+								<Button
+									variant="link"
+									disabled={tuningFetching}
+									onClick={() => {
+										hydratedOpenRef.current = false;
+										void refetchTuning();
+									}}
+								>
 									Retry
 								</Button>
 							</AlertBlock>
 						) : !tuning ? (
-							<p role="status">Loading HAProxy tuning…</p>
+							<div
+								role="status"
+								className="flex items-center justify-center py-8 text-muted-foreground"
+							>
+								<Loader2 className="mr-2 size-4 animate-spin" />
+								Loading HAProxy tuning…
+							</div>
 						) : (
-							<form onSubmit={handleSave} className="flex flex-col gap-4">
+							<form
+								onSubmit={handleSave}
+								noValidate
+								className="flex flex-col gap-4"
+							>
 								<div className="grid sm:grid-cols-2 gap-4">
 									<div className="space-y-2">
 										<Label htmlFor="hp-maxconn">
@@ -375,11 +385,28 @@ export const HaproxyTuningModal = ({ children, serverId }: Props) => {
 										<Input
 											id="hp-maxconn"
 											type="number"
-											value={maxconn}
-											onChange={(e) =>
-												setMaxconn(Number(e.target.value) || 20000)
+											inputMode="numeric"
+											aria-invalid={!!errors.maxconn}
+											aria-describedby={
+												errors.maxconn ? "hp-maxconn-error" : undefined
 											}
+											{...register("maxconn", {
+												valueAsNumber: true,
+												validate: (value) =>
+													haproxyCoreTuningSchema.shape.maxconn.safeParse(value)
+														.success ||
+													"Enter a whole number from 100 to 1,000,000.",
+											})}
 										/>
+										{errors.maxconn && (
+											<p
+												role="alert"
+												id="hp-maxconn-error"
+												className="text-sm text-destructive"
+											>
+												{errors.maxconn.message}
+											</p>
+										)}
 									</div>
 									<div className="space-y-2">
 										<Label htmlFor="hp-threads">
@@ -388,89 +415,183 @@ export const HaproxyTuningModal = ({ children, serverId }: Props) => {
 										<Input
 											id="hp-threads"
 											type="number"
-											value={nbthread}
-											onChange={(e) => setNbthread(Number(e.target.value) || 0)}
+											inputMode="numeric"
+											aria-invalid={!!errors.nbthread}
+											aria-describedby={
+												errors.nbthread ? "hp-threads-error" : undefined
+											}
+											{...register("nbthread", {
+												valueAsNumber: true,
+												validate: (value) =>
+													haproxyCoreTuningSchema.shape.nbthread.safeParse(
+														value,
+													).success || "Enter a whole number from 0 to 1,024.",
+											})}
 										/>
+										{errors.nbthread && (
+											<p
+												role="alert"
+												id="hp-threads-error"
+												className="text-sm text-destructive"
+											>
+												{errors.nbthread.message}
+											</p>
+										)}
 									</div>
 									<div className="space-y-2">
 										<Label htmlFor="hp-balance">
 											Default Load Balancing Algorithm
 										</Label>
-										<Select
-											value={defaultBalance}
-											onValueChange={(v) => setDefaultBalance(v as BalanceAlgo)}
-										>
-											<SelectTrigger id="hp-balance">
-												<SelectValue />
-											</SelectTrigger>
-											<SelectContent>
-												<SelectItem value="leastconn">
-													leastconn (Recommended)
-												</SelectItem>
-												<SelectItem value="roundrobin">roundrobin</SelectItem>
-												<SelectItem value="source">source (IP hash)</SelectItem>
-												<SelectItem value="uri">uri</SelectItem>
-												<SelectItem value="random">random</SelectItem>
-												<SelectItem value="first">first</SelectItem>
-											</SelectContent>
-										</Select>
+										<Controller
+											name="defaultBalance"
+											control={control}
+											render={({ field }) => (
+												<Select
+													value={field.value}
+													onValueChange={field.onChange}
+												>
+													<SelectTrigger id="hp-balance">
+														<SelectValue />
+													</SelectTrigger>
+													<SelectContent>
+														<SelectItem value="leastconn">
+															leastconn (Recommended)
+														</SelectItem>
+														<SelectItem value="roundrobin">
+															roundrobin
+														</SelectItem>
+														<SelectItem value="static-rr">static-rr</SelectItem>
+														<SelectItem value="source">
+															source (IP hash)
+														</SelectItem>
+														<SelectItem value="uri">uri</SelectItem>
+														<SelectItem value="random">random</SelectItem>
+														<SelectItem value="first">first</SelectItem>
+													</SelectContent>
+												</Select>
+											)}
+										/>
 									</div>
 									<div className="space-y-2">
 										<Label htmlFor="hp-min-tls">Minimum TLS Version</Label>
-										<Select
-											value={tlsMinVersion}
-											onValueChange={(v) =>
-												setTlsMinVersion(v as TLSMinVersion)
-											}
-										>
-											<SelectTrigger id="hp-min-tls">
-												<SelectValue />
-											</SelectTrigger>
-											<SelectContent>
-												<SelectItem value="TLSv1.2">
-													TLS 1.2+ (Broad compatibility)
-												</SelectItem>
-												<SelectItem value="TLSv1.3">
-													TLS 1.3 only (Maximum security)
-												</SelectItem>
-											</SelectContent>
-										</Select>
+										<Controller
+											name="tlsMinVersion"
+											control={control}
+											render={({ field }) => (
+												<Select
+													value={field.value}
+													onValueChange={field.onChange}
+												>
+													<SelectTrigger id="hp-min-tls">
+														<SelectValue />
+													</SelectTrigger>
+													<SelectContent>
+														<SelectItem value="TLSv1.2">
+															TLS 1.2+ (Broad compatibility)
+														</SelectItem>
+														<SelectItem value="TLSv1.3">
+															TLS 1.3 only (Maximum security)
+														</SelectItem>
+													</SelectContent>
+												</Select>
+											)}
+										/>
 									</div>
 									<div className="space-y-2">
 										<Label htmlFor="hp-t-connect">Connect Timeout</Label>
 										<Input
 											id="hp-t-connect"
-											value={timeoutConnect}
-											onChange={(e) => setTimeoutConnect(e.target.value)}
 											placeholder="5s"
+											aria-invalid={!!errors.timeoutConnect}
+											aria-describedby={
+												errors.timeoutConnect
+													? "hp-t-connect-error"
+													: undefined
+											}
+											{...register("timeoutConnect", {
+												validate: (v) =>
+													haproxyTimeoutSchema.safeParse(v).success ||
+													"Enter a valid duration (e.g. 5s, 1000ms) up to 24d.",
+											})}
 										/>
+										{errors.timeoutConnect && (
+											<p
+												role="alert"
+												id="hp-t-connect-error"
+												className="text-sm text-destructive"
+											>
+												{errors.timeoutConnect.message}
+											</p>
+										)}
 									</div>
 									<div className="space-y-2">
 										<Label htmlFor="hp-t-server">Client / Server Timeout</Label>
 										<div className="grid grid-cols-2 gap-2">
 											<Input
 												aria-label="Client timeout"
-												value={timeoutClient}
-												onChange={(e) => setTimeoutClient(e.target.value)}
 												placeholder="60s"
+												aria-invalid={!!errors.timeoutClient}
+												aria-describedby={
+													errors.timeoutClient ? "hp-t-cs-error" : undefined
+												}
+												{...register("timeoutClient", {
+													validate: (v) =>
+														haproxyTimeoutSchema.safeParse(v).success ||
+														"Enter a valid client duration up to 24d.",
+												})}
 											/>
 											<Input
 												id="hp-t-server"
 												aria-label="Server timeout"
-												value={timeoutServer}
-												onChange={(e) => setTimeoutServer(e.target.value)}
 												placeholder="60s"
+												aria-invalid={!!errors.timeoutServer}
+												aria-describedby={
+													errors.timeoutServer ? "hp-t-cs-error" : undefined
+												}
+												{...register("timeoutServer", {
+													validate: (v) =>
+														haproxyTimeoutSchema.safeParse(v).success ||
+														"Enter a valid server duration up to 24d.",
+												})}
 											/>
 										</div>
+										{(errors.timeoutClient || errors.timeoutServer) && (
+											<p
+												role="alert"
+												id="hp-t-cs-error"
+												className="text-sm text-destructive"
+											>
+												{errors.timeoutClient?.message ||
+													errors.timeoutServer?.message}
+											</p>
+										)}
 									</div>
 									<div className="space-y-2">
 										<Label htmlFor="hp-t-request">Request Header Timeout</Label>
 										<Input
 											id="hp-t-request"
-											value={timeoutHttpRequest}
-											onChange={(e) => setTimeoutHttpRequest(e.target.value)}
 											placeholder="10s"
+											aria-invalid={!!errors.timeoutHttpRequest}
+											aria-describedby={
+												errors.timeoutHttpRequest
+													? "hp-t-request-error"
+													: undefined
+											}
+											{...register("timeoutHttpRequest", {
+												validate: (v) =>
+													haproxyTimeoutSchema.safeParse(v).success ||
+													"Enter a valid duration (e.g. 10s) up to 24d.",
+											})}
 										/>
+										{errors.timeoutHttpRequest && (
+											<p
+												role="alert"
+												id="hp-t-request-error"
+												className="text-sm text-destructive"
+											>
+												{errors.timeoutHttpRequest.message}
+											</p>
+										)}
 									</div>
 									<div className="space-y-2">
 										<Label htmlFor="hp-t-keepalive">
@@ -478,10 +599,28 @@ export const HaproxyTuningModal = ({ children, serverId }: Props) => {
 										</Label>
 										<Input
 											id="hp-t-keepalive"
-											value={timeoutHttpKeepAlive}
-											onChange={(e) => setTimeoutHttpKeepAlive(e.target.value)}
 											placeholder="10s"
+											aria-invalid={!!errors.timeoutHttpKeepAlive}
+											aria-describedby={
+												errors.timeoutHttpKeepAlive
+													? "hp-t-keepalive-error"
+													: undefined
+											}
+											{...register("timeoutHttpKeepAlive", {
+												validate: (v) =>
+													haproxyTimeoutSchema.safeParse(v).success ||
+													"Enter a valid duration (e.g. 10s) up to 24d.",
+											})}
 										/>
+										{errors.timeoutHttpKeepAlive && (
+											<p
+												role="alert"
+												id="hp-t-keepalive-error"
+												className="text-sm text-destructive"
+											>
+												{errors.timeoutHttpKeepAlive.message}
+											</p>
+										)}
 									</div>
 									<div className="space-y-2">
 										<Label htmlFor="hp-t-tunnel">
@@ -489,10 +628,26 @@ export const HaproxyTuningModal = ({ children, serverId }: Props) => {
 										</Label>
 										<Input
 											id="hp-t-tunnel"
-											value={timeoutTunnel}
-											onChange={(e) => setTimeoutTunnel(e.target.value)}
 											placeholder="1h"
+											aria-invalid={!!errors.timeoutTunnel}
+											aria-describedby={
+												errors.timeoutTunnel ? "hp-t-tunnel-error" : undefined
+											}
+											{...register("timeoutTunnel", {
+												validate: (v) =>
+													haproxyTimeoutSchema.safeParse(v).success ||
+													"Enter a valid duration (e.g. 1h) up to 24d.",
+											})}
 										/>
+										{errors.timeoutTunnel && (
+											<p
+												role="alert"
+												id="hp-t-tunnel-error"
+												className="text-sm text-destructive"
+											>
+												{errors.timeoutTunnel.message}
+											</p>
+										)}
 									</div>
 									<div className="space-y-2">
 										<Label htmlFor="hp-hsts">
@@ -501,11 +656,29 @@ export const HaproxyTuningModal = ({ children, serverId }: Props) => {
 										<Input
 											id="hp-hsts"
 											type="number"
-											value={hstsMaxAge}
-											onChange={(e) =>
-												setHstsMaxAge(Number(e.target.value) || 0)
+											inputMode="numeric"
+											aria-invalid={!!errors.hstsMaxAge}
+											aria-describedby={
+												errors.hstsMaxAge ? "hp-hsts-error" : undefined
 											}
+											{...register("hstsMaxAge", {
+												valueAsNumber: true,
+												validate: (value) =>
+													haproxyCoreTuningSchema.shape.hstsMaxAge.safeParse(
+														value,
+													).success ||
+													"Enter a whole number from 0 to 63,072,000.",
+											})}
 										/>
+										{errors.hstsMaxAge && (
+											<p
+												role="alert"
+												id="hp-hsts-error"
+												className="text-sm text-destructive"
+											>
+												{errors.hstsMaxAge.message}
+											</p>
+										)}
 									</div>
 								</div>
 
@@ -514,30 +687,48 @@ export const HaproxyTuningModal = ({ children, serverId }: Props) => {
 										<Label htmlFor="hp-http3" className="cursor-pointer">
 											HTTP/3 (QUIC)
 										</Label>
-										<Switch
-											id="hp-http3"
-											checked={http3}
-											onCheckedChange={setHttp3}
+										<Controller
+											name="http3"
+											control={control}
+											render={({ field }) => (
+												<Switch
+													id="hp-http3"
+													checked={field.value}
+													onCheckedChange={field.onChange}
+												/>
+											)}
 										/>
 									</div>
 									<div className="flex items-center justify-between gap-2">
 										<Label htmlFor="hp-comp" className="cursor-pointer">
 											Stateless Gzip (libslz)
 										</Label>
-										<Switch
-											id="hp-comp"
-											checked={enableCompression}
-											onCheckedChange={setEnableCompression}
+										<Controller
+											name="enableCompression"
+											control={control}
+											render={({ field }) => (
+												<Switch
+													id="hp-comp"
+													checked={field.value}
+													onCheckedChange={field.onChange}
+												/>
+											)}
 										/>
 									</div>
 									<div className="flex items-center justify-between gap-2">
 										<Label htmlFor="hp-sec" className="cursor-pointer">
 											Default Security Headers
 										</Label>
-										<Switch
-											id="hp-sec"
-											checked={enableSecurityHeaders}
-											onCheckedChange={setEnableSecurityHeaders}
+										<Controller
+											name="enableSecurityHeaders"
+											control={control}
+											render={({ field }) => (
+												<Switch
+													id="hp-sec"
+													checked={field.value}
+													onCheckedChange={field.onChange}
+												/>
+											)}
 										/>
 									</div>
 								</div>
@@ -568,7 +759,7 @@ export const HaproxyTuningModal = ({ children, serverId }: Props) => {
 										id="hp-limit-help"
 									>
 										{protectionEnabled
-											? "Each IP shares its limits across sites. Set a ceiling to 0 to disable that check."
+											? "Each IP (IPv4 /32, IPv6 /64) shares its limits across sites. Set a ceiling to 0 to disable that check."
 											: "Per-IP limits are off. The backend connection limit still applies."}
 									</p>
 									<div className="grid gap-4 sm:grid-cols-2">
@@ -590,7 +781,9 @@ export const HaproxyTuningModal = ({ children, serverId }: Props) => {
 														disabled={disabled}
 														aria-invalid={!!error}
 														aria-describedby={
-															error ? `hp-${key}-error` : "hp-limit-help"
+															error
+																? `hp-limit-help hp-${key}-error`
+																: "hp-limit-help"
 														}
 														{...register(key, {
 															valueAsNumber: true,
@@ -625,7 +818,11 @@ export const HaproxyTuningModal = ({ children, serverId }: Props) => {
 											spellCheck={false}
 											placeholder="192.0.2.10&#10;2001:db8:1234::/48"
 											aria-invalid={!!errors.trustedProxies}
-											aria-describedby="hp-proxy-help hp-proxy-error"
+											aria-describedby={
+												errors.trustedProxies
+													? "hp-proxy-help hp-proxy-error"
+													: "hp-proxy-help"
+											}
 											{...register("trustedProxies", {
 												validate: (value) => {
 													const peers = splitProxies(value);
@@ -662,7 +859,11 @@ export const HaproxyTuningModal = ({ children, serverId }: Props) => {
 									</div>
 								</fieldset>
 								<DialogFooter>
-									<Button type="submit" isLoading={isSaving}>
+									<Button
+										type="submit"
+										disabled={tuningFetching || tuningError || isSaving}
+										isLoading={isSaving}
+									>
 										Save &amp; Apply Hitless Reload
 									</Button>
 								</DialogFooter>

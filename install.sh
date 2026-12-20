@@ -14,6 +14,7 @@ set -eu
 #                        and persisted in /etc/dokploy/entry-path across restarts and upgrades.
 #   DOKPLOY_SKIP_SYSCTL  Set to 1 to leave Linux network settings untouched.
 #   DOKPLOY_FORCE_SYSCTL Set to 1 to reapply an unchanged network profile.
+#   HAPROXY_NOFILE       Override HAProxy RLIMIT_NOFILE target (default: 1048576; 0 = inherit daemon default).
 #   ADVERTISE_ADDR       Override Docker Swarm / server IP address.
 #   DOKPLOY_IMAGE        Override panel image (default: ghcr.io/jawaddepp/dokploy-haproxy/panel:latest)
 #   HAPROXY_IMAGE_FULL   Override HAProxy image (default: ghcr.io/jawaddepp/dokploy-haproxy/proxy:3.5.1)
@@ -302,12 +303,14 @@ pull_or_build_images() {
         log "Cloning ${REPO_URL} for local fallback build..."
         git clone --depth 1 "$REPO_URL" "$build_dir"
         if [ "$need_build_proxy" -eq 1 ]; then
-            log "Building ${HAPROXY_IMAGE_FULL} locally..."
-            docker build -f "${build_dir}/Dockerfile.haproxy" -t "$HAPROXY_IMAGE_FULL" "$build_dir"
+            log "Building ${HAPROXY_IMAGE_FULL} locally (requires Docker BuildKit)..."
+            DOCKER_BUILDKIT=1 docker build -f "${build_dir}/Dockerfile.haproxy" -t "$HAPROXY_IMAGE_FULL" "$build_dir" || \
+                fail "Local HAProxy build failed. Ensure Docker 23+ or BuildKit is enabled (DOCKER_BUILDKIT=1)."
         fi
         if [ "$need_build_panel" -eq 1 ]; then
-            log "Building ${DOKPLOY_IMAGE} locally (this may take a few minutes)..."
-            docker build -f "${build_dir}/Dockerfile" -t "$DOKPLOY_IMAGE" "$build_dir"
+            log "Building ${DOKPLOY_IMAGE} locally (this may take a few minutes, requires Docker BuildKit)..."
+            DOCKER_BUILDKIT=1 docker build -f "${build_dir}/Dockerfile" -t "$DOKPLOY_IMAGE" "$build_dir" || \
+                fail "Local panel build failed. Ensure Docker 23+ or BuildKit is enabled (DOCKER_BUILDKIT=1)."
         fi
         rm -rf "$build_dir"
         trap - EXIT
@@ -574,7 +577,87 @@ EOF
         ok "dokploy-postgres service already running."
     fi
 
-    # 6. Deploy HAProxy 3.5 standalone reverse proxy (ports 80/443/443udp)
+    # 6. Preflight container RLIMIT_NOFILE and network-namespace sysctls BEFORE removing any running proxy
+    # so restricted hosts (low fs.nr_open, LXC, rootless Docker) degrade gracefully without causing downtime.
+    PROBE_NOFILE=""
+    req_nofile="${HAPROXY_NOFILE:-1048576}"
+    if printf '%s\n' "$req_nofile" | awk '$0 ~ /^[0-9]+$/ && $0+0 > 0 { exit 0 } { exit 1 }'; then
+        nr_open="$(cat /proc/sys/fs/nr_open 2>/dev/null || true)"
+        if printf '%s\n' "$nr_open" | awk '$0 ~ /^[0-9]+$/ && $0+0 > 0 { exit 0 } { exit 1 }'; then
+            if [ "$req_nofile" -gt "$nr_open" ] 2>/dev/null; then
+                req_nofile="$nr_open"
+            fi
+        fi
+        for cand in "$req_nofile" 524288 262144 65536; do
+            if [ "$cand" -gt "$req_nofile" ] 2>/dev/null; then
+                continue
+            fi
+            if docker run --rm --entrypoint /bin/true --ulimit "nofile=${cand}:${cand}" "$HAPROXY_IMAGE_FULL" >/dev/null 2>&1; then
+                PROBE_NOFILE="${cand}"
+                break
+            fi
+        done
+        if [ -z "$PROBE_NOFILE" ]; then
+            warn "Container daemon rejected elevated nofile ulimit; inheriting Docker default (HAProxy will auto-size maxconn)."
+        elif [ "$PROBE_NOFILE" != "${HAPROXY_NOFILE:-1048576}" ]; then
+            warn "Clamped HAProxy nofile ulimit to ${PROBE_NOFILE} to fit host/daemon limits."
+        fi
+    fi
+
+    # Probe namespaced Linux network sysctls (which Docker resets per container netns instead of inheriting host sysctl).
+    PROBE_SYSCTL_PORT_RANGE=""
+    if [ "${DOKPLOY_SKIP_SYSCTL:-0}" != "1" ]; then
+        host_ports="$(sysctl -n net.ipv4.ip_local_port_range 2>/dev/null | tr '\t' ' ' | sed 's/  */ /g; s/^ //; s/ $//' || true)"
+        case "$host_ports" in
+            "32768 60999"|"") PROBE_SYSCTL_PORT_RANGE="16384 65535" ;;
+            *)                PROBE_SYSCTL_PORT_RANGE="$host_ports" ;;
+        esac
+    fi
+
+    # Build validated docker run argument list cleanly via POSIX positional parameters (preserves spaces in port range).
+    ALLOW_WEBHOOKS="${DOKPLOY_ENTRY_ALLOW_WEBHOOKS:-false}"
+    set -- \
+        --name dokploy-haproxy \
+        --restart unless-stopped \
+        --network dokploy-network \
+        --network-alias dokploy-haproxy \
+        --network-alias dokploy-traefik \
+        -e "DOKPLOY_ENTRY_ALLOW_WEBHOOKS=${ALLOW_WEBHOOKS}" \
+        -p 80:80/tcp \
+        -p 443:443/tcp \
+        -p 443:443/udp \
+        -v "${TRAEFIK_DIR}/traefik.yml:/etc/traefik/traefik.yml:ro" \
+        -v "${DYNAMIC_DIR}:/etc/dokploy/traefik/dynamic" \
+        -v "${ENTRY_PATH_FILE}:/etc/dokploy/entry-path:ro" \
+        -v "${AUTH_SECRET_FILE}:/etc/dokploy/.better_auth_secret:ro" \
+        -v /var/run/docker.sock:/var/run/docker.sock
+    if [ -n "$PROBE_NOFILE" ]; then
+        set -- --ulimit "nofile=${PROBE_NOFILE}:${PROBE_NOFILE}" "$@"
+    fi
+    if [ "${DOKPLOY_SKIP_SYSCTL:-0}" != "1" ]; then
+        tw_reuse_val=""
+        if [ "$(sysctl -n net.ipv4.tcp_timestamps 2>/dev/null || true)" = "1" ]; then
+            tw_reuse_val="1"
+        fi
+        for kv in \
+            "net.core.somaxconn=65535" \
+            "net.ipv4.tcp_syncookies=1" \
+            "net.ipv4.tcp_max_syn_backlog=65535" \
+            "net.ipv4.tcp_fastopen=3" \
+            "net.ipv4.tcp_slow_start_after_idle=0"; do
+            if docker run --rm --entrypoint /bin/true --sysctl "$kv" "$HAPROXY_IMAGE_FULL" >/dev/null 2>&1; then
+                set -- --sysctl "$kv" "$@"
+            fi
+        done
+        if [ -n "$tw_reuse_val" ] && docker run --rm --entrypoint /bin/true --sysctl "net.ipv4.tcp_tw_reuse=${tw_reuse_val}" "$HAPROXY_IMAGE_FULL" >/dev/null 2>&1; then
+            set -- --sysctl "net.ipv4.tcp_tw_reuse=${tw_reuse_val}" "$@"
+        fi
+        if [ -n "$PROBE_SYSCTL_PORT_RANGE" ] && docker run --rm --entrypoint /bin/true --sysctl "net.ipv4.ip_local_port_range=${PROBE_SYSCTL_PORT_RANGE}" "$HAPROXY_IMAGE_FULL" >/dev/null 2>&1; then
+            set -- --sysctl "net.ipv4.ip_local_port_range=${PROBE_SYSCTL_PORT_RANGE}" "$@"
+        fi
+    fi
+
+    # Deploy HAProxy 3.5 standalone reverse proxy (ports 80/443/443udp)
     if docker service inspect dokploy-traefik >/dev/null 2>&1; then
         log "Removing legacy dokploy-traefik Swarm service..."
         docker service rm dokploy-traefik >/dev/null 2>&1 || true
@@ -592,25 +675,8 @@ EOF
         docker rm -f dokploy-haproxy >/dev/null 2>&1 || true
     fi
 
-    ALLOW_WEBHOOKS="${DOKPLOY_ENTRY_ALLOW_WEBHOOKS:-false}"
     log "Starting dokploy-haproxy (HAProxy 3.5 with Edge Ghost Mode)..."
-    docker run -d \
-        --name dokploy-haproxy \
-        --ulimit nofile=1048576:1048576 \
-        --restart unless-stopped \
-        --network dokploy-network \
-        --network-alias dokploy-haproxy \
-        --network-alias dokploy-traefik \
-        -e DOKPLOY_ENTRY_ALLOW_WEBHOOKS="${ALLOW_WEBHOOKS}" \
-        -p 80:80/tcp \
-        -p 443:443/tcp \
-        -p 443:443/udp \
-        -v "${TRAEFIK_DIR}/traefik.yml:/etc/traefik/traefik.yml:ro" \
-        -v "${DYNAMIC_DIR}:/etc/dokploy/traefik/dynamic" \
-        -v "${ENTRY_PATH_FILE}:/etc/dokploy/entry-path:ro" \
-        -v "${AUTH_SECRET_FILE}:/etc/dokploy/.better_auth_secret:ro" \
-        -v /var/run/docker.sock:/var/run/docker.sock \
-        "$HAPROXY_IMAGE_FULL" >/dev/null
+    docker run -d "$@" "$HAPROXY_IMAGE_FULL" >/dev/null
 
     if [ -n "$EXTRA_PROXY_NETS" ]; then
         for net_name in $EXTRA_PROXY_NETS; do

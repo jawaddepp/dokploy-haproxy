@@ -309,11 +309,11 @@ func (t TuningConfig) Merge(override *TuningConfig) TuningConfig {
 	if override.HSTSMaxAge != nil && *override.HSTSMaxAge >= 0 {
 		t.HSTSMaxAge = IntPtr(*override.HSTSMaxAge)
 	}
-	if len(override.CustomGlobal) > 0 {
-		t.CustomGlobal = append([]string(nil), override.CustomGlobal...)
+	if override.CustomGlobal != nil {
+		t.CustomGlobal = append([]string{}, override.CustomGlobal...)
 	}
-	if len(override.CustomDefaults) > 0 {
-		t.CustomDefaults = append([]string(nil), override.CustomDefaults...)
+	if override.CustomDefaults != nil {
+		t.CustomDefaults = append([]string{}, override.CustomDefaults...)
 	}
 	return t
 }
@@ -321,6 +321,9 @@ func (t TuningConfig) Merge(override *TuningConfig) TuningConfig {
 func (t TuningConfig) ValidateLimits() error {
 	if t.MaxConn < 0 || t.MaxConn > 1_000_000 {
 		return fmt.Errorf("maxconn must be between 0 and 1000000")
+	}
+	if t.NbThread != nil && (*t.NbThread < 0 || *t.NbThread > 1024) {
+		return fmt.Errorf("nbthread must be between 0 and 1024")
 	}
 	for _, field := range []struct {
 		name     string

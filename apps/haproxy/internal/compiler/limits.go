@@ -11,9 +11,10 @@ import (
 // Track once at connection establishment so keep-alive and multiplexed requests
 // share counters without incrementing conn_rate for each request.
 type edgeLimits struct {
-	tableSize, maxServerConn int
-	connection, request      string
-	trusted                  []string
+	tableSize, maxServerConn    int
+	maxConnPerIP, connRatePerIP int
+	connection, request         string
+	trusted                     []string
 }
 
 func newEdgeLimits(t config.TuningConfig) edgeLimits {
@@ -35,6 +36,8 @@ func newEdgeLimits(t config.TuningConfig) edgeLimits {
 	return edgeLimits{
 		tableSize:     *t.FloodTableSize,
 		maxServerConn: *t.MaxServerConn,
+		maxConnPerIP:  *t.MaxConnPerIP,
+		connRatePerIP: *t.ConnRatePerIP,
 		connection:    condition("sc_conn_cur(1) gt", *t.MaxConnPerIP, "sc_conn_rate(1) gt", *t.ConnRatePerIP),
 		request:       condition("sc_http_req_rate(1) gt", *t.HTTPReqRatePerIP, "sc_http_err_rate(1) ge", *t.HTTPErrRatePerIP),
 		trusted:       t.TrustedProxies,
@@ -52,7 +55,7 @@ func (l edgeLimits) writeTable(sb *strings.Builder) {
 	}
 }
 
-func (l edgeLimits) writeExemptions(sb *strings.Builder, ep *config.EntryPoint) {
+func (l edgeLimits) writeExemptions(sb *strings.Builder, ep *config.EntryPoint, includeProxyProtocolPeers bool) {
 	peers := []string{"127.0.0.0/8", "::1"}
 	addPeers := func(candidates []string) {
 		for _, peer := range candidates {
@@ -62,10 +65,10 @@ func (l edgeLimits) writeExemptions(sb *strings.Builder, ep *config.EntryPoint) 
 		}
 	}
 	addPeers(l.trusted)
-	if ep.ForwardedHeaders != nil {
+	if ep != nil && ep.ForwardedHeaders != nil {
 		addPeers(ep.ForwardedHeaders.TrustedIPs)
 	}
-	if ep.ProxyProtocol != nil {
+	if includeProxyProtocolPeers && ep != nil && ep.ProxyProtocol != nil {
 		addPeers(ep.ProxyProtocol.TrustedIPs)
 	}
 	writeSourceACL(sb, "edge_exempt", "src", peers)
@@ -92,30 +95,43 @@ func (l edgeLimits) writeTCP(sb *strings.Builder, ep *config.EntryPoint, multipl
 		fmt.Fprintf(sb, "    stick-table type ipv6 size %d expire 30s store conn_cur,conn_rate(10s)\n", l.tableSize)
 		table = ""
 	}
-	l.writeExemptions(sb, ep)
-	fmt.Fprintf(sb, "    tcp-request connection track-sc1 src%s unless edge_exempt\n", table)
+	l.writeExemptions(sb, ep, true)
+	// Mask IPv4 per-host and IPv6 per-/64 subnet so IPv6 suffix rotation cannot bypass limits or churn the table.
+	fmt.Fprintf(sb, "    tcp-request connection track-sc1 src,ipmask(32,64)%s unless edge_exempt\n", table)
 	fmt.Fprintf(sb, "    tcp-request connection silent-drop if %s\n", l.connection)
 }
 
-func (l edgeLimits) writeHTTP(sb *strings.Builder, ep *config.EntryPoint, multiplex, stealth bool) {
+func (l edgeLimits) writeHTTP(sb *strings.Builder, ep *config.EntryPoint, usesAcceptProxy, hasQUIC, stealth bool) {
 	if !l.enabled() {
 		return
 	}
 	stage := "connection"
-	if multiplex {
-		// Only after the internal PROXY handshake is src the original peer.
+	if usesAcceptProxy {
+		// Only after the PROXY protocol handshake is src the decoded client IP.
+		// Never auto-exempt ProxyProtocol.TrustedIPs at the session stage because src is already the client.
 		stage = "session"
 	}
-	l.writeExemptions(sb, ep)
-	fmt.Fprintf(sb, "    tcp-request %s track-sc1 src table be_edge_limits unless edge_exempt\n", stage)
+	l.writeExemptions(sb, ep, !usesAcceptProxy)
+	if hasQUIC && l.connection != "" {
+		// Drop flooded QUIC Initial datagrams before TLS 1.3 handshake work using existing table counters.
+		// Use `ge` because the current QUIC Initial has not incremented the table yet.
+		if l.maxConnPerIP > 0 {
+			fmt.Fprintf(sb, "    quic-initial dgram-drop if !edge_exempt { src,ipmask(32,64),table_conn_cur(be_edge_limits) ge %d }\n", l.maxConnPerIP)
+		}
+		if l.connRatePerIP > 0 {
+			fmt.Fprintf(sb, "    quic-initial dgram-drop if !edge_exempt { src,ipmask(32,64),table_conn_rate(be_edge_limits) ge %d }\n", l.connRatePerIP)
+		}
+	}
+	fmt.Fprintf(sb, "    tcp-request %s track-sc1 src,ipmask(32,64) table be_edge_limits unless edge_exempt\n", stage)
 	if l.connection != "" {
 		fmt.Fprintf(sb, "    tcp-request %s silent-drop if %s\n", stage, l.connection)
 	}
 	if l.request != "" {
-		action := "deny deny_status 429"
 		if stealth {
-			action = "silent-drop"
+			fmt.Fprintf(sb, "    http-request silent-drop if %s\n", l.request)
+		} else {
+			// Use `return` (not `deny`) so 429 rate-limit rejections do not feed back into http_err_rate.
+			fmt.Fprintf(sb, "    http-request return status 429 content-type text/plain string \"429 Too Many Requests\\n\" if %s\n", l.request)
 		}
-		fmt.Fprintf(sb, "    http-request %s if %s\n", action, l.request)
 	}
 }

@@ -23,6 +23,7 @@ import type { MainTraefikConfig } from "../utils/traefik/types";
 import {
 	getProxyImageName,
 	HAPROXY_CONTAINER_NAME,
+	HAPROXY_CONTAINER_SYSCTLS,
 	HAPROXY_NOFILE,
 	HAPROXY_VERSION,
 	LEGACY_TRAEFIK_CONTAINER_NAME,
@@ -36,6 +37,7 @@ import {
 export {
 	getProxyImageName,
 	HAPROXY_CONTAINER_NAME,
+	HAPROXY_CONTAINER_SYSCTLS,
 	HAPROXY_NOFILE,
 	HAPROXY_VERSION,
 	LEGACY_TRAEFIK_CONTAINER_NAME,
@@ -45,8 +47,14 @@ export {
 };
 
 const proxyUlimits =
-	PROXY_ENGINE === "haproxy"
+	PROXY_ENGINE === "haproxy" && HAPROXY_NOFILE > 0
 		? [{ Name: "nofile", Soft: HAPROXY_NOFILE, Hard: HAPROXY_NOFILE }]
+		: undefined;
+
+const proxySysctls =
+	PROXY_ENGINE === "haproxy" &&
+	Object.keys(HAPROXY_CONTAINER_SYSCTLS).length > 0
+		? HAPROXY_CONTAINER_SYSCTLS
 		: undefined;
 
 export const TRAEFIK_SSL_PORT =
@@ -156,6 +164,7 @@ const recreateStandaloneTraefik = async ({
 		ExposedPorts: exposedPorts,
 		HostConfig: {
 			Ulimits: proxyUlimits,
+			...(proxySysctls ? { Sysctls: proxySysctls } : {}),
 			RestartPolicy: {
 				Name: "always",
 			},
@@ -390,6 +399,7 @@ export const initializeTraefikService = async ({
 		TaskTemplate: {
 			ContainerSpec: {
 				Ulimits: proxyUlimits,
+				...(proxySysctls ? { Sysctls: proxySysctls } : {}),
 				Image: imageName,
 				Env: withForwardedProxyEnv(env, serverId),
 				Mounts: [

@@ -39,15 +39,15 @@ var (
 		"random":     true,
 		"static-rr":  true,
 	}
-	allowedNumericDirectives = map[string]bool{
-		"maxconn":         true,
-		"nbthread":        true,
-		"maxcompcpuusage": true,
-		"maxcomprate":     true,
-		"maxpipes":        true,
-		"retries":         true,
-		"spread-checks":   true,
-		"ulimit-n":        true,
+	allowedGlobalNumericDirectives = map[string][2]uint64{
+		"maxcompcpuusage": {0, 100},
+		"maxcomprate":     {0, 1<<31 - 1},
+		"maxpipes":        {0, 1<<31 - 1},
+		"spread-checks":   {0, 50},
+		"ulimit-n":        {1024, 1<<31 - 1},
+	}
+	allowedDefaultsNumericDirectives = map[string][2]uint64{
+		"retries": {0, 20},
 	}
 	allowedHTTPReuseModes = map[string]bool{
 		"never":      true,
@@ -88,12 +88,11 @@ var (
 		"server-fin":      true,
 		"tarpit":          true,
 	}
+	// Only options that are safe in a shared defaults section inherited by both HTTP and TCP sections.
+	// HTTP-only options (httplog, forwardfor) or tcplog emit HAProxy warnings on mismatched sections.
 	allowedOptionSubtypes = map[string]bool{
-		"httplog":             true,
-		"tcplog":              true,
 		"dontlognull":         true,
 		"dontlog-normal":      true,
-		"forwardfor":          true,
 		"http-keep-alive":     true,
 		"http-server-close":   true,
 		"httpclose":           true,
@@ -114,54 +113,59 @@ var (
 		"http-buffer-request": true,
 		"socket-stats":        true,
 	}
-	positiveTuneDirectives = map[string]bool{
-		"tune.h2.fe.glitches-threshold":       true,
-		"tune.h2.be.glitches-threshold":       true,
-		"tune.h2.fe.max-rst-at-once":          true,
-		"tune.h2.fe.max-frames-at-once":       true,
-		"tune.h2.be.max-frames-at-once":       true,
-		"tune.h2.fe.max-total-streams":        true,
-		"tune.quic.fe.cc.max-frame-loss":      true,
-		"tune.quic.fe.stream.max-concurrent":  true,
-		"tune.quic.fe.sec.glitches-threshold": true,
-		"tune.quic.fe.sec.retry-threshold":    true,
-		"tune.quic.sec.stateless-reset-rate":  true,
+	boundedTuneIntDirectives = map[string][2]uint64{
+		"tune.bufsize":                        {4096, 1048576},
+		"tune.maxrewrite":                     {512, 65536},
+		"tune.maxaccept":                      {1, 1<<31 - 1},
+		"tune.maxpollevents":                  {1, 1<<31 - 1},
+		"tune.rcvbuf.client":                  {1024, 1<<31 - 1},
+		"tune.rcvbuf.server":                  {1024, 1<<31 - 1},
+		"tune.sndbuf.client":                  {1024, 1<<31 - 1},
+		"tune.sndbuf.server":                  {1024, 1<<31 - 1},
+		"tune.pipesize":                       {4096, 1<<31 - 1},
+		"tune.http.maxhdr":                    {16, 32767},
+		"tune.http.cookielen":                 {16, 65536},
+		"tune.http.logurilen":                 {64, 65536},
+		"tune.h2.initial-window-size":         {16384, 1<<31 - 1},
+		"tune.h2.fe.initial-window-size":      {16384, 1<<31 - 1},
+		"tune.h2.be.initial-window-size":      {16384, 1<<31 - 1},
+		"tune.h2.max-concurrent-streams":      {1, 1<<31 - 1},
+		"tune.h2.fe.max-concurrent-streams":   {1, 1<<31 - 1},
+		"tune.h2.be.max-concurrent-streams":   {1, 1<<31 - 1},
+		"tune.h2.header-table-size":           {4096, 65536},
+		"tune.h2.fe.glitches-threshold":       {1, 1<<31 - 1},
+		"tune.h2.be.glitches-threshold":       {1, 1<<31 - 1},
+		"tune.h2.fe.max-rst-at-once":          {1, 1<<31 - 1},
+		"tune.h2.fe.max-frames-at-once":       {1, 1<<31 - 1},
+		"tune.h2.be.max-frames-at-once":       {1, 1<<31 - 1},
+		"tune.h2.fe.max-total-streams":        {1, 1<<31 - 1},
+		"tune.quic.fe.cc.max-frame-loss":      {1, 1<<31 - 1},
+		"tune.quic.fe.stream.max-concurrent":  {1, 1<<31 - 1},
+		"tune.quic.fe.sec.glitches-threshold": {1, 1<<31 - 1},
+		"tune.quic.fe.sec.retry-threshold":    {1, 1<<31 - 1},
+		"tune.quic.sec.stateless-reset-rate":  {1, 1<<31 - 1},
+		"tune.ssl.cachesize":                  {0, 1<<31 - 1},
+		"tune.ssl.lifetime":                   {1, 86400 * 30},
+		"tune.ssl.maxrecord":                  {512, 16384},
+		"tune.ssl.default-dh-param":           {1024, 4096},
+		"tune.comp.maxlevel":                  {1, 9},
+		"tune.memory.hot-size":                {0, 1<<31 - 1},
+		"tune.vars.global-max-size":           {1024, 1<<31 - 1},
+		"tune.vars.proc-max-size":             {1024, 1<<31 - 1},
+		"tune.vars.reqres-max-size":           {1024, 1<<31 - 1},
+		"tune.vars.sess-max-size":             {1024, 1<<31 - 1},
+		"tune.vars.txn-max-size":              {1024, 1<<31 - 1},
+		"tune.stick-counters":                 {2, 100},
 	}
-	allowedTuneDirectives = map[string]bool{
-		"tune.bufsize":                      true,
-		"tune.maxrewrite":                   true,
-		"tune.maxaccept":                    true,
-		"tune.maxpollevents":                true,
-		"tune.idletimer":                    true,
-		"tune.rcvbuf.client":                true,
-		"tune.rcvbuf.server":                true,
-		"tune.sndbuf.client":                true,
-		"tune.sndbuf.server":                true,
-		"tune.pipesize":                     true,
-		"tune.http.maxhdr":                  true,
-		"tune.http.cookielen":               true,
-		"tune.http.logurilen":               true,
-		"tune.h2.initial-window-size":       true,
-		"tune.h2.fe.initial-window-size":    true,
-		"tune.h2.be.initial-window-size":    true,
-		"tune.h2.max-concurrent-streams":    true,
-		"tune.h2.fe.max-concurrent-streams": true,
-		"tune.h2.be.max-concurrent-streams": true,
-		"tune.h2.header-table-size":         true,
-		"tune.ssl.cachesize":                true,
-		"tune.ssl.lifetime":                 true,
-		"tune.ssl.maxrecord":                true,
-		"tune.ssl.default-dh-param":         true,
-		"tune.comp.maxlevel":                true,
-		"tune.listener.default-shards":      true,
-		"tune.listener.multi-queue":         true,
-
-		"tune.memory.hot-size":      true,
-		"tune.vars.global-max-size": true,
-		"tune.vars.proc-max-size":   true,
-		"tune.vars.reqres-max-size": true,
-		"tune.vars.sess-max-size":   true,
-		"tune.vars.txn-max-size":    true,
+	allowedListenerShards = map[string]bool{
+		"by-process": true,
+		"by-thread":  true,
+		"by-group":   true,
+	}
+	allowedListenerMultiQueue = map[string]bool{
+		"fair": true,
+		"on":   true,
+		"off":  true,
 	}
 	safeDirectiveArgRe = regexp.MustCompile(`^[A-Za-z0-9._:/+\-]+$`)
 )
@@ -307,11 +311,14 @@ func SanitizeDuration(d, fallback string) string {
 	}
 	if validDurationRe.MatchString(d) {
 		// Bare numbers in Traefik represent seconds, whereas HAProxy treats unitless numbers as milliseconds.
+		normalized := d
 		last := d[len(d)-1]
 		if last >= '0' && last <= '9' {
-			return d + "s"
+			normalized = d + "s"
 		}
-		return d
+		if validCustomTimer(normalized) {
+			return normalized
+		}
 	}
 	return fallback
 }
@@ -479,65 +486,130 @@ func validCustomTimer(raw string) bool {
 	}
 }
 
-func SanitizeCustomDirective(line string) (string, error) {
+func parseDirectiveFields(line string) ([]string, error) {
 	line = strings.TrimSpace(line)
 	if line == "" || strings.HasPrefix(line, "#") {
-		return "", nil
+		return nil, nil
 	}
 	if HasControlChars(line) {
-		return "", fmt.Errorf("custom directive contains control characters")
+		return nil, fmt.Errorf("custom directive contains control characters")
 	}
 	if strings.ContainsAny(line, "\"'\\$%;`{}") {
-		return "", fmt.Errorf("custom directive contains forbidden characters")
+		return nil, fmt.Errorf("custom directive contains forbidden characters")
 	}
 	fields := strings.Fields(line)
 	if len(fields) == 0 {
-		return "", nil
+		return nil, nil
 	}
 	for _, f := range fields {
 		if !safeDirectiveArgRe.MatchString(f) {
-			return "", fmt.Errorf("custom directive token %q contains disallowed characters", f)
+			return nil, fmt.Errorf("custom directive token %q contains disallowed characters", f)
 		}
 	}
+	return fields, nil
+}
+
+// SanitizeCustomGlobalDirective validates directives allowed strictly inside HAProxy's `global` section.
+func SanitizeCustomGlobalDirective(line string) (string, error) {
+	fields, err := parseDirectiveFields(line)
+	if err != nil || len(fields) == 0 {
+		return "", err
+	}
 	first := strings.ToLower(fields[0])
-	// Accept names saved by the old UI, but only emit 3.5 keywords.
+	// Accept legacy names saved by earlier releases, but only emit HAProxy 3.5 keywords.
 	switch first {
 	case "tune.quic.max-frame-loss":
 		first = "tune.quic.fe.cc.max-frame-loss"
 	case "tune.quic.frontend.max-idle-timeout":
 		first = "tune.quic.fe.max-idle-timeout"
 	}
-	switch {
-	case positiveTuneDirectives[first] || first == "tune.stick-counters":
+	if bounds, ok := allowedGlobalNumericDirectives[first]; ok {
 		if len(fields) != 2 || !validPositiveIntRe.MatchString(fields[1]) {
-			return "", fmt.Errorf("directive %q requires a positive integer", first)
+			return "", fmt.Errorf("directive %q requires an integer argument", first)
 		}
-		value, err := strconv.ParseUint(fields[1], 10, 31)
-		if err != nil || value == 0 || (first == "tune.stick-counters" && (value < 2 || value > 100)) {
-			return "", fmt.Errorf("directive %q is outside the supported range", first)
-		}
-		return first + " " + fields[1], nil
-	case first == "tune.quic.fe.tx.udp-gso":
-		if len(fields) != 2 || (fields[1] != "on" && fields[1] != "off") {
-			return "", fmt.Errorf("directive %q requires on or off", first)
+		v, err := strconv.ParseUint(fields[1], 10, 64)
+		if err != nil || v < bounds[0] || v > bounds[1] {
+			return "", fmt.Errorf("directive %q value must be between %d and %d", first, bounds[0], bounds[1])
 		}
 		return first + " " + fields[1], nil
-	case allowedNumericDirectives[first]:
+	}
+	if bounds, ok := boundedTuneIntDirectives[first]; ok {
 		if len(fields) != 2 || !validPositiveIntRe.MatchString(fields[1]) {
-			return "", fmt.Errorf("directive %q requires a single non-negative integer argument", first)
+			return "", fmt.Errorf("directive %q requires an integer argument", first)
+		}
+		v, err := strconv.ParseUint(fields[1], 10, 64)
+		if err != nil || v < bounds[0] || v > bounds[1] {
+			return "", fmt.Errorf("directive %q value must be between %d and %d", first, bounds[0], bounds[1])
 		}
 		return first + " " + fields[1], nil
-	case first == "hard-stop-after" || first == "tune.quic.fe.max-idle-timeout":
+	}
+	switch first {
+	case "hard-stop-after", "tune.idletimer", "tune.quic.fe.max-idle-timeout":
 		if len(fields) != 2 || !validCustomTimer(fields[1]) {
 			return "", fmt.Errorf("directive %q requires a valid duration", first)
 		}
 		return first + " " + fields[1], nil
-	case first == "http-reuse":
+	case "tune.quic.fe.tx.udp-gso":
+		if len(fields) != 2 {
+			return "", fmt.Errorf("directive %q requires on or off", first)
+		}
+		arg := strings.ToLower(fields[1])
+		if arg != "on" && arg != "off" {
+			return "", fmt.Errorf("directive %q requires on or off", first)
+		}
+		return first + " " + arg, nil
+	case "tune.listener.default-shards":
+		if len(fields) != 2 {
+			return "", fmt.Errorf("directive %q requires exactly one argument", first)
+		}
+		arg := strings.ToLower(fields[1])
+		if allowedListenerShards[arg] {
+			return first + " " + arg, nil
+		}
+		if validPositiveIntRe.MatchString(arg) {
+			if v, pErr := strconv.ParseUint(arg, 10, 32); pErr == nil && v >= 1 && v <= 64 {
+				return first + " " + arg, nil
+			}
+		}
+		return "", fmt.Errorf("directive %q requires by-process|by-thread|by-group or 1..64", first)
+	case "tune.listener.multi-queue":
+		if len(fields) != 2 {
+			return "", fmt.Errorf("directive %q requires exactly one argument", first)
+		}
+		arg := strings.ToLower(fields[1])
+		if !allowedListenerMultiQueue[arg] {
+			return "", fmt.Errorf("directive %q requires fair|on|off", first)
+		}
+		return first + " " + arg, nil
+	default:
+		return "", fmt.Errorf("directive %q is not permitted in global custom tuning", first)
+	}
+}
+
+// SanitizeCustomDefaultsDirective validates directives allowed strictly inside HAProxy's shared `defaults` section.
+func SanitizeCustomDefaultsDirective(line string) (string, error) {
+	fields, err := parseDirectiveFields(line)
+	if err != nil || len(fields) == 0 {
+		return "", err
+	}
+	first := strings.ToLower(fields[0])
+	if bounds, ok := allowedDefaultsNumericDirectives[first]; ok {
+		if len(fields) != 2 || !validPositiveIntRe.MatchString(fields[1]) {
+			return "", fmt.Errorf("directive %q requires an integer argument", first)
+		}
+		v, err := strconv.ParseUint(fields[1], 10, 64)
+		if err != nil || v < bounds[0] || v > bounds[1] {
+			return "", fmt.Errorf("directive %q value must be between %d and %d", first, bounds[0], bounds[1])
+		}
+		return first + " " + fields[1], nil
+	}
+	switch first {
+	case "http-reuse":
 		if len(fields) != 2 || !allowedHTTPReuseModes[strings.ToLower(fields[1])] {
 			return "", fmt.Errorf("directive %q requires one of never|safe|aggressive|always", first)
 		}
 		return first + " " + strings.ToLower(fields[1]), nil
-	case first == "retry-on":
+	case "retry-on":
 		if len(fields) < 2 {
 			return "", fmt.Errorf("directive %q requires at least one retry condition", first)
 		}
@@ -551,37 +623,32 @@ func SanitizeCustomDirective(line string) (string, error) {
 			out = append(out, low)
 		}
 		return strings.Join(out, " "), nil
-	case first == "balance":
+	case "balance":
 		if len(fields) != 2 || !validBalanceSet[strings.ToLower(fields[1])] {
 			return "", fmt.Errorf("directive %q has unsupported balance algorithm", first)
 		}
 		return first + " " + strings.ToLower(fields[1]), nil
-	case first == "timeout":
+	case "timeout":
 		if len(fields) != 3 || !allowedTimeoutSubtypes[strings.ToLower(fields[1])] || !validCustomTimer(fields[2]) {
 			return "", fmt.Errorf("directive %q is not a valid safe timeout", line)
 		}
 		return first + " " + strings.ToLower(fields[1]) + " " + fields[2], nil
-	case first == "option":
+	case "option":
 		if len(fields) != 2 || !allowedOptionSubtypes[strings.ToLower(fields[1])] {
 			return "", fmt.Errorf("directive %q is not an allowed safe option", line)
 		}
 		return first + " " + strings.ToLower(fields[1]), nil
-	case first == "no":
+	case "no":
 		if len(fields) != 3 || strings.ToLower(fields[1]) != "option" || !allowedOptionSubtypes[strings.ToLower(fields[2])] {
 			return "", fmt.Errorf("directive %q is not an allowed safe option toggle", line)
 		}
 		return "no option " + strings.ToLower(fields[2]), nil
-	case first == "compression":
+	case "compression":
 		if len(fields) < 2 {
 			return "", fmt.Errorf("directive %q is incomplete", line)
 		}
 		sub := strings.ToLower(fields[1])
 		switch sub {
-		case "offload":
-			if len(fields) != 2 {
-				return "", fmt.Errorf("directive %q takes no arguments", line)
-			}
-			return "compression offload", nil
 		case "algo":
 			if len(fields) != 3 || strings.ToLower(fields[2]) != "gzip" {
 				return "", fmt.Errorf("directive %q only permits gzip", line)
@@ -596,18 +663,21 @@ func SanitizeCustomDirective(line string) (string, error) {
 			if len(fields) < 3 {
 				return "", fmt.Errorf("directive %q requires at least one MIME type", line)
 			}
-			return strings.Join(fields, " "), nil
+			return "compression type " + strings.Join(fields[2:], " "), nil
 		default:
-			return "", fmt.Errorf("directive %q is not permitted in custom tuning", line)
+			return "", fmt.Errorf("directive %q is not permitted in defaults custom tuning", line)
 		}
-	case allowedTuneDirectives[first]:
-		if len(fields) != 2 {
-			return "", fmt.Errorf("directive %q requires exactly one argument", first)
-		}
-		return first + " " + fields[1], nil
 	default:
-		return "", fmt.Errorf("directive %q is not permitted in custom tuning", first)
+		return "", fmt.Errorf("directive %q is not permitted in defaults custom tuning", first)
 	}
+}
+
+// SanitizeCustomDirective validates a custom directive accepted in either global or defaults.
+func SanitizeCustomDirective(line string) (string, error) {
+	if clean, err := SanitizeCustomGlobalDirective(line); err == nil {
+		return clean, nil
+	}
+	return SanitizeCustomDefaultsDirective(line)
 }
 
 func IsIPLiteral(host string) bool {

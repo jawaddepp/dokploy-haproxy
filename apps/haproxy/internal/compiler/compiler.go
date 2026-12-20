@@ -127,8 +127,9 @@ func Compile(static *config.StaticConfig, dynamic *config.DynamicConfig, tuning 
 	headroom := requested*3 + 1024
 	autoSize := opts.NoFileLimit > 0 && headroom > opts.NoFileLimit
 	if autoSize {
-		budget := min(opts.NoFileLimit, requested*5/2)
-		fmt.Fprintf(&sb, "    fd-hard-limit %d\n", budget)
+		// Allow HAProxy to use the full inherited descriptor budget instead of shrinking below fixed
+		// listener/thread overhead (e.g. sharded listeners on low-nofile containers).
+		fmt.Fprintf(&sb, "    fd-hard-limit %d\n", opts.NoFileLimit)
 		res.Warnings = append(res.Warnings, fmt.Sprintf("maxconn %d approaches nofile %d, HAProxy will size global.maxconn to fit", tuning.MaxConn, opts.NoFileLimit))
 	} else {
 		fmt.Fprintf(&sb, "    maxconn %d\n", tuning.MaxConn)
@@ -194,9 +195,16 @@ func Compile(static *config.StaticConfig, dynamic *config.DynamicConfig, tuning 
 	sb.WriteString("    tune.h2.fe.max-rst-at-once 32\n")
 	sb.WriteString("    tune.h2.fe.max-frames-at-once 128\n")
 	sb.WriteString("    tune.h2.be.max-frames-at-once 128\n")
+	timeoutClient := SanitizeDuration(tuning.TimeoutClient, "60s")
+	timeoutServer := SanitizeDuration(tuning.TimeoutServer, "60s")
+	timeoutTunnel := SanitizeDuration(tuning.TimeoutTunnel, "1h")
 	if tuning.HTTP3Enabled() {
+		quicIdleSec := max(60, max(ParseDurationSeconds(timeoutClient), ParseDurationSeconds(timeoutServer)))
+		if quicIdleSec > 300 {
+			quicIdleSec = 300
+		}
 		sb.WriteString("    tune.quic.zero-copy-fwd-send on\n")
-		sb.WriteString("    tune.quic.fe.max-idle-timeout 60s\n")
+		fmt.Fprintf(&sb, "    tune.quic.fe.max-idle-timeout %ds\n", quicIdleSec)
 		sb.WriteString("    tune.quic.fe.stream.max-concurrent 100\n")
 		sb.WriteString("    tune.quic.fe.sec.glitches-threshold 100\n")
 		sb.WriteString("    tune.quic.fe.sec.retry-threshold 128\n")
@@ -207,7 +215,7 @@ func Compile(static *config.StaticConfig, dynamic *config.DynamicConfig, tuning 
 	sb.WriteString("    httpclient.resolvers.disabled on\n")
 
 	for _, line := range tuning.CustomGlobal {
-		clean, err := SanitizeCustomDirective(line)
+		clean, err := SanitizeCustomGlobalDirective(line)
 		if err != nil {
 			res.Warnings = append(res.Warnings, fmt.Sprintf("skipped custom global directive: %v", err))
 			continue
@@ -218,10 +226,6 @@ func Compile(static *config.StaticConfig, dynamic *config.DynamicConfig, tuning 
 				res.Warnings = append(res.Warnings, "skipped ulimit-n outside the available descriptor budget")
 				continue
 			}
-		}
-		if strings.HasPrefix(clean, "maxconn ") {
-			res.Warnings = append(res.Warnings, "skipped conflicting custom global directive, use the maxconn setting")
-			continue
 		}
 		if clean != "" {
 			fmt.Fprintf(&sb, "    %s\n", clean)
@@ -256,9 +260,9 @@ func Compile(static *config.StaticConfig, dynamic *config.DynamicConfig, tuning 
 	}
 	sb.WriteString("    default-server pool-max-conn 128 pool-low-conn 8 pool-purge-delay 10s http-hardening dokploy\n")
 	fmt.Fprintf(&sb, "    timeout connect %s\n", SanitizeDuration(tuning.TimeoutConnect, "5s"))
-	fmt.Fprintf(&sb, "    timeout client %s\n", SanitizeDuration(tuning.TimeoutClient, "60s"))
-	fmt.Fprintf(&sb, "    timeout server %s\n", SanitizeDuration(tuning.TimeoutServer, "60s"))
-	fmt.Fprintf(&sb, "    timeout tunnel %s\n", SanitizeDuration(tuning.TimeoutTunnel, "1h"))
+	fmt.Fprintf(&sb, "    timeout client %s\n", timeoutClient)
+	fmt.Fprintf(&sb, "    timeout server %s\n", timeoutServer)
+	fmt.Fprintf(&sb, "    timeout tunnel %s\n", timeoutTunnel)
 	fmt.Fprintf(&sb, "    timeout http-request %s\n", SanitizeDuration(tuning.TimeoutHTTPRequest, "10s"))
 	fmt.Fprintf(&sb, "    timeout http-keep-alive %s\n", SanitizeDuration(tuning.TimeoutHTTPKeepAlive, "10s"))
 	sb.WriteString("    timeout client-fin 5s\n")
@@ -279,13 +283,9 @@ func Compile(static *config.StaticConfig, dynamic *config.DynamicConfig, tuning 
 		sb.WriteString("    compression type text/html text/plain text/css text/javascript text/xml application/javascript application/x-javascript application/json application/xml application/rss+xml application/atom+xml application/wasm image/svg+xml font/ttf font/otf application/vnd.ms-fontobject\n")
 	}
 	for _, line := range tuning.CustomDefaults {
-		clean, err := SanitizeCustomDirective(line)
+		clean, err := SanitizeCustomDefaultsDirective(line)
 		if err != nil {
 			res.Warnings = append(res.Warnings, fmt.Sprintf("skipped custom defaults directive: %v", err))
-			continue
-		}
-		if strings.HasPrefix(clean, "hard-stop-after ") || strings.HasPrefix(clean, "tune.") {
-			res.Warnings = append(res.Warnings, "skipped custom defaults directive: hard-stop-after and tune.* are only permitted in global")
 			continue
 		}
 		if clean != "" {
@@ -338,12 +338,12 @@ func Compile(static *config.StaticConfig, dynamic *config.DynamicConfig, tuning 
 
 		// Multiplexed TLS SNI passthrough + HTTPS HTTP frontend on same port (e.g. :443)
 		httpBindAddr := bindAddr
-		acceptProxy := false
+		isSNIMultiplex := false
 		if isHTTPS && hasTCPPassthrough {
 			sniSock := fmt.Sprintf("abns@%s_%s", opts.SNISocketPrefix, SafeID("sni", epName))
 			writeSNIMultiplexFrontend(&sb, &backendBlocks, compiledBackends, epName, bindAddr, sniSock, epTCP, dynamic, ep, limits, opts, res)
 			httpBindAddr = sniSock
-			acceptProxy = true
+			isSNIMultiplex = true
 		}
 
 		feID := SafeID("fe", epName)
@@ -351,7 +351,7 @@ func Compile(static *config.StaticConfig, dynamic *config.DynamicConfig, tuning 
 		sb.WriteString("    option tcp-smart-accept\n")
 		proxyOpt := ""
 		var trustedProxyProtocolIPs []string
-		if acceptProxy {
+		if isSNIMultiplex {
 			proxyOpt = " accept-proxy"
 		} else if ep.ProxyProtocol != nil && ep.ProxyProtocol.Insecure {
 			proxyOpt = " accept-proxy"
@@ -365,9 +365,10 @@ func Compile(static *config.StaticConfig, dynamic *config.DynamicConfig, tuning 
 				proxyOpt = " accept-proxy"
 			}
 		}
+		usesAcceptProxy := proxyOpt != ""
 
 		tfoOpt := ""
-		if !acceptProxy {
+		if !isSNIMultiplex {
 			tfoOpt = " tfo"
 		}
 
@@ -376,9 +377,11 @@ func Compile(static *config.StaticConfig, dynamic *config.DynamicConfig, tuning 
 			strictSNIOpt = " strict-sni"
 		}
 
+		hasQUIC := false
 		if isHTTPS {
 			fmt.Fprintf(&sb, "    bind %s%s%s ssl crt-list %s%s alpn h2,http/1.1 http-hardening dokploy\n", httpBindAddr, tfoOpt, proxyOpt, opts.CrtListPath, strictSNIOpt)
 			if http3Enabled && ep.HTTP3 != nil {
+				hasQUIC = true
 				// QUIC runs over UDP and never conflicts with TCP SNI passthrough on the same port.
 				advPort := ep.HTTP3.AdvertisedPort
 				if advPort <= 0 {
@@ -402,7 +405,9 @@ func Compile(static *config.StaticConfig, dynamic *config.DynamicConfig, tuning 
 			sb.WriteString("    tcp-request connection reject unless trusted_proxy_protocol\n")
 		}
 
-		limits.writeHTTP(&sb, ep, acceptProxy, opts.StealthDropUnmatched)
+		limits.writeHTTP(&sb, ep, usesAcceptProxy, hasQUIC, opts.StealthDropUnmatched)
+		// Bidirectional/client-streaming gRPC requests may pause between client frames longer than timeout client.
+		fmt.Fprintf(&sb, "    http-request set-timeout client %s if { req.hdr(Content-Type) -m beg -i application/grpc }\n", timeoutTunnel)
 
 		// Structured access log capture when enabled (json(utf8s) prevents tab/newline log injection)
 		if accessLogEnabled {
@@ -655,7 +660,7 @@ func Compile(static *config.StaticConfig, dynamic *config.DynamicConfig, tuning 
 		sb.WriteString("    bind *:8080 http-hardening dokploy\n")
 		sb.WriteString("    maxconn 500\n")
 		sb.WriteString("    no log\n")
-		limits.writeHTTP(&sb, &config.EntryPoint{}, false, opts.StealthDropUnmatched)
+		limits.writeHTTP(&sb, &config.EntryPoint{}, false, false, opts.StealthDropUnmatched)
 		sb.WriteString("    http-request del-header Proxy\n")
 		sb.WriteString("    http-request use-service prometheus-exporter if { path /metrics }\n")
 		sb.WriteString("    stats enable\n")
@@ -915,10 +920,10 @@ func compileHTTPBackend(
 		fmt.Fprintf(sb, "    stick-table type ipv6 size 20k expire %ds store %s\n", expireSec, strings.Join(stores, ","))
 		sb.WriteString("    http-request track-sc0 src,ipmask(32,64)\n")
 		if needsRateStick {
-			fmt.Fprintf(sb, "    http-request deny deny_status 429 if { sc_http_req_rate(0) gt %d }\n", rateLimitMax)
+			fmt.Fprintf(sb, "    http-request return status 429 content-type text/plain string \"429 Too Many Requests\\n\" if { sc_http_req_rate(0) gt %d }\n", rateLimitMax)
 		}
 		if inFlightMax > 0 {
-			fmt.Fprintf(sb, "    http-request deny deny_status 429 if { sc_conn_cur(0) gt %d }\n", inFlightMax)
+			fmt.Fprintf(sb, "    http-request return status 429 content-type text/plain string \"429 Too Many Requests\\n\" if { sc_conn_cur(0) gt %d }\n", inFlightMax)
 		}
 	}
 
@@ -1947,7 +1952,7 @@ func matcherToHAProxyACL(m *rule.Node, isTCP bool) (string, bool, error) {
 			}
 			vals = append(vals, tok)
 		}
-		return "req.hdr(host),field(1,:),lower -m str -- " + strings.Join(vals, " "), false, nil
+		return "req.hdr(host),host_only,lower -m str -- " + strings.Join(vals, " "), false, nil
 
 	case "hostregexp":
 		if len(m.Args) == 0 {
@@ -1965,7 +1970,7 @@ func matcherToHAProxyACL(m *rule.Node, isTCP bool) (string, bool, error) {
 			}
 			vals = append(vals, tok)
 		}
-		return "req.hdr(host),field(1,:),lower -m reg -i -- " + strings.Join(vals, " "), false, nil
+		return "req.hdr(host),host_only,lower -m reg -i -- " + strings.Join(vals, " "), false, nil
 
 	case "hostsni":
 		if len(m.Args) == 0 {

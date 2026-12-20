@@ -72,13 +72,14 @@ func TestApplyRollsBackWhenReplacementWorkerFailsToActivate(t *testing.T) {
 	statePath := filepath.Join(dir, "server-state")
 	fakeBin := filepath.Join(dir, "fake-haproxy.sh")
 
-	// Fake HAProxy binary: `-c` succeeds; `-W` sleeps until killed and ignores SIGUSR2 (simulating failed replacement worker).
+	// Fake HAProxy binary: `-c` succeeds (and emits a sample warning to confirm warning capture without blocking);
+	// `-W` sleeps until killed and ignores SIGUSR2 (simulating failed replacement worker).
 	script := `#!/bin/sh
 for arg in "$@"; do
   if [ "$arg" = "-c" ]; then
     case " $* " in
-      *" -dW "*) exit 0 ;;
-      *) echo "expected warnings to be fatal"; exit 1 ;;
+      *" -dW "*) echo "runtime apply must not pass -dW"; exit 1 ;;
+      *) echo "[WARNING] (1) : sample runtime warning"; exit 0 ;;
     esac
   fi
   if [ "$arg" = "-v" ]; then
@@ -133,6 +134,9 @@ while true; do sleep 1; done
 	}()
 	if err != nil || !reloaded {
 		t.Fatalf("initial Apply failed: reloaded=%v err=%v", reloaded, err)
+	}
+	if warns := mgr.ValidationWarnings(); len(warns) != 1 || !strings.Contains(warns[0], "sample runtime warning") {
+		t.Fatalf("expected runtime warning captured without blocking Apply, got %v", warns)
 	}
 	if ok, reason := mgr.Ready(); !ok {
 		t.Fatalf("expected Ready()=true after initial apply, got reason=%q", reason)

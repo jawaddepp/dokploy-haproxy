@@ -31,7 +31,7 @@ func TestHAProxy351(t *testing.T) {
 	t.Setenv("BETTER_AUTH_SECRET", "offline-test-only")
 	t.Setenv("DOKPLOY_STEALTH_DROP", "true")
 	t.Setenv("DOKPLOY_ENTRY_ALLOW_WEBHOOKS", "true")
-	for _, scenario := range []string{"default", "ghost100", "mixed1000", "h2c", "quic", "no-http3", "custom", "small-nofile"} {
+	for _, scenario := range []string{"default", "ghost100", "mixed1000", "h2c", "quic", "no-http3", "custom", "small-nofile", "tcp-sni-proxy-dashboard", "ipv6-host"} {
 		t.Run(scenario, func(t *testing.T) {
 			dir := t.TempDir()
 			certs := acme.NewManager(acme.Options{CertsDir: filepath.Join(dir, "certs"), CrtListPath: filepath.Join(dir, "crt-list.txt")})
@@ -45,6 +45,7 @@ func TestHAProxy351(t *testing.T) {
 			}
 			opts := compiler.Options{CrtListPath: certs.CrtListPath(), MapsDir: dir, AdminSocketPath: filepath.Join(dir, "admin.sock")}
 			tune := config.DefaultTuning()
+			var staticCfg *config.StaticConfig
 			switch scenario {
 			case "ghost100", "mixed1000":
 				n := 1000
@@ -77,12 +78,30 @@ func TestHAProxy351(t *testing.T) {
 				tune.HTTP3 = config.BoolPtr(false)
 				tune.EnableFloodProtection = config.BoolPtr(false)
 			case "custom":
+				tune.TimeoutServer = "120s"
 				tune.CustomGlobal = []string{"tune.h2.fe.max-total-streams 100000", "tune.h2.fe.max-rst-at-once 24", "tune.quic.max-frame-loss 10", "tune.quic.frontend.max-idle-timeout 90s", "tune.quic.fe.tx.udp-gso off", "tune.stick-counters 2"}
-				tune.CustomDefaults = []string{"timeout queue 8s", "http-reuse safe"}
+				tune.CustomDefaults = []string{"timeout queue 8s", "http-reuse safe", "COMPRESSION TYPE text/html application/json"}
 			case "small-nofile":
-				opts.NoFileLimit = 32768
+				opts.NoFileLimit = 1024
+				tune.MaxConn = 100
+			case "tcp-sni-proxy-dashboard":
+				staticCfg = &config.StaticConfig{
+					EntryPoints: map[string]*config.EntryPoint{
+						"web":       {Address: ":80", ProxyProtocol: &config.ProxyProtocolCfg{TrustedIPs: []string{"198.51.100.1"}}},
+						"websecure": {Address: ":443", HTTP3: &config.EntryPointHTTP3{AdvertisedPort: 443}},
+						"pg":        {Address: ":5432"},
+					},
+					API: &config.APIConfig{Insecure: true},
+				}
+				dyn.HTTP.Routers["app"] = &config.HTTPRouter{Rule: "Host(\"app.test\")", Service: "ping@internal", EntryPoints: []string{"web", "websecure"}}
+				dyn.TCP.Services["sni"] = &config.TCPService{LoadBalancer: &config.TCPLoadBalancer{Servers: []config.TCPServer{{Address: "127.0.0.1:8443"}}}}
+				dyn.TCP.Routers["sni"] = &config.TCPRouter{EntryPoints: []string{"websecure"}, Rule: "HostSNI(\"sni.test\")", Service: "sni", TLS: &config.TCPRouterTLS{Passthrough: true}}
+				dyn.TCP.Services["pg"] = &config.TCPService{LoadBalancer: &config.TCPLoadBalancer{Servers: []config.TCPServer{{Address: "127.0.0.1:5432"}}}}
+				dyn.TCP.Routers["pg"] = &config.TCPRouter{EntryPoints: []string{"pg"}, Rule: "HostSNI(\"*\")", Service: "pg"}
+			case "ipv6-host":
+				dyn.HTTP.Routers["v6"] = &config.HTTPRouter{Rule: "Host(\"[2001:db8::1]\")", Service: "ping@internal", EntryPoints: []string{"web"}}
 			}
-			res, err := compiler.Compile(nil, dyn, tune, opts)
+			res, err := compiler.Compile(staticCfg, dyn, tune, opts)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -103,5 +122,46 @@ func TestHAProxy351(t *testing.T) {
 				t.Fatalf("haproxy -c -dW: %v: %s", err, out)
 			}
 		})
+	}
+}
+
+func TestMalformedTuningFileRetainsOnlyFileOverrideLayer(t *testing.T) {
+	dir := t.TempDir()
+	staticPath := filepath.Join(dir, "traefik.yml")
+	tuningPath := filepath.Join(dir, "haproxy-tuning.yml")
+	write := func(p, body string) {
+		t.Helper()
+		if err := os.WriteFile(p, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(staticPath, "haproxy:\n  maxconn: 3456\n  maxConnPerIP: 444\n")
+	write(tuningPath, "connRatePerIP: 555\n")
+
+	st1, err := config.LoadStaticConfig(staticPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ft1, err := config.LoadTuningConfig(tuningPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := &controller{}
+	c.setMeta(config.NewDynamicConfig(), config.DefaultTuning().Merge(st1.HAProxy).Merge(ft1), ft1, true, nil)
+
+	// Static config updates while haproxy-tuning.yml becomes malformed.
+	write(staticPath, "haproxy:\n  maxconn: 6543\n  maxConnPerIP: 777\n")
+	write(tuningPath, "trustedProxies: [\n")
+	st2, err := config.LoadStaticConfig(staticPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := config.LoadTuningConfig(tuningPath); err == nil {
+		t.Fatal("expected malformed tuning error")
+	}
+	merged := config.DefaultTuning().Merge(st2.HAProxy).Merge(c.lastGoodFileTuning)
+	if merged.MaxConn != 6543 || *merged.MaxConnPerIP != 777 || *merged.ConnRatePerIP != 555 {
+		t.Fatalf("expected fresh static edits + retained file override, got maxconn=%d maxConnPerIP=%d connRatePerIP=%d",
+			merged.MaxConn, *merged.MaxConnPerIP, *merged.ConnRatePerIP)
 	}
 }

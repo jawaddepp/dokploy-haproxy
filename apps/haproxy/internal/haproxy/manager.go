@@ -33,9 +33,10 @@ type Manager struct {
 	lastHash        string
 	activeWorkerPID int
 	reloadCount     int64
-	lastReloadAt    time.Time
-	lastError       string
-	startedAt       time.Time
+	lastReloadAt       time.Time
+	lastError          string
+	validationWarnings []string
+	startedAt          time.Time
 	version         string
 	exitedCh        chan struct{}
 }
@@ -127,12 +128,30 @@ func (m *Manager) Validate(cfgContent string) error {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, m.binaryPath, "-c", "-dW", "-f", candidate)
+	cmd := exec.CommandContext(ctx, m.binaryPath, "-c", "-f", candidate)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		return fmt.Errorf("haproxy config validation failed: %s", strings.TrimSpace(string(out)))
 	}
 	return nil
+}
+
+func extractHAProxyWarnings(output string) []string {
+	var warns []string
+	sc := bufio.NewScanner(strings.NewReader(output))
+	for sc.Scan() {
+		line := strings.TrimSpace(sc.Text())
+		if strings.Contains(line, "[WARNING]") {
+			warns = append(warns, line)
+		}
+	}
+	return warns
+}
+
+func (m *Manager) ValidationWarnings() []string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return append([]string(nil), m.validationWarnings...)
 }
 
 // Apply stages routing map files, validates the candidate config outside m.mu, atomically swaps
@@ -199,7 +218,9 @@ func (m *Manager) Apply(cfgContent, hash string, maps map[string]string) (reload
 	}
 
 	valCtx, valCancel := context.WithTimeout(context.Background(), 15*time.Second)
-	valCmd := exec.CommandContext(valCtx, m.binaryPath, "-c", "-dW", "-f", candidate)
+	// Runtime validation uses `haproxy -c -f` (not `-dW`) so a benign warning never deadlocks
+	// deployments server-wide; any `[WARNING]` lines are surfaced in status warnings instead.
+	valCmd := exec.CommandContext(valCtx, m.binaryPath, "-c", "-f", candidate)
 	out, valErr := valCmd.CombinedOutput()
 	valCancel()
 	if valErr != nil {
@@ -210,6 +231,10 @@ func (m *Manager) Apply(cfgContent, hash string, maps map[string]string) (reload
 		}
 		m.setLastError(msg)
 		return false, fmt.Errorf("haproxy -c failed: %s", msg)
+	}
+	valWarnings := extractHAProxyWarnings(string(out))
+	for _, w := range valWarnings {
+		log.Printf("[haproxy] validation warning: %s", w)
 	}
 
 	// Snapshot previous live config & maps before mutating disk so failed worker activation rolls back cleanly.
@@ -319,6 +344,7 @@ func (m *Manager) Apply(cfgContent, hash string, maps map[string]string) (reload
 		m.reloadCount++
 		m.lastReloadAt = time.Now().UTC()
 		m.lastError = ""
+		m.validationWarnings = valWarnings
 		m.mu.Unlock()
 	} else {
 		// Hitless Master-Worker reload: HAProxy transfers listening FDs seamlessly via expose-fd listeners.
@@ -350,6 +376,7 @@ func (m *Manager) Apply(cfgContent, hash string, maps map[string]string) (reload
 		m.reloadCount++
 		m.lastReloadAt = time.Now().UTC()
 		m.lastError = ""
+		m.validationWarnings = valWarnings
 		m.mu.Unlock()
 	}
 

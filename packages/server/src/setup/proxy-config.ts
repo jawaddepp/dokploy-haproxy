@@ -7,7 +7,25 @@ export const PROXY_ENGINE: ProxyEngine =
 
 export const HAPROXY_IMAGE =
 	process.env.HAPROXY_IMAGE || "ghcr.io/jawaddepp/dokploy-haproxy/proxy";
-export const HAPROXY_NOFILE = 1_048_576;
+const parsedNofile = process.env.HAPROXY_NOFILE
+	? Number.parseInt(process.env.HAPROXY_NOFILE, 10)
+	: Number.NaN;
+export const HAPROXY_NOFILE =
+	Number.isInteger(parsedNofile) && parsedNofile >= 0
+		? parsedNofile
+		: 1_048_576;
+export const HAPROXY_CONTAINER_SYSCTLS: Record<string, string> =
+	process.env.DOKPLOY_SKIP_SYSCTL === "1"
+		? {}
+		: {
+				"net.core.somaxconn": "65535",
+				"net.ipv4.tcp_syncookies": "1",
+				"net.ipv4.tcp_max_syn_backlog": "65535",
+				"net.ipv4.tcp_fastopen": "3",
+				"net.ipv4.tcp_slow_start_after_idle": "0",
+				"net.ipv4.tcp_tw_reuse": "1",
+				"net.ipv4.ip_local_port_range": "16384 65535",
+			};
 export const HAPROXY_VERSION = process.env.HAPROXY_VERSION || "3.5.1";
 export const TRAEFIK_VERSION = process.env.TRAEFIK_VERSION || "3.8.0";
 

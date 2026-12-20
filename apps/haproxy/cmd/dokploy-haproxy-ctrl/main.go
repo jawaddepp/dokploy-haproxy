@@ -50,9 +50,10 @@ type controller struct {
 	dockerWatch    *docker.Watcher
 	dockerCancel   context.CancelFunc
 	dockerOpts     docker.Options
-	lastGoodStatic *config.StaticConfig
-	currentDyn     *config.DynamicConfig
-	currentTune    config.TuningConfig
+	lastGoodStatic     *config.StaticConfig
+	lastGoodFileTuning *config.TuningConfig
+	currentDyn         *config.DynamicConfig
+	currentTune        config.TuningConfig
 	warnings       []string
 	reconcileCh    chan struct{}
 	retryTimerMu   sync.Mutex
@@ -173,15 +174,23 @@ func (c *controller) reconcile(ctx context.Context) {
 		dynDir = staticCfg.Providers.File.Directory
 	}
 
-	// Merge global tuning: defaults -> traefik.yml haproxy block -> haproxy-tuning.yml
+	// Merge global tuning: defaults -> traefik.yml haproxy block -> haproxy-tuning.yml.
+	// Retain only the last-known-good file-level override layer on parse error so fresh edits to
+	// traefik.yml's haproxy block still apply cleanly.
 	tuning := config.DefaultTuning().Merge(staticCfg.HAProxy)
+	var nextFileTuning *config.TuningConfig
+	fileTuningOK := false
 	if fileTuning, tErr := config.LoadTuningConfig(c.tuningPath); tErr != nil {
 		warnings = append(warnings, tErr.Error())
-		// A malformed edit must not drop the previously applied limits or exemptions.
-		if previous := c.CurrentTuning(); previous.MaxConn > 0 {
-			tuning = previous
+		c.mu.RLock()
+		prevFileTuning := c.lastGoodFileTuning
+		c.mu.RUnlock()
+		if prevFileTuning != nil {
+			tuning = tuning.Merge(prevFileTuning)
 		}
 	} else {
+		fileTuningOK = true
+		nextFileTuning = fileTuning
 		tuning = tuning.Merge(fileTuning)
 	}
 
@@ -283,7 +292,8 @@ func (c *controller) reconcile(ctx context.Context) {
 		c.scheduleRetry(ctx)
 		return
 	}
-	c.setMeta(merged, tuning, warnings)
+	warnings = append(warnings, c.haproxyMgr.ValidationWarnings()...)
+	c.setMeta(merged, tuning, nextFileTuning, fileTuningOK, warnings)
 	if reloaded {
 		c.resetRetry()
 		log.Printf("[ctrl] HAProxy reloaded (routers=%d mapHosts=%d backends=%d tcp=%d lua=%v hash=%s)",
@@ -304,10 +314,13 @@ func (c *controller) reconcile(ctx context.Context) {
 	}
 }
 
-func (c *controller) setMeta(dyn *config.DynamicConfig, tuning config.TuningConfig, warnings []string) {
+func (c *controller) setMeta(dyn *config.DynamicConfig, tuning config.TuningConfig, fileTuning *config.TuningConfig, updateFileTuning bool, warnings []string) {
 	c.mu.Lock()
 	c.currentDyn = dyn
 	c.currentTune = tuning
+	if updateFileTuning {
+		c.lastGoodFileTuning = fileTuning
+	}
 	c.warnings = warnings
 	c.mu.Unlock()
 }

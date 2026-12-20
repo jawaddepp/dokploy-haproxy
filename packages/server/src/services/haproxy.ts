@@ -1,5 +1,6 @@
 import fsp from "node:fs/promises";
 import path from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import { quote } from "shell-quote";
 import { parse, stringify } from "yaml";
 import { z } from "zod";
@@ -10,38 +11,26 @@ import {
 	PROXY_CONTAINER_NAME,
 } from "../setup/proxy-config";
 import { execAsync, execAsyncRemote } from "../utils/process/execAsync";
-import { haproxyLimitsSchema } from "../utils/traefik/haproxy-limits";
+import {
+	haproxyCoreTuningSchema,
+	isValidHaproxyTimer,
+} from "../utils/traefik/haproxy-limits";
 
-const DURATION_REGEX = /^[0-9]+(us|ms|s|m|h|d)?$/;
-// HAProxy custom durations default to milliseconds and fit a signed 32-bit timer.
-const milliseconds: Record<string, number> = {
-	us: 0.001,
-	ms: 1,
-	s: 1000,
-	m: 60_000,
-	h: 3_600_000,
-	d: 86_400_000,
-};
-const validCustomTimer = (value: string) => {
-	const match = DURATION_REGEX.exec(value);
-	if (!match) return false;
-	const factor = milliseconds[match[1] ?? "ms"] ?? 1;
-	return Number.parseInt(value, 10) * factor <= 2_147_483_647;
-};
 const POSITIVE_INT_REGEX = /^[0-9]+$/;
 const SAFE_ARG_REGEX = /^[A-Za-z0-9._:/+-]+$/;
 const FORBIDDEN_CHAR_REGEX = /["'\\$%;`{}]/;
 
-const ALLOWED_NUMERIC_DIRECTIVES = new Set([
-	"maxconn",
-	"nbthread",
-	"maxcompcpuusage",
-	"maxcomprate",
-	"maxpipes",
-	"retries",
-	"spread-checks",
-	"ulimit-n",
-]);
+const ALLOWED_GLOBAL_NUMERIC_DIRECTIVES: Record<string, [number, number]> = {
+	maxcompcpuusage: [0, 100],
+	maxcomprate: [0, 2_147_483_647],
+	maxpipes: [0, 2_147_483_647],
+	"spread-checks": [0, 50],
+	"ulimit-n": [1024, 2_147_483_647],
+};
+
+const ALLOWED_DEFAULTS_NUMERIC_DIRECTIVES: Record<string, [number, number]> = {
+	retries: [0, 20],
+};
 
 const ALLOWED_HTTP_REUSE_MODES = new Set([
 	"never",
@@ -95,12 +84,10 @@ const ALLOWED_TIMEOUT_SUBTYPES = new Set([
 	"tarpit",
 ]);
 
+// Shared defaults options safe for both HTTP and TCP frontends/backends (no httplog/tcplog/forwardfor).
 const ALLOWED_OPTION_SUBTYPES = new Set([
-	"httplog",
-	"tcplog",
 	"dontlognull",
 	"dontlog-normal",
-	"forwardfor",
 	"http-keep-alive",
 	"http-server-close",
 	"httpclose",
@@ -122,98 +109,144 @@ const ALLOWED_OPTION_SUBTYPES = new Set([
 	"socket-stats",
 ]);
 
-const POSITIVE_TUNE_DIRECTIVES = new Set([
-	"tune.h2.fe.glitches-threshold",
-	"tune.h2.be.glitches-threshold",
-	"tune.h2.fe.max-rst-at-once",
-	"tune.h2.fe.max-frames-at-once",
-	"tune.h2.be.max-frames-at-once",
-	"tune.h2.fe.max-total-streams",
-	"tune.quic.fe.cc.max-frame-loss",
-	"tune.quic.fe.stream.max-concurrent",
-	"tune.quic.fe.sec.glitches-threshold",
-	"tune.quic.fe.sec.retry-threshold",
-	"tune.quic.sec.stateless-reset-rate",
-	"tune.quic.max-frame-loss",
+const BOUNDED_TUNE_INT_DIRECTIVES: Record<string, [number, number]> = {
+	"tune.bufsize": [4096, 1_048_576],
+	"tune.maxrewrite": [512, 65_536],
+	"tune.maxaccept": [1, 2_147_483_647],
+	"tune.maxpollevents": [1, 2_147_483_647],
+	"tune.rcvbuf.client": [1024, 2_147_483_647],
+	"tune.rcvbuf.server": [1024, 2_147_483_647],
+	"tune.sndbuf.client": [1024, 2_147_483_647],
+	"tune.sndbuf.server": [1024, 2_147_483_647],
+	"tune.pipesize": [4096, 2_147_483_647],
+	"tune.http.maxhdr": [16, 32_767],
+	"tune.http.cookielen": [16, 65_536],
+	"tune.http.logurilen": [64, 65_536],
+	"tune.h2.initial-window-size": [16_384, 2_147_483_647],
+	"tune.h2.fe.initial-window-size": [16_384, 2_147_483_647],
+	"tune.h2.be.initial-window-size": [16_384, 2_147_483_647],
+	"tune.h2.max-concurrent-streams": [1, 2_147_483_647],
+	"tune.h2.fe.max-concurrent-streams": [1, 2_147_483_647],
+	"tune.h2.be.max-concurrent-streams": [1, 2_147_483_647],
+	"tune.h2.header-table-size": [4096, 65_536],
+	"tune.h2.fe.glitches-threshold": [1, 2_147_483_647],
+	"tune.h2.be.glitches-threshold": [1, 2_147_483_647],
+	"tune.h2.fe.max-rst-at-once": [1, 2_147_483_647],
+	"tune.h2.fe.max-frames-at-once": [1, 2_147_483_647],
+	"tune.h2.be.max-frames-at-once": [1, 2_147_483_647],
+	"tune.h2.fe.max-total-streams": [1, 2_147_483_647],
+	"tune.quic.fe.cc.max-frame-loss": [1, 2_147_483_647],
+	"tune.quic.fe.stream.max-concurrent": [1, 2_147_483_647],
+	"tune.quic.fe.sec.glitches-threshold": [1, 2_147_483_647],
+	"tune.quic.fe.sec.retry-threshold": [1, 2_147_483_647],
+	"tune.quic.sec.stateless-reset-rate": [1, 2_147_483_647],
+	"tune.ssl.cachesize": [0, 2_147_483_647],
+	"tune.ssl.lifetime": [1, 86_400 * 30],
+	"tune.ssl.maxrecord": [512, 16_384],
+	"tune.ssl.default-dh-param": [1024, 4096],
+	"tune.comp.maxlevel": [1, 9],
+	"tune.memory.hot-size": [0, 2_147_483_647],
+	"tune.vars.global-max-size": [1024, 2_147_483_647],
+	"tune.vars.proc-max-size": [1024, 2_147_483_647],
+	"tune.vars.reqres-max-size": [1024, 2_147_483_647],
+	"tune.vars.sess-max-size": [1024, 2_147_483_647],
+	"tune.vars.txn-max-size": [1024, 2_147_483_647],
+	"tune.stick-counters": [2, 100],
+};
+
+const ALLOWED_LISTENER_SHARDS = new Set([
+	"by-process",
+	"by-thread",
+	"by-group",
 ]);
 
-const ALLOWED_TUNE_DIRECTIVES = new Set([
-	"tune.bufsize",
-	"tune.maxrewrite",
-	"tune.maxaccept",
-	"tune.maxpollevents",
-	"tune.idletimer",
-	"tune.rcvbuf.client",
-	"tune.rcvbuf.server",
-	"tune.sndbuf.client",
-	"tune.sndbuf.server",
-	"tune.pipesize",
-	"tune.http.maxhdr",
-	"tune.http.cookielen",
-	"tune.http.logurilen",
-	"tune.h2.initial-window-size",
-	"tune.h2.fe.initial-window-size",
-	"tune.h2.be.initial-window-size",
-	"tune.h2.max-concurrent-streams",
-	"tune.h2.fe.max-concurrent-streams",
-	"tune.h2.be.max-concurrent-streams",
-	"tune.h2.header-table-size",
-	"tune.ssl.cachesize",
-	"tune.ssl.lifetime",
-	"tune.ssl.maxrecord",
-	"tune.ssl.default-dh-param",
-	"tune.comp.maxlevel",
-	"tune.listener.default-shards",
-	"tune.listener.multi-queue",
-	"tune.memory.hot-size",
-	"tune.vars.global-max-size",
-	"tune.vars.proc-max-size",
-	"tune.vars.reqres-max-size",
-	"tune.vars.sess-max-size",
-	"tune.vars.txn-max-size",
+const ALLOWED_LISTENER_MULTI_QUEUE = new Set(["fair", "on", "off"]);
+
+// Directives that existed in earlier Dokploy releases and were dropped in HAProxy 3.5.
+const LEGACY_IGNORED_DIRECTIVES = new Set([
+	"tune.quic.frontend.conn-tx-buffers.limit",
+	"compression offload",
 ]);
 
-export const isSafeHaproxyCustomDirective = (line: string): boolean => {
-	for (let i = 0; i < line.length; i++) {
-		const code = line.charCodeAt(i);
-		if (code < 0x20 || code === 0x7f) {
-			return false;
-		}
-	}
+const parseDirectiveParts = (line: string): string[] | "empty" | null => {
+	// Trim and ignore comments BEFORE checking control chars so tab-indented comments match Go's sanitizer.
 	const trimmed = line.trim();
 	if (!trimmed || trimmed.startsWith("#")) {
-		return true;
+		return "empty";
+	}
+	for (let i = 0; i < trimmed.length; i++) {
+		const code = trimmed.charCodeAt(i);
+		if (code < 0x20 || code === 0x7f) {
+			return null;
+		}
 	}
 	if (FORBIDDEN_CHAR_REGEX.test(trimmed)) {
-		return false;
+		return null;
 	}
 	const parts = trimmed.split(/\s+/);
 	if (parts.length === 0 || !parts.every((p) => SAFE_ARG_REGEX.test(p))) {
-		return false;
+		return null;
 	}
-	const first = (parts[0] ?? "").toLowerCase();
-	if (ALLOWED_NUMERIC_DIRECTIVES.has(first)) {
-		return parts.length === 2 && POSITIVE_INT_REGEX.test(parts[1] ?? "");
+	return parts;
+};
+
+const inBounds = (raw: string | undefined, bounds: [number, number]) => {
+	if (!raw || !POSITIVE_INT_REGEX.test(raw)) return false;
+	const value = Number(raw);
+	return Number.isSafeInteger(value) && value >= bounds[0] && value <= bounds[1];
+};
+
+export const isSafeHaproxyGlobalDirective = (line: string): boolean => {
+	const parts = parseDirectiveParts(line);
+	if (parts === "empty") return true;
+	if (!parts) return false;
+	let first = (parts[0] ?? "").toLowerCase();
+	if (first === "tune.quic.max-frame-loss") {
+		first = "tune.quic.fe.cc.max-frame-loss";
+	} else if (first === "tune.quic.frontend.max-idle-timeout") {
+		first = "tune.quic.fe.max-idle-timeout";
 	}
-	if (POSITIVE_TUNE_DIRECTIVES.has(first) || first === "tune.stick-counters") {
-		const value = Number(parts[1]);
-		return (
-			parts.length === 2 &&
-			POSITIVE_INT_REGEX.test(parts[1] ?? "") &&
-			(first === "tune.stick-counters"
-				? value >= 2 && value <= 100
-				: value > 0 && value <= 2_147_483_647)
-		);
+	const numBounds = ALLOWED_GLOBAL_NUMERIC_DIRECTIVES[first];
+	if (numBounds) {
+		return parts.length === 2 && inBounds(parts[1], numBounds);
 	}
-	if (first === "tune.quic.fe.tx.udp-gso") {
-		return parts.length === 2 && (parts[1] === "on" || parts[1] === "off");
+	const tuneBounds = BOUNDED_TUNE_INT_DIRECTIVES[first];
+	if (tuneBounds) {
+		return parts.length === 2 && inBounds(parts[1], tuneBounds);
 	}
 	if (
 		first === "hard-stop-after" ||
-		first === "tune.quic.fe.max-idle-timeout" ||
-		first === "tune.quic.frontend.max-idle-timeout"
+		first === "tune.idletimer" ||
+		first === "tune.quic.fe.max-idle-timeout"
 	) {
-		return parts.length === 2 && validCustomTimer(parts[1] ?? "");
+		return parts.length === 2 && isValidHaproxyTimer(parts[1] ?? "", false);
+	}
+	if (first === "tune.quic.fe.tx.udp-gso") {
+		const arg = (parts[1] ?? "").toLowerCase();
+		return parts.length === 2 && (arg === "on" || arg === "off");
+	}
+	if (first === "tune.listener.default-shards") {
+		if (parts.length !== 2) return false;
+		const arg = (parts[1] ?? "").toLowerCase();
+		return ALLOWED_LISTENER_SHARDS.has(arg) || inBounds(arg, [1, 64]);
+	}
+	if (first === "tune.listener.multi-queue") {
+		return (
+			parts.length === 2 &&
+			ALLOWED_LISTENER_MULTI_QUEUE.has((parts[1] ?? "").toLowerCase())
+		);
+	}
+	return false;
+};
+
+export const isSafeHaproxyDefaultsDirective = (line: string): boolean => {
+	const parts = parseDirectiveParts(line);
+	if (parts === "empty") return true;
+	if (!parts) return false;
+	const first = (parts[0] ?? "").toLowerCase();
+	const numBounds = ALLOWED_DEFAULTS_NUMERIC_DIRECTIVES[first];
+	if (numBounds) {
+		return parts.length === 2 && inBounds(parts[1], numBounds);
 	}
 	if (first === "http-reuse") {
 		return (
@@ -239,7 +272,7 @@ export const isSafeHaproxyCustomDirective = (line: string): boolean => {
 		return (
 			parts.length === 3 &&
 			ALLOWED_TIMEOUT_SUBTYPES.has((parts[1] ?? "").toLowerCase()) &&
-			validCustomTimer(parts[2] ?? "")
+			isValidHaproxyTimer(parts[2] ?? "", false)
 		);
 	}
 	if (first === "option") {
@@ -257,7 +290,6 @@ export const isSafeHaproxyCustomDirective = (line: string): boolean => {
 	}
 	if (first === "compression") {
 		const sub = (parts[1] ?? "").toLowerCase();
-		if (sub === "offload") return parts.length === 2;
 		if (sub === "algo")
 			return parts.length === 3 && (parts[2] ?? "").toLowerCase() === "gzip";
 		if (sub === "minsize-res")
@@ -265,49 +297,30 @@ export const isSafeHaproxyCustomDirective = (line: string): boolean => {
 		if (sub === "type") return parts.length >= 3;
 		return false;
 	}
-	if (ALLOWED_TUNE_DIRECTIVES.has(first)) {
-		return parts.length === 2;
-	}
 	return false;
 };
+
+export const isSafeHaproxyCustomDirective = (line: string): boolean =>
+	isSafeHaproxyGlobalDirective(line) || isSafeHaproxyDefaultsDirective(line);
 
 const safeCustomGlobalDirectiveSchema = z
 	.string()
 	.max(500)
 	.refine(
-		isSafeHaproxyCustomDirective,
-		"Directive is not permitted in HAProxy custom tuning",
+		isSafeHaproxyGlobalDirective,
+		"Directive is not permitted in HAProxy global custom tuning",
 	);
 
 const safeCustomDefaultsDirectiveSchema = z
 	.string()
 	.max(500)
 	.refine(
-		(line) =>
-			isSafeHaproxyCustomDirective(line) &&
-			!line.trim().toLowerCase().startsWith("hard-stop-after") &&
-			!line.trim().toLowerCase().startsWith("tune."),
+		isSafeHaproxyDefaultsDirective,
 		"Directive is not permitted in HAProxy defaults custom tuning",
 	);
 
 export const haproxyTuningSchema = z.object({
-	...haproxyLimitsSchema.shape,
-	maxconn: z.number().int().min(100).max(1_000_000).default(20000),
-	nbthread: z.number().int().min(0).max(128).default(0),
-	http3: z.boolean().default(true),
-	defaultBalance: z
-		.enum(["leastconn", "roundrobin", "source", "uri", "first", "random"])
-		.default("leastconn"),
-	timeoutConnect: z.string().regex(DURATION_REGEX).default("5s"),
-	timeoutClient: z.string().regex(DURATION_REGEX).default("60s"),
-	timeoutServer: z.string().regex(DURATION_REGEX).default("60s"),
-	timeoutTunnel: z.string().regex(DURATION_REGEX).default("1h"),
-	timeoutHttpRequest: z.string().regex(DURATION_REGEX).default("10s"),
-	timeoutHttpKeepAlive: z.string().regex(DURATION_REGEX).default("10s"),
-	tlsMinVersion: z.enum(["TLSv1.2", "TLSv1.3"]).default("TLSv1.2"),
-	enableCompression: z.boolean().default(true),
-	enableSecurityHeaders: z.boolean().default(true),
-	hstsMaxAge: z.number().int().min(0).max(63_072_000).default(0),
+	...haproxyCoreTuningSchema.shape,
 	customGlobal: z.array(safeCustomGlobalDirectiveSchema).max(50).optional(),
 	customDefaults: z.array(safeCustomDefaultsDirectiveSchema).max(50).optional(),
 });
@@ -347,28 +360,165 @@ export interface HaproxyRuntimeStatus {
 export const haproxyTuningFilePath = (serverId?: string | null) =>
 	path.join(paths(!!serverId).DYNAMIC_TRAEFIK_PATH, "haproxy-tuning.yml");
 
+const staticTraefikFilePath = (serverId?: string | null) =>
+	path.join(paths(!!serverId).MAIN_TRAEFIK_PATH, "traefik.yml");
+
+/**
+ * Normalizes YAML-decoded tuning objects to match Go's yaml.v3 nil/omitted semantics:
+ * - Null property values become undefined (inheriting lower layers/defaults)
+ * - maxconn: 0 inherits the default (20000)
+ * - Known legacy removed directives are stripped on read so upgrades don't lock out the UI
+ */
+const normalizeDecodedTuning = (
+	raw: unknown,
+): Record<string, unknown> => {
+	if (raw === null || raw === undefined) {
+		return {};
+	}
+	if (typeof raw !== "object" || Array.isArray(raw)) {
+		throw new Error("Tuning root must be a YAML mapping");
+	}
+	const out: Record<string, unknown> = {};
+	for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+		if (v === null || v === undefined) {
+			continue;
+		}
+		if (k === "maxconn" && v === 0) {
+			continue;
+		}
+		if (
+			(k === "customGlobal" || k === "customDefaults") &&
+			Array.isArray(v)
+		) {
+			out[k] = v.filter((entry) => {
+				if (typeof entry !== "string") return true;
+				const low = entry.trim().toLowerCase().replace(/\s+/g, " ");
+				for (const legacy of LEGACY_IGNORED_DIRECTIVES) {
+					if (low === legacy || low.startsWith(`${legacy} `)) {
+						return false;
+					}
+				}
+				return true;
+			});
+			continue;
+		}
+		out[k] = v;
+	}
+	return out;
+};
+
+type FileReadResult = { exists: true; content: string } | { exists: false };
+
+const readRegularFileStrict = async (
+	file: string,
+	serverId?: string | null,
+): Promise<FileReadResult> => {
+	if (serverId) {
+		const dir = path.dirname(file);
+		const qFile = quote([file]);
+		const qDir = quote([dir]);
+		// Reject symlinks, non-regular files, and inaccessible parent directories instead of masking them as ENOENT.
+		const cmd = `
+if [ -L ${qFile} ]; then echo "__SYMLINK__" >&2; exit 2; fi
+if [ -f ${qFile} ]; then cat ${qFile}; exit 0; fi
+if [ -e ${qFile} ]; then echo "__NOT_REGULAR__" >&2; exit 2; fi
+if [ -d ${qDir} ]; then
+	if [ -r ${qDir} ] && [ -x ${qDir} ]; then exit 0; fi
+	echo "__EACCES__" >&2; exit 13
+fi
+if ls -ld -- ${qFile} 2>&1 | grep -qi "permission denied"; then echo "__EACCES__" >&2; exit 13; fi
+exit 0`;
+		const { stdout } = await execAsyncRemote(serverId, cmd);
+		if (!stdout) {
+			// Distinguish empty existing regular file from missing file via explicit test only when stdout is empty.
+			const check = await execAsyncRemote(
+				serverId,
+				`if [ -f ${qFile} ]; then printf "1"; else printf "0"; fi`,
+			);
+			return check.stdout.trim() === "1"
+				? { exists: true, content: "" }
+				: { exists: false };
+		}
+		return { exists: true, content: stdout };
+	}
+
+	let stats: Awaited<ReturnType<typeof fsp.lstat>>;
+	try {
+		stats = await fsp.lstat(file);
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+			return { exists: false };
+		}
+		throw error;
+	}
+	if (stats.isSymbolicLink() || !stats.isFile()) {
+		throw new Error(`Refusing to read non-regular tuning file: ${file}`);
+	}
+	return { exists: true, content: await fsp.readFile(file, "utf8") };
+};
+
+const readStaticHaproxyLayer = async (
+	serverId?: string | null,
+): Promise<Record<string, unknown>> => {
+	const file = staticTraefikFilePath(serverId);
+	try {
+		const res = await readRegularFileStrict(file, serverId);
+		if (!res.exists || !res.content.trim()) {
+			return {};
+		}
+		const decoded = parse(res.content);
+		if (
+			decoded &&
+			typeof decoded === "object" &&
+			!Array.isArray(decoded) &&
+			"haproxy" in decoded &&
+			decoded.haproxy &&
+			typeof decoded.haproxy === "object" &&
+			!Array.isArray(decoded.haproxy)
+		) {
+			return normalizeDecodedTuning(decoded.haproxy);
+		}
+	} catch {
+		// Static traefik.yml errors should not block editing haproxy-tuning.yml.
+	}
+	return {};
+};
+
+const readFileOverrideLayer = async (
+	serverId?: string | null,
+): Promise<{ exists: boolean; raw: Record<string, unknown> }> => {
+	const file = haproxyTuningFilePath(serverId);
+	const res = await readRegularFileStrict(file, serverId);
+	if (!res.exists) {
+		return { exists: false, raw: {} };
+	}
+	try {
+		const decoded = parse(res.content);
+		const normalized = normalizeDecodedTuning(decoded);
+		// Validate the file's own keys against the partial schema so malformed entries always fail loudly.
+		haproxyTuningSchema.partial().parse(normalized);
+		return { exists: true, raw: normalized };
+	} catch {
+		throw new Error(
+			"Invalid haproxy-tuning.yml. Correct the file before editing it here.",
+		);
+	}
+};
+
 export const readHaproxyTuning = async (
 	serverId?: string | null,
 ): Promise<HaproxyTuningConfig> => {
-	const file = haproxyTuningFilePath(serverId);
-	let raw = "";
-	if (serverId) {
-		const { stdout } = await execAsyncRemote(
-			serverId,
-			`if [ -e ${quote([file])} ]; then cat ${quote([file])}; fi`,
-		);
-		raw = stdout;
-	} else {
-		try {
-			raw = await fsp.readFile(file, "utf8");
-		} catch (error) {
-			if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-		}
-	}
-	// A failed read must not offer a form full of defaults that could overwrite
-	// a live policy. Keep raw YAML and parser diagnostics out of the response.
+	const [staticLayer, fileLayer] = await Promise.all([
+		readStaticHaproxyLayer(serverId),
+		readFileOverrideLayer(serverId),
+	]);
+	// Mirror Go controller precedence: defaults <- traefik.yml haproxy block <- haproxy-tuning.yml.
+	// Keep raw YAML and parser diagnostics out of the error response.
 	try {
-		return haproxyTuningSchema.parse(parse(raw) ?? {});
+		return haproxyTuningSchema.parse({
+			...staticLayer,
+			...fileLayer.raw,
+		});
 	} catch {
 		throw new Error(
 			"Invalid haproxy-tuning.yml. Correct the file before editing it here.",
@@ -381,7 +531,32 @@ export const writeHaproxyTuning = async (
 	serverId?: string | null,
 ): Promise<HaproxyTuningConfig> => {
 	const validated = haproxyTuningSchema.parse(input);
-	const yamlStr = stringify(validated);
+	const staticLayer = await readStaticHaproxyLayer(serverId);
+	let existingFileKeys = new Set<string>();
+	try {
+		const existing = await readFileOverrideLayer(serverId);
+		existingFileKeys = new Set(Object.keys(existing.raw));
+	} catch {
+		// Allow overwriting if explicitly requested after fixing externally; keep full validated write if unreadable.
+		existingFileKeys = new Set(Object.keys(validated));
+	}
+
+	const staticEffective = haproxyTuningSchema.parse(staticLayer);
+	const sparse: Record<string, unknown> = {};
+	for (const key of Object.keys(validated) as (keyof HaproxyTuningConfig)[]) {
+		const nextVal = validated[key];
+		const baseVal = staticEffective[key];
+		// Persist only keys that intentionally override the static/default base or were already present in haproxy-tuning.yml.
+		// This prevents toggling one unrelated setting in the UI from masking traefik.yml's `haproxy:` policy with defaults.
+		if (!isDeepStrictEqual(nextVal, baseVal) || existingFileKeys.has(key)) {
+			if (nextVal !== undefined) {
+				sparse[key] = nextVal;
+			}
+		}
+	}
+
+	const yamlStr =
+		Object.keys(sparse).length > 0 ? stringify(sparse) : "{}\n";
 	const file = haproxyTuningFilePath(serverId);
 	const tmp = `${file}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}.tmp`;
 
