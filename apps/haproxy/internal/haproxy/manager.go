@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -19,23 +20,24 @@ import (
 )
 
 type Manager struct {
-	applyMu      sync.Mutex
-	mu           sync.Mutex
-	binaryPath   string
-	configPath   string
-	mapsDir      string
-	serverState  string
-	adminSock    string
-	masterSock   string
-	extraEnv     []string
-	cmd          *exec.Cmd
-	lastHash     string
-	reloadCount  int64
-	lastReloadAt time.Time
-	lastError    string
-	startedAt    time.Time
-	version      string
-	exitedCh     chan struct{}
+	applyMu         sync.Mutex
+	mu              sync.Mutex
+	binaryPath      string
+	configPath      string
+	mapsDir         string
+	serverState     string
+	adminSock       string
+	masterSock      string
+	extraEnv        []string
+	cmd             *exec.Cmd
+	lastHash        string
+	activeWorkerPID int
+	reloadCount     int64
+	lastReloadAt    time.Time
+	lastError       string
+	startedAt       time.Time
+	version         string
+	exitedCh        chan struct{}
 }
 
 type ManagerOptions struct {
@@ -49,15 +51,17 @@ type ManagerOptions struct {
 }
 
 type StatusSnapshot struct {
-	Running      bool              `json:"running"`
-	PID          int               `json:"pid"`
-	Version      string            `json:"version"`
-	StartedAt    time.Time         `json:"startedAt"`
-	ReloadCount  int64             `json:"reloadCount"`
-	LastReloadAt time.Time         `json:"lastReloadAt"`
-	LastError    string            `json:"lastError,omitempty"`
-	ConfigHash   string            `json:"configHash"`
-	Info         map[string]string `json:"info,omitempty"`
+	Running         bool              `json:"running"`
+	Ready           bool              `json:"ready"`
+	PID             int               `json:"pid"`
+	ActiveWorkerPID int               `json:"activeWorkerPid,omitempty"`
+	Version         string            `json:"version"`
+	StartedAt       time.Time         `json:"startedAt"`
+	ReloadCount     int64             `json:"reloadCount"`
+	LastReloadAt    time.Time         `json:"lastReloadAt"`
+	LastError       string            `json:"lastError,omitempty"`
+	ConfigHash      string            `json:"configHash"`
+	Info            map[string]string `json:"info,omitempty"`
 }
 
 func NewManager(opts ManagerOptions) *Manager {
@@ -208,24 +212,68 @@ func (m *Manager) Apply(cfgContent, hash string, maps map[string]string) (reload
 		return false, fmt.Errorf("haproxy -c failed: %s", msg)
 	}
 
+	// Snapshot previous live config & maps before mutating disk so failed worker activation rolls back cleanly.
+	prevCfgBytes, prevCfgErr := os.ReadFile(m.configPath)
+	hasPrevCfg := prevCfgErr == nil
+	prevMaps := make(map[string][]byte)
+	for dir := range mapDirs {
+		if entries, readErr := os.ReadDir(dir); readErr == nil {
+			for _, e := range entries {
+				if !e.IsDir() && strings.HasSuffix(e.Name(), ".map") {
+					full := filepath.Clean(filepath.Join(dir, e.Name()))
+					if b, bErr := os.ReadFile(full); bErr == nil {
+						prevMaps[full] = b
+					}
+				}
+			}
+		}
+	}
+
+	restorePrevious := func() {
+		if hasPrevCfg {
+			tmp := m.configPath + ".rollback"
+			if os.WriteFile(tmp, prevCfgBytes, 0o600) == nil {
+				_ = os.Rename(tmp, m.configPath)
+			} else {
+				_ = os.Remove(tmp)
+			}
+		}
+		for mapPath, content := range prevMaps {
+			tmp := mapPath + ".rollback"
+			if os.WriteFile(tmp, content, 0o644) == nil {
+				_ = os.Rename(tmp, mapPath)
+			} else {
+				_ = os.Remove(tmp)
+			}
+		}
+		for mapPath := range activeMaps {
+			if _, existed := prevMaps[mapPath]; !existed {
+				_ = os.Remove(mapPath)
+			}
+		}
+	}
+
 	// Validation succeeded: promote staged map files atomically and write final config referencing live map paths.
 	for mapPath, content := range maps {
 		cleanMap := filepath.Clean(mapPath)
 		dir := filepath.Dir(cleanMap)
 		if err := os.MkdirAll(dir, 0o755); err != nil {
 			_ = os.Remove(candidate)
+			restorePrevious()
 			m.setLastError(err.Error())
 			return false, fmt.Errorf("mkdir map dir %s: %w", dir, err)
 		}
 		tmpMap := cleanMap + ".tmp"
 		if err := os.WriteFile(tmpMap, []byte(content), 0o644); err != nil {
 			_ = os.Remove(candidate)
+			restorePrevious()
 			m.setLastError(err.Error())
 			return false, fmt.Errorf("write map %s: %w", cleanMap, err)
 		}
 		if err := os.Rename(tmpMap, cleanMap); err != nil {
 			_ = os.Remove(tmpMap)
 			_ = os.Remove(candidate)
+			restorePrevious()
 			m.setLastError(err.Error())
 			return false, fmt.Errorf("rename map %s: %w", cleanMap, err)
 		}
@@ -233,44 +281,79 @@ func (m *Manager) Apply(cfgContent, hash string, maps map[string]string) (reload
 
 	if err := os.WriteFile(candidate, []byte(cfgContent), 0o600); err != nil {
 		_ = os.Remove(candidate)
+		restorePrevious()
 		m.setLastError(err.Error())
 		return false, fmt.Errorf("write final config: %w", err)
 	}
 	if err := os.Rename(candidate, m.configPath); err != nil {
 		_ = os.Remove(candidate)
+		restorePrevious()
 		m.setLastError(err.Error())
 		return false, fmt.Errorf("atomic rename config: %w", err)
 	}
 
-	// Snapshot active server IPs before SIGUSR2 so `init-addr last,none` keeps IPs with zero DNS stall.
+	// Snapshot active server IPs before SIGUSR2 so `init-addr last,libc,none` keeps IPs with zero DNS stall.
 	m.dumpServerState()
 
+	prevWorkerPID, _ := m.currentWorkerPID()
 	m.mu.Lock()
-	if m.cmd == nil {
+	wasRunning := m.cmd != nil && m.cmd.Process != nil
+	if !wasRunning {
 		if err := m.startLocked(); err != nil {
 			m.lastError = err.Error()
 			m.mu.Unlock()
+			restorePrevious()
 			return false, err
 		}
+		m.mu.Unlock()
+		newPID, ok := m.waitForWorkerActivation(0, 4*time.Second)
+		if !ok {
+			restorePrevious()
+			errMsg := "haproxy started but no worker became ready on admin socket"
+			m.setLastError(errMsg)
+			return false, errors.New(errMsg)
+		}
+		m.mu.Lock()
+		m.activeWorkerPID = newPID
+		m.lastHash = hash
+		m.reloadCount++
+		m.lastReloadAt = time.Now().UTC()
+		m.lastError = ""
+		m.mu.Unlock()
 	} else {
 		// Hitless Master-Worker reload: HAProxy transfers listening FDs seamlessly via expose-fd listeners.
-		if err := m.cmd.Process.Signal(syscall.SIGUSR2); err != nil {
-			log.Printf("[haproxy] SIGUSR2 failed (%v), restarting master process", err)
+		sigErr := m.cmd.Process.Signal(syscall.SIGUSR2)
+		if sigErr != nil {
+			log.Printf("[haproxy] SIGUSR2 failed (%v), restarting master process", sigErr)
 			if startErr := m.startLocked(); startErr != nil {
 				m.lastError = startErr.Error()
 				m.mu.Unlock()
+				restorePrevious()
 				return false, startErr
 			}
+			prevWorkerPID = 0
 		}
+		m.mu.Unlock()
+
+		newPID, ok := m.waitForWorkerActivation(prevWorkerPID, 4*time.Second)
+		if !ok {
+			// New worker failed to initialize (e.g. listener bind failure): old worker is still active.
+			// Roll back on-disk config/maps and preserve previous lastHash so future reconciles retry cleanly.
+			restorePrevious()
+			errMsg := fmt.Sprintf("haproxy reload failed: replacement worker did not activate (active worker remains PID %d)", prevWorkerPID)
+			m.setLastError(errMsg)
+			return false, errors.New(errMsg)
+		}
+		m.mu.Lock()
+		m.activeWorkerPID = newPID
+		m.lastHash = hash
+		m.reloadCount++
+		m.lastReloadAt = time.Now().UTC()
+		m.lastError = ""
+		m.mu.Unlock()
 	}
 
-	m.lastHash = hash
-	m.reloadCount++
-	m.lastReloadAt = time.Now().UTC()
-	m.lastError = ""
-	m.mu.Unlock()
-
-	// Clean up stale .map files after HAProxy has loaded the new config (even when len(maps) == 0).
+	// Clean up stale .map files ONLY after the new HAProxy worker is confirmed active.
 	for dir := range mapDirs {
 		if entries, readErr := os.ReadDir(dir); readErr == nil {
 			for _, e := range entries {
@@ -292,6 +375,69 @@ func (m *Manager) setLastError(msg string) {
 	m.mu.Unlock()
 }
 
+func (m *Manager) currentWorkerPID() (int, bool) {
+	raw, err := m.RuntimeCommand("show info")
+	if err != nil {
+		return 0, false
+	}
+	sc := bufio.NewScanner(strings.NewReader(raw))
+	for sc.Scan() {
+		line := sc.Text()
+		if strings.HasPrefix(line, "Pid:") {
+			val := strings.TrimSpace(strings.TrimPrefix(line, "Pid:"))
+			if pid, parseErr := strconv.Atoi(val); parseErr == nil && pid > 0 {
+				return pid, true
+			}
+		}
+	}
+	return 0, false
+}
+
+// waitForWorkerActivation polls HAProxy's admin socket until a live worker responds
+// (and, when prevPID > 0, confirms a replacement worker PID took over the socket).
+func (m *Manager) waitForWorkerActivation(prevPID int, timeout time.Duration) (int, bool) {
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		m.mu.Lock()
+		running := m.cmd != nil && m.cmd.Process != nil
+		m.mu.Unlock()
+		if !running {
+			return 0, false
+		}
+		if pid, ok := m.currentWorkerPID(); ok {
+			if prevPID == 0 || pid != prevPID {
+				return pid, true
+			}
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	return 0, false
+}
+
+// Ready reports whether HAProxy has an active master, completed initial config activation,
+// and has a live worker answering on admin.sock.
+func (m *Manager) Ready() (bool, string) {
+	m.mu.Lock()
+	running := m.cmd != nil && m.cmd.Process != nil
+	reloads := m.reloadCount
+	lastErr := m.lastError
+	m.mu.Unlock()
+
+	if !running {
+		if lastErr != "" {
+			return false, "haproxy not running: " + lastErr
+		}
+		return false, "haproxy process is not running"
+	}
+	if reloads == 0 {
+		return false, "haproxy initial configuration not yet active"
+	}
+	if _, ok := m.currentWorkerPID(); !ok {
+		return false, "haproxy admin socket unresponsive"
+	}
+	return true, ""
+}
+
 func (m *Manager) dumpServerState() {
 	if m.serverState == "" {
 		return
@@ -303,30 +449,59 @@ func (m *Manager) dumpServerState() {
 		return
 	}
 	out, err := m.RuntimeCommand("show servers state")
-	if err != nil || strings.TrimSpace(out) == "" {
+	if err != nil {
+		log.Printf("[haproxy] warning: show servers state failed: %v", err)
+		return
+	}
+	// Validate HAProxy server-state version header before persisting so malformed/truncated output is never written.
+	if !strings.HasPrefix(out, "1\n") {
+		log.Printf("[haproxy] warning: unexpected server-state header; skipping snapshot")
 		return
 	}
 	tmp := m.serverState + ".tmp"
 	if err := os.WriteFile(tmp, []byte(out), 0o600); err == nil {
-		_ = os.Rename(tmp, m.serverState)
+		if renameErr := os.Rename(tmp, m.serverState); renameErr != nil {
+			log.Printf("[haproxy] warning: persist server-state failed: %v", renameErr)
+			_ = os.Remove(tmp)
+		}
 	} else {
+		log.Printf("[haproxy] warning: write server-state failed: %v", err)
 		_ = os.Remove(tmp)
 	}
 }
 
-// ForceReload sends SIGUSR2 to HAProxy master (used when external cert files change and Runtime API push fails).
+// ForceReload sends SIGUSR2 to HAProxy master and confirms a replacement worker activates.
 func (m *Manager) ForceReload() error {
+	m.applyMu.Lock()
+	defer m.applyMu.Unlock()
+
 	m.dumpServerState()
+	prevPID, _ := m.currentWorkerPID()
+
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	if m.cmd == nil || m.cmd.Process == nil {
+		m.mu.Unlock()
 		return errors.New("haproxy is not running")
 	}
 	if err := m.cmd.Process.Signal(syscall.SIGUSR2); err != nil {
+		m.mu.Unlock()
 		return err
 	}
+	m.mu.Unlock()
+
+	newPID, ok := m.waitForWorkerActivation(prevPID, 4*time.Second)
+	if !ok {
+		errMsg := fmt.Sprintf("haproxy force-reload failed: replacement worker did not activate (active worker remains PID %d)", prevPID)
+		m.setLastError(errMsg)
+		return errors.New(errMsg)
+	}
+
+	m.mu.Lock()
+	m.activeWorkerPID = newPID
 	m.reloadCount++
 	m.lastReloadAt = time.Now().UTC()
+	m.lastError = ""
+	m.mu.Unlock()
 	return nil
 }
 
@@ -435,6 +610,7 @@ func (m *Manager) Supervise(ctx context.Context) {
 		if ctx.Err() != nil {
 			return
 		}
+		m.applyMu.Lock()
 		m.mu.Lock()
 		if m.cmd == nil && m.lastHash != "" {
 			log.Printf("[haproxy] master process down; restarting with last known good config")
@@ -451,6 +627,7 @@ func (m *Manager) Supervise(ctx context.Context) {
 			backoff = 1 * time.Second
 		}
 		m.mu.Unlock()
+		m.applyMu.Unlock()
 	}
 }
 
@@ -463,11 +640,20 @@ func (m *Manager) Stop() {
 	if cmd == nil || cmd.Process == nil {
 		return
 	}
+	// Request graceful drain (SIGUSR1 soft-stop) first so active HTTP/WS requests finish cleanly.
+	_ = cmd.Process.Signal(syscall.SIGUSR1)
+	if ch != nil {
+		select {
+		case <-ch:
+			return
+		case <-time.After(7 * time.Second):
+		}
+	}
 	_ = cmd.Process.Signal(syscall.SIGTERM)
 	if ch != nil {
 		select {
 		case <-ch:
-		case <-time.After(10 * time.Second):
+		case <-time.After(3 * time.Second):
 			_ = cmd.Process.Kill()
 		}
 	}
@@ -475,6 +661,7 @@ func (m *Manager) Stop() {
 
 // RuntimeCommand executes a single command against HAProxy's admin stats socket.
 func (m *Manager) RuntimeCommand(cmd string) (string, error) {
+	const maxRuntimeResp = 8 * 1024 * 1024
 	conn, err := net.DialTimeout("unix", m.adminSock, 3*time.Second)
 	if err != nil {
 		return "", fmt.Errorf("connect admin socket %s: %w", m.adminSock, err)
@@ -489,9 +676,12 @@ func (m *Manager) RuntimeCommand(cmd string) (string, error) {
 		return "", err
 	}
 	var buf bytes.Buffer
-	_, err = io.Copy(&buf, io.LimitReader(conn, 8*1024*1024))
+	_, err = io.Copy(&buf, io.LimitReader(conn, maxRuntimeResp+1))
 	if err != nil {
 		return "", err
+	}
+	if buf.Len() > maxRuntimeResp {
+		return "", fmt.Errorf("runtime response exceeded %d bytes (truncated)", maxRuntimeResp)
 	}
 	return buf.String(), nil
 }
@@ -554,13 +744,14 @@ func (m *Manager) PushCertZeroReload(certPath, crtListPath string, pemBytes []by
 func (m *Manager) Status() StatusSnapshot {
 	m.mu.Lock()
 	snap := StatusSnapshot{
-		Running:      m.cmd != nil && m.cmd.Process != nil,
-		Version:      m.version,
-		StartedAt:    m.startedAt,
-		ReloadCount:  m.reloadCount,
-		LastReloadAt: m.lastReloadAt,
-		LastError:    m.lastError,
-		ConfigHash:   m.lastHash,
+		Running:         m.cmd != nil && m.cmd.Process != nil,
+		ActiveWorkerPID: m.activeWorkerPID,
+		Version:         m.version,
+		StartedAt:       m.startedAt,
+		ReloadCount:     m.reloadCount,
+		LastReloadAt:    m.lastReloadAt,
+		LastError:       m.lastError,
+		ConfigHash:      m.lastHash,
 	}
 	if m.cmd != nil && m.cmd.Process != nil {
 		snap.PID = m.cmd.Process.Pid
@@ -577,12 +768,17 @@ func (m *Manager) Status() StatusSnapshot {
 					k := strings.TrimSpace(parts[0])
 					v := strings.TrimSpace(parts[1])
 					switch k {
+					case "Pid":
+						if pid, pErr := strconv.Atoi(v); pErr == nil && pid > 0 {
+							snap.ActiveWorkerPID = pid
+						}
 					case "Version", "Uptime", "CurrConns", "CumConns", "Maxconn", "Nbthread", "Memmax_MB", "PoolAlloc_MB", "Idle_pct", "CurrSslConns", "CumSslConns":
 						info[k] = v
 					}
 				}
 			}
 			snap.Info = info
+			snap.Ready = snap.ReloadCount > 0 && snap.ActiveWorkerPID > 0
 		}
 	}
 

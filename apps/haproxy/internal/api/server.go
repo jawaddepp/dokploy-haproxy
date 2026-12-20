@@ -18,6 +18,7 @@ import (
 
 type StatusProvider interface {
 	HAProxyStatus() haproxy.StatusSnapshot
+	Ready() (bool, string)
 	CurrentDynamic() *config.DynamicConfig
 	CurrentTuning() config.TuningConfig
 	CurrentConfig() (string, error)
@@ -50,6 +51,7 @@ func NewServer(addr string, provider StatusProvider) *Server {
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/ping", s.handlePing)
+	mux.HandleFunc("/ready", s.handleReady)
 	mux.HandleFunc("/api/version", s.handleVersion)
 	mux.HandleFunc("/api/overview", s.handleOverview)
 	mux.HandleFunc("/api/rawdata", s.handleRawData)
@@ -93,6 +95,21 @@ func (s *Server) handlePing(w http.ResponseWriter, _ *http.Request) {
 	w.Header().Set("Content-Type", "text/plain")
 	w.WriteHeader(http.StatusOK)
 	_, _ = io.WriteString(w, "OK\n")
+}
+
+func (s *Server) handleReady(w http.ResponseWriter, _ *http.Request) {
+	ok, reason := s.provider.Ready()
+	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	if !ok {
+		w.WriteHeader(http.StatusServiceUnavailable)
+		if reason == "" {
+			reason = "not ready"
+		}
+		_, _ = io.WriteString(w, reason+"\n")
+		return
+	}
+	w.WriteHeader(http.StatusOK)
+	_, _ = io.WriteString(w, "READY\n")
 }
 
 func (s *Server) handleVersion(w http.ResponseWriter, _ *http.Request) {

@@ -100,7 +100,14 @@ export const pipeBetweenServers = async ({
 	to.stdout.resume();
 	to.stdin.on("error", () => {});
 
-	const from = await openProcessStream(source.serverId, source.command);
+	let from: ProcessStream;
+	try {
+		from = await openProcessStream(source.serverId, source.command);
+	} catch (err) {
+		to.close();
+		await to.exit.catch(() => {});
+		throw err;
+	}
 	const sourceError = collectOutput(from.stderr);
 	let bytes = 0;
 	from.stdout.on("data", (chunk: Buffer) => {
@@ -115,15 +122,21 @@ export const pipeBetweenServers = async ({
 		return code;
 	});
 
-	const [sourceCode, targetCode] = await Promise.all([from.exit, targetExit]);
-	const failures = [
-		sourceCode !== 0 &&
-			`source exited with code ${sourceCode}: ${sourceError()}`,
-		targetCode !== 0 &&
-			`target exited with code ${targetCode}: ${targetError()}`,
-	].filter(Boolean);
-	if (failures.length > 0) {
-		throw new Error(failures.join("\n"));
+	try {
+		const [sourceCode, targetCode] = await Promise.all([from.exit, targetExit]);
+		const failures = [
+			sourceCode !== 0 &&
+				`source exited with code ${sourceCode}: ${sourceError()}`,
+			targetCode !== 0 &&
+				`target exited with code ${targetCode}: ${targetError()}`,
+		].filter(Boolean);
+		if (failures.length > 0) {
+			throw new Error(failures.join("\n"));
+		}
+		return bytes;
+	} catch (err) {
+		from.close();
+		to.close();
+		throw err;
 	}
-	return bytes;
 };

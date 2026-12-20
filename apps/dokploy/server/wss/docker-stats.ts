@@ -10,8 +10,8 @@ import {
 import { quote } from "shell-quote";
 import { WebSocketServer } from "ws";
 import { canAccessDockerOverWss, isServiceContainerName } from "./authorize";
-import { hasPlanOverWss, isSignInBlockedOverWss } from "./plan";
 import { findServiceAppName } from "./container-ownership";
+import { hasPlanOverWss, isSignInBlockedOverWss } from "./plan";
 
 type AppType = "application" | "stack" | "docker-compose";
 
@@ -63,6 +63,7 @@ const findRemoteSwarmNode = async (
 export const setupDockerStatsMonitoringSocketServer = (
 	server: http.Server<typeof http.IncomingMessage, typeof http.ServerResponse>,
 ) => {
+	const activeStatsTopics = new Map<string, StatsTopic>();
 	const wssTerm = new WebSocketServer({
 		noServer: true,
 		path: "/listen-docker-stats-monitoring",
@@ -147,90 +148,161 @@ export const setupDockerStatsMonitoringSocketServer = (
 			return;
 		}
 
-		let isPolling = false;
+		subscribeStatsTopic(
+			activeStatsTopics,
+			{
+				appName,
+				appType,
+				serviceId: serviceId ?? null,
+				serviceAppName: serviceAppName ?? null,
+			},
+			ws,
+		);
+	});
+};
 
-		const intervalId = setInterval(async () => {
-			if (isPolling || ws.readyState !== ws.OPEN) {
-				return;
+interface StatsTopicKey {
+	appName: string;
+	appType: AppType;
+	serviceId: string | null;
+	serviceAppName: string | null;
+}
+
+interface StatsTopic {
+	subscribers: Set<import("ws").WebSocket>;
+	intervalId: ReturnType<typeof setInterval>;
+	isPolling: boolean;
+}
+
+const MAX_WS_BUFFERED_BYTES = 1_000_000;
+
+const subscribeStatsTopic = (
+	activeStatsTopics: Map<string, StatsTopic>,
+	meta: StatsTopicKey,
+	ws: import("ws").WebSocket,
+) => {
+	const topicKey = `${meta.appType}:${meta.appName}:${meta.serviceId ?? ""}:${meta.serviceAppName ?? ""}`;
+	let topic = activeStatsTopics.get(topicKey);
+
+	if (!topic) {
+		const newTopic: StatsTopic = {
+			subscribers: new Set(),
+			isPolling: false,
+			intervalId: setInterval(async () => {
+				if (newTopic.isPolling || newTopic.subscribers.size === 0) {
+					return;
+				}
+				let hasOpen = false;
+				for (const client of newTopic.subscribers) {
+					if (client.readyState === client.OPEN) {
+						hasOpen = true;
+						break;
+					}
+				}
+				if (!hasOpen) {
+					return;
+				}
+				newTopic.isPolling = true;
+				try {
+					let payload: string;
+					if (meta.appName === "dokploy" && !meta.serviceId) {
+						const stat = await getHostSystemStats();
+						const data = await recordAdvancedStats(stat, meta.appName);
+						payload = JSON.stringify({ data });
+					} else {
+						const filter = {
+							status: ["running"],
+							...(meta.appType === "application" && {
+								label: [`com.docker.swarm.service.name=${meta.appName}`],
+							}),
+							...(meta.appType === "stack" && {
+								label: [
+									`com.docker.swarm.task.name=${meta.appName}`,
+									...(meta.serviceAppName
+										? [`com.docker.stack.namespace=${meta.serviceAppName}`]
+										: []),
+								],
+							}),
+							...(meta.appType === "docker-compose" && {
+								name: [meta.appName],
+								...(meta.serviceAppName && {
+									label: [`com.docker.compose.project=${meta.serviceAppName}`],
+								}),
+							}),
+						};
+
+						const containers = await docker.listContainers({
+							filters: JSON.stringify(filter),
+						});
+
+						const container = containers[0];
+						if (container?.State !== "running") {
+							const remoteNode = await findRemoteSwarmNode(
+								meta.appName,
+								meta.appType,
+							);
+							const reason = remoteNode
+								? `Container running on remote node "${remoteNode}"`.slice(
+										0,
+										123,
+									)
+								: "Container not running";
+							for (const client of newTopic.subscribers) {
+								if (client.readyState === client.OPEN) {
+									client.close(4000, reason);
+								}
+							}
+							return;
+						}
+						const { stdout, stderr } = await execAsync(
+							`docker stats ${container.Id} --no-stream --format '{"BlockIO":"{{.BlockIO}}","CPUPerc":"{{.CPUPerc}}","Container":"{{.Container}}","ID":"{{.ID}}","MemPerc":"{{.MemPerc}}","MemUsage":"{{.MemUsage}}","Name":"{{.Name}}","NetIO":"{{.NetIO}}"}'`,
+						);
+						if (stderr) {
+							console.error("Docker stats error:", stderr);
+							return;
+						}
+						const stat = JSON.parse(stdout);
+						const data = await recordAdvancedStats(stat, meta.appName);
+						payload = JSON.stringify({ data });
+					}
+
+					for (const client of newTopic.subscribers) {
+						if (
+							client.readyState === client.OPEN &&
+							(client.bufferedAmount ?? 0) < MAX_WS_BUFFERED_BYTES
+						) {
+							client.send(payload);
+						}
+					}
+				} catch (error) {
+					const msg =
+						error instanceof Error ? error.message : String(error ?? "error");
+					for (const client of newTopic.subscribers) {
+						if (client.readyState === client.OPEN) {
+							client.close(4000, `Error: ${msg}`.slice(0, 123));
+						}
+					}
+				} finally {
+					newTopic.isPolling = false;
+				}
+			}, 1300),
+		};
+		activeStatsTopics.set(topicKey, newTopic);
+		topic = newTopic;
+	}
+
+	topic.subscribers.add(ws);
+	const currentTopic = topic;
+	let unsubscribed = false;
+	ws.on("close", () => {
+		if (unsubscribed) return;
+		unsubscribed = true;
+		currentTopic.subscribers.delete(ws);
+		if (currentTopic.subscribers.size === 0) {
+			clearInterval(currentTopic.intervalId);
+			if (activeStatsTopics.get(topicKey) === currentTopic) {
+				activeStatsTopics.delete(topicKey);
 			}
-			isPolling = true;
-			try {
-				// Special case: when monitoring "dokploy", get host system stats instead of container stats
-				if (appName === "dokploy" && !serviceId) {
-					const stat = await getHostSystemStats();
-
-					const data = await recordAdvancedStats(stat, appName);
-
-					ws.send(
-						JSON.stringify({
-							data,
-						}),
-					);
-					return;
-				}
-
-				const filter = {
-					status: ["running"],
-					...(appType === "application" && {
-						label: [`com.docker.swarm.service.name=${appName}`],
-					}),
-					...(appType === "stack" && {
-						label: [
-							`com.docker.swarm.task.name=${appName}`,
-							...(serviceAppName
-								? [`com.docker.stack.namespace=${serviceAppName}`]
-								: []),
-						],
-					}),
-					...(appType === "docker-compose" && {
-						name: [appName],
-						...(serviceAppName && {
-							label: [`com.docker.compose.project=${serviceAppName}`],
-						}),
-					}),
-				};
-
-				const containers = await docker.listContainers({
-					filters: JSON.stringify(filter),
-				});
-
-				const container = containers[0];
-				if (!container || container?.State !== "running") {
-					const remoteNode = await findRemoteSwarmNode(appName, appType);
-					ws.close(
-						4000,
-						remoteNode
-							? `Container running on remote node "${remoteNode}"`.slice(0, 123)
-							: "Container not running",
-					);
-					return;
-				}
-				const { stdout, stderr } = await execAsync(
-					`docker stats ${container.Id} --no-stream --format \'{"BlockIO":"{{.BlockIO}}","CPUPerc":"{{.CPUPerc}}","Container":"{{.Container}}","ID":"{{.ID}}","MemPerc":"{{.MemPerc}}","MemUsage":"{{.MemUsage}}","Name":"{{.Name}}","NetIO":"{{.NetIO}}"}\'`,
-				);
-				if (stderr) {
-					console.error("Docker stats error:", stderr);
-					return;
-				}
-				const stat = JSON.parse(stdout);
-
-				const data = await recordAdvancedStats(stat, appName);
-
-				ws.send(
-					JSON.stringify({
-						data,
-					}),
-				);
-			} catch (error) {
-				// @ts-ignore
-				ws.close(4000, `Error: ${error.message}`);
-			} finally {
-				isPolling = false;
-			}
-		}, 1300);
-
-		ws.on("close", () => {
-			clearInterval(intervalId);
-		});
+		}
 	});
 };

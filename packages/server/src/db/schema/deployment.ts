@@ -2,6 +2,7 @@ import { relations } from "drizzle-orm";
 import {
 	type AnyPgColumn,
 	boolean,
+	index,
 	pgEnum,
 	pgTable,
 	text,
@@ -73,7 +74,30 @@ export const deployments = pgTable("deployment", {
 	buildServerId: text("buildServerId").references(() => server.serverId, {
 		onDelete: "cascade",
 	}),
-});
+},
+	(t) => ({
+		appCreatedIdx: index("deployment_applicationId_createdAt_idx").on(
+			t.applicationId,
+			t.createdAt,
+		),
+		composeCreatedIdx: index("deployment_composeId_createdAt_idx").on(
+			t.composeId,
+			t.createdAt,
+		),
+		serverCreatedIdx: index("deployment_serverId_createdAt_idx").on(
+			t.serverId,
+			t.createdAt,
+		),
+		scheduleCreatedIdx: index("deployment_scheduleId_createdAt_idx").on(
+			t.scheduleId,
+			t.createdAt,
+		),
+		previewCreatedIdx: index("deployment_previewDeploymentId_createdAt_idx").on(
+			t.previewDeploymentId,
+			t.createdAt,
+		),
+	}),
+);
 
 export const deploymentsRelations = relations(deployments, ({ one }) => ({
 	application: one(applications, {

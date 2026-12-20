@@ -7,7 +7,13 @@ interface FetchHandler {
 
 export const createStartBridge = (handler: FetchHandler) => {
 	return async (req: IncomingMessage, res: ServerResponse) => {
-		const url = `http://${req.headers.host ?? "localhost"}${req.url ?? "/"}`;
+		const rawProto = req.headers["x-forwarded-proto"];
+		const firstProto = (Array.isArray(rawProto) ? rawProto[0] : rawProto)
+			?.split(",")[0]
+			?.trim()
+			.toLowerCase();
+		const scheme = firstProto === "https" ? "https" : "http";
+		const url = `${scheme}://${req.headers.host ?? "localhost"}${req.url ?? "/"}`;
 		const headers = new Headers();
 		for (const [key, value] of Object.entries(req.headers)) {
 			if (value === undefined) continue;
@@ -17,11 +23,21 @@ export const createStartBridge = (handler: FetchHandler) => {
 				headers.set(key, value);
 			}
 		}
+		const abortController = new AbortController();
+		const onClientClose = () => {
+			if (!res.writableEnded) {
+				abortController.abort();
+			}
+		};
+		req.once("close", onClientClose);
+		res.once("close", onClientClose);
+
 		const method = req.method ?? "GET";
 		const hasBody = method !== "GET" && method !== "HEAD";
 		const request = new Request(url, {
 			method,
 			headers,
+			signal: abortController.signal,
 			...(hasBody
 				? {
 						body: Readable.toWeb(req) as unknown as ReadableStream,
@@ -30,7 +46,19 @@ export const createStartBridge = (handler: FetchHandler) => {
 				: {}),
 		} as RequestInit);
 
-		const response = await handler.fetch(request);
+		let response: Response;
+		try {
+			response = await handler.fetch(request);
+		} catch (error) {
+			if (abortController.signal.aborted || res.destroyed) {
+				return;
+			}
+			throw error;
+		}
+		if (res.destroyed || res.writableEnded) {
+			void response.body?.cancel().catch(() => {});
+			return;
+		}
 
 		const outHeaders: Record<string, string | string[]> = {};
 		response.headers.forEach((value, key) => {

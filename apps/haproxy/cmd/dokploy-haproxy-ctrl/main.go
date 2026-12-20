@@ -35,26 +35,33 @@ import (
 )
 
 type controller struct {
-	mu            sync.RWMutex
-	staticPath    string
-	dynamicDir    string
-	tuningPath    string
-	luaAuthPath   string
-	sniSockPrefix string
-	accessLogPath string
-	haproxyMgr    *haproxy.Manager
-	acmeMgr       *acme.Manager
-	authSrv       *auth.Server
-	apiSrv        *api.Server
-	logSink       *accesslog.Sink
-	dockerWatch   *docker.Watcher
-	currentDyn    *config.DynamicConfig
-	currentTune   config.TuningConfig
-	warnings      []string
-	reconcileCh   chan struct{}
+	mu              sync.RWMutex
+	staticPath      string
+	dynamicDir      string
+	tuningPath      string
+	luaAuthPath     string
+	sniSockPrefix   string
+	accessLogPath   string
+	haproxyMgr      *haproxy.Manager
+	acmeMgr         *acme.Manager
+	authSrv         *auth.Server
+	apiSrv          *api.Server
+	logSink         *accesslog.Sink
+	dockerWatch     *docker.Watcher
+	dockerCancel    context.CancelFunc
+	dockerOpts      docker.Options
+	lastGoodStatic  *config.StaticConfig
+	currentDyn      *config.DynamicConfig
+	currentTune     config.TuningConfig
+	warnings        []string
+	reconcileCh     chan struct{}
+	retryTimerMu    sync.Mutex
+	retryTimer      *time.Timer
+	retryBackoff    time.Duration
 }
 
 func (c *controller) HAProxyStatus() haproxy.StatusSnapshot { return c.haproxyMgr.Status() }
+func (c *controller) Ready() (bool, string)                 { return c.haproxyMgr.Ready() }
 func (c *controller) CurrentConfig() (string, error)        { return c.haproxyMgr.ReadCurrentConfig() }
 func (c *controller) CertSummary() api.CertSummary          { return c.acmeMgr.Summary() }
 
@@ -96,6 +103,44 @@ func (c *controller) triggerReconcile() {
 	}
 }
 
+func (c *controller) scheduleRetry(ctx context.Context) {
+	c.retryTimerMu.Lock()
+	defer c.retryTimerMu.Unlock()
+	if c.retryBackoff == 0 {
+		c.retryBackoff = 3 * time.Second
+	} else if c.retryBackoff < 30*time.Second {
+		c.retryBackoff *= 2
+		if c.retryBackoff > 30*time.Second {
+			c.retryBackoff = 30 * time.Second
+		}
+	}
+	delay := c.retryBackoff
+	if c.retryTimer != nil {
+		c.retryTimer.Stop()
+	}
+	c.retryTimer = time.AfterFunc(delay, func() {
+		if ctx.Err() == nil {
+			c.triggerReconcile()
+		}
+	})
+}
+
+func (c *controller) resetRetry() {
+	c.retryTimerMu.Lock()
+	defer c.retryTimerMu.Unlock()
+	c.retryBackoff = 0
+	if c.retryTimer != nil {
+		c.retryTimer.Stop()
+		c.retryTimer = nil
+	}
+}
+
+func (c *controller) setWarnings(warnings []string) {
+	c.mu.Lock()
+	c.warnings = warnings
+	c.mu.Unlock()
+}
+
 func (c *controller) reconcile(ctx context.Context) {
 	var warnings []string
 
@@ -103,12 +148,23 @@ func (c *controller) reconcile(ctx context.Context) {
 	if err != nil {
 		log.Printf("[ctrl] static config error: %v", err)
 		warnings = append(warnings, err.Error())
-		staticCfg = &config.StaticConfig{
-			EntryPoints: map[string]*config.EntryPoint{
-				"web":       {Address: ":80"},
-				"websecure": {Address: ":443", HTTP3: &config.EntryPointHTTP3{AdvertisedPort: 443}},
-			},
+		c.mu.RLock()
+		prevStatic := c.lastGoodStatic
+		c.mu.RUnlock()
+		if prevStatic != nil {
+			staticCfg = prevStatic
+		} else {
+			staticCfg = &config.StaticConfig{
+				EntryPoints: map[string]*config.EntryPoint{
+					"web":       {Address: ":80"},
+					"websecure": {Address: ":443", HTTP3: &config.EntryPointHTTP3{AdvertisedPort: 443}},
+				},
+			}
 		}
+	} else {
+		c.mu.Lock()
+		c.lastGoodStatic = staticCfg
+		c.mu.Unlock()
 	}
 
 	// Determine effective dynamic directory
@@ -125,21 +181,35 @@ func (c *controller) reconcile(ctx context.Context) {
 		tuning = tuning.Merge(fileTuning)
 	}
 
-	// Load file-provider dynamic YAML configs (with per-file fault isolation)
+	// Load file-provider dynamic YAML configs (with per-file fault isolation & last-known-good retention)
 	fileRes := config.LoadDynamicDir(dynDir)
 	warnings = append(warnings, fileRes.Errors...)
 	merged := fileRes.Dynamic
 
-	// Discover Docker & Swarm labels when enabled
+	// Discover Docker & Swarm labels when enabled; dynamically rebuild/stop watcher when options change
 	dockerOpts := buildDockerOptions(staticCfg)
 	if dockerOpts.EnableDocker || dockerOpts.EnableSwarm {
-		if c.dockerWatch == nil {
+		if c.dockerWatch == nil || c.dockerOpts != dockerOpts {
+			if c.dockerCancel != nil {
+				c.dockerCancel()
+				c.dockerCancel = nil
+			}
+			wCtx, wCancel := context.WithCancel(ctx)
 			c.dockerWatch = docker.NewWatcher(dockerOpts)
-			go c.dockerWatch.Watch(ctx, c.triggerReconcile)
+			c.dockerCancel = wCancel
+			c.dockerOpts = dockerOpts
+			go c.dockerWatch.Watch(wCtx, c.triggerReconcile)
 		}
 		dockerDyn, dockerErrs := c.dockerWatch.Discover(ctx)
 		warnings = append(warnings, dockerErrs...)
 		config.MergeDynamic(merged, dockerDyn, "docker")
+	} else if c.dockerWatch != nil {
+		if c.dockerCancel != nil {
+			c.dockerCancel()
+			c.dockerCancel = nil
+		}
+		c.dockerWatch = nil
+		c.dockerOpts = docker.Options{}
 	}
 
 	// Update access log output file & dynamically ignore its path in filesystem watchers
@@ -191,27 +261,37 @@ func (c *controller) reconcile(ctx context.Context) {
 	if err != nil {
 		log.Printf("[ctrl] compile error: %v", err)
 		warnings = append(warnings, "compile: "+err.Error())
-		c.setMeta(merged, tuning, warnings)
+		c.setWarnings(warnings)
 		return
 	}
 	warnings = append(warnings, compiled.Warnings...)
-	c.setMeta(merged, tuning, warnings)
 
 	reloaded, applyErr := c.haproxyMgr.Apply(compiled.Config, compiled.Hash, compiled.Maps)
 	if applyErr != nil {
 		log.Printf("[ctrl] HAProxy apply failed (keeping last-known-good config): %v", applyErr)
+		warnings = append(warnings, "apply: "+applyErr.Error())
+		c.setWarnings(warnings)
+		c.scheduleRetry(ctx)
 		return
 	}
+	c.setMeta(merged, tuning, warnings)
 	if reloaded {
+		c.resetRetry()
 		log.Printf("[ctrl] HAProxy reloaded (routers=%d mapHosts=%d backends=%d tcp=%d lua=%v hash=%s)",
 			compiled.RouterCount, compiled.MapHostCount, compiled.BackendCount, compiled.TCPCount, compiled.UsesLua, compiled.Hash[:12])
 	} else if certsChanged {
-		// Config hash didn't change, but crt-list changed (e.g., user uploaded/deleted a custom cert or removed acme cert).
+		// Config hash didn't change, but crt-list or PEM contents changed (e.g., cert renewal/upload/delete).
 		if err := c.haproxyMgr.ForceReload(); err != nil {
 			log.Printf("[ctrl] HAProxy cert reload error: %v", err)
+			warnings = append(warnings, "cert reload: "+err.Error())
+			c.setWarnings(warnings)
+			c.scheduleRetry(ctx)
 		} else {
+			c.resetRetry()
 			log.Printf("[ctrl] HAProxy hitless-reloaded for updated certificates")
 		}
+	} else if len(warnings) == 0 {
+		c.resetRetry()
 	}
 }
 
@@ -337,8 +417,8 @@ func main() {
 	flag.Parse()
 
 	if *healthcheck {
-		client := &http.Client{Timeout: 2 * time.Second}
-		resp, err := client.Get("http://127.0.0.1:9402/ping")
+		client := &http.Client{Timeout: 3 * time.Second}
+		resp, err := client.Get("http://127.0.0.1:9402/ready")
 		if err != nil || resp.StatusCode != http.StatusOK {
 			os.Exit(1)
 		}
@@ -380,6 +460,8 @@ func main() {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
+	sinkCtx, sinkCancel := context.WithCancel(context.Background())
+	defer sinkCancel()
 
 	// Per-boot random token stored strictly in a 0600 root-only file read by Lua before HAProxy drops privileges.
 	// Keeps secrets completely out of HAProxy's environment and haproxy.cfg.
@@ -427,7 +509,7 @@ func main() {
 	if err := ctrl.apiSrv.Start(); err != nil {
 		log.Fatalf("[ctrl] api server start failed: %v", err)
 	}
-	if err := logSink.Start(ctx); err != nil {
+	if err := logSink.Start(sinkCtx); err != nil {
 		log.Fatalf("[ctrl] access log sink start failed: %v", err)
 	}
 
@@ -506,12 +588,16 @@ func main() {
 			ctrl.triggerReconcile()
 		case syscall.SIGINT, syscall.SIGTERM:
 			log.Printf("[ctrl] received %v — shutting down gracefully", sig)
+			// 1. Stop new reconciles, watchers, and ACME tasks first.
 			cancel()
+			// 2. Drain and stop HAProxy while authSrv, apiSrv, and logSink stay alive for in-flight requests.
+			hapMgr.Stop()
+			// 3. Flush access logs and gracefully stop internal control-plane HTTP servers.
+			sinkCancel()
 			shutCtx, shutCancel := context.WithTimeout(context.Background(), 5*time.Second)
 			_ = authSrv.Shutdown(shutCtx)
 			_ = ctrl.apiSrv.Shutdown(shutCtx)
 			shutCancel()
-			hapMgr.Stop()
 			return
 		}
 	}

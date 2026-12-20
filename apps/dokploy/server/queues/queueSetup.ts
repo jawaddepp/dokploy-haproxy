@@ -88,12 +88,8 @@ export const getJobsByComposeId = async (composeId: string) => {
 	return jobs.filter((job) => (job.data as any)?.composeId === composeId);
 };
 
-if (!IS_CLOUD) {
-	process.on("SIGTERM", () => {
-		myQueue.close();
-		process.exit(0);
-	});
-}
+// Graceful shutdown is coordinated centrally by apps/dokploy/server/server.ts
+// so active jobs drain cleanly before closing HTTP listeners and the DB pool.
 
 export const cleanQueuesByApplication = async (applicationId: string) => {
 	const removed = myQueue.removeWaiting(

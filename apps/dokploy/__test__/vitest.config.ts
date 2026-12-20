@@ -23,7 +23,7 @@ export default defineConfig({
 		isolate: false,
 		// The first test of a file pays for importing @dokploy/server after resetModules.
 		testTimeout: 20_000,
-		setupFiles: [path.resolve(__dirname, "setup.ts")],
+		setupFiles: [path.resolve(import.meta.dirname, "setup.ts")],
 	},
 	define: {
 		"process.env": {
@@ -36,13 +36,13 @@ export default defineConfig({
 	},
 	plugins: [
 		tsconfigPaths({
-			projects: [path.resolve(__dirname, "../tsconfig.json")],
+			projects: [path.resolve(import.meta.dirname, "../tsconfig.json")],
 		}),
 	],
 	resolve: {
 		alias: {
 			"@dokploy/server": path.resolve(
-				__dirname,
+				import.meta.dirname,
 				"../../../packages/server/src",
 			),
 		},

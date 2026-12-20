@@ -4,7 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import WebSocket from "ws";
 
 const mockSpawn = vi.hoisted(() => vi.fn());
-vi.mock("node-pty", () => ({ spawn: mockSpawn }));
+vi.mock("@/server/wss/bun-pty", () => ({ spawnPty: mockSpawn }));
 const mockFindServer = vi.hoisted(() => vi.fn());
 const mockSshClient = vi.hoisted(() => vi.fn());
 vi.mock("ssh2", () => ({ Client: mockSshClient }));
@@ -32,7 +32,13 @@ let base: string;
 
 beforeEach(async () => {
 	vi.clearAllMocks();
-	mockSpawn.mockReturnValue({ onData: vi.fn(), kill: vi.fn(), write: vi.fn() });
+	mockSpawn.mockReturnValue({
+		onData: vi.fn(),
+		onExit: vi.fn(),
+		kill: vi.fn(),
+		write: vi.fn(),
+		resize: vi.fn(),
+	});
 	server = http.createServer();
 	setupDockerContainerLogsWebSocketServer(server);
 	await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));

@@ -382,6 +382,44 @@ const main = async () => {
 		);
 		await startDeploymentWorker();
 	}
+
+	let shuttingDown = false;
+	const gracefulShutdown = async (signal: string) => {
+		if (shuttingDown) return;
+		shuttingDown = true;
+		console.log(`Received ${signal} — draining Dokploy server cleanly...`);
+		const forceExit = setTimeout(() => {
+			console.error("Graceful shutdown timed out; forcing exit");
+			process.exit(1);
+		}, 20_000);
+		forceExit.unref?.();
+
+		await new Promise<void>((resolve) => {
+			server.close(() => resolve());
+		}).catch(() => {});
+
+		if (!IS_CLOUD) {
+			try {
+				const { myQueue } = await import("@/server/queues/queueSetup");
+				await myQueue.close();
+			} catch (error) {
+				console.error("Error draining deployment queue:", error);
+			}
+		}
+
+		try {
+			const { closeDb } = await import("@dokploy/server/db");
+			await closeDb(5);
+		} catch (error) {
+			console.error("Error closing PostgreSQL pool:", error);
+		}
+
+		clearTimeout(forceExit);
+		process.exit(0);
+	};
+
+	process.once("SIGTERM", () => void gracefulShutdown("SIGTERM"));
+	process.once("SIGINT", () => void gracefulShutdown("SIGINT"));
 };
 
 main().catch((error) => {

@@ -9,6 +9,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"time"
 
 	"gopkg.in/yaml.v3"
 )
@@ -197,7 +198,22 @@ func LoadDynamicDir(dir string) *LoadResult {
 		raw, fi, readErr := readRegularFileBounded(cleanPath, maxConfigFileBytes)
 		if readErr != nil {
 			res.Errors = append(res.Errors, fmt.Sprintf("read %s: %v", f, readErr))
+			if hit && !cached.empty {
+				res.Files = append(res.Files, f)
+				docCopy := cached.doc
+				MergeDynamic(res.Dynamic, &docCopy, "file")
+			}
 			continue
+		}
+		if len(strings.TrimSpace(string(raw))) == 0 {
+			// Guard against non-atomic truncate-then-write: if this file previously held valid routes,
+			// wait briefly and re-read once before treating it as intentionally empty.
+			if hit && !cached.empty {
+				time.Sleep(50 * time.Millisecond)
+				if retryRaw, retryFi, retryErr := readRegularFileBounded(cleanPath, maxConfigFileBytes); retryErr == nil && len(strings.TrimSpace(string(retryRaw))) > 0 {
+					raw, fi = retryRaw, retryFi
+				}
+			}
 		}
 		if len(strings.TrimSpace(string(raw))) == 0 {
 			dynamicCacheMu.Lock()
@@ -212,13 +228,21 @@ func LoadDynamicDir(dir string) *LoadResult {
 		var doc DynamicConfig
 		if parseErr := yaml.Unmarshal(raw, &doc); parseErr != nil {
 			res.Errors = append(res.Errors, fmt.Sprintf("parse %s: %v", f, parseErr))
+			// Retain last-known-good routes for this file so a malformed/partial write never drops live traffic to 404.
+			if hit && !cached.empty {
+				res.Files = append(res.Files, f)
+				docCopy := cached.doc
+				MergeDynamic(res.Dynamic, &docCopy, "file")
+			}
 			continue
 		}
 		dynamicCacheMu.Lock()
-		dynamicCache[cleanPath] = cachedDynamicFile{
-			size:        fi.Size(),
-			modTimeNano: fi.ModTime().UnixNano(),
-			doc:         doc,
+		if len(dynamicCache) < 4096 || hit {
+			dynamicCache[cleanPath] = cachedDynamicFile{
+				size:        fi.Size(),
+				modTimeNano: fi.ModTime().UnixNano(),
+				doc:         doc,
+			}
 		}
 		dynamicCacheMu.Unlock()
 		res.Files = append(res.Files, f)
@@ -226,13 +250,9 @@ func LoadDynamicDir(dir string) *LoadResult {
 	}
 
 	dynamicCacheMu.Lock()
-	if len(dynamicCache) > 2048 {
-		dynamicCache = make(map[string]cachedDynamicFile, len(seenPaths))
-	} else {
-		for k := range dynamicCache {
-			if _, ok := seenPaths[k]; !ok {
-				delete(dynamicCache, k)
-			}
+	for k := range dynamicCache {
+		if _, ok := seenPaths[k]; !ok {
+			delete(dynamicCache, k)
 		}
 	}
 	dynamicCacheMu.Unlock()

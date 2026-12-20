@@ -12,12 +12,15 @@ import (
 )
 
 type stubProvider struct {
-	dyn *config.DynamicConfig
+	dyn         *config.DynamicConfig
+	ready       bool
+	readyReason string
 }
 
 func (s *stubProvider) HAProxyStatus() haproxy.StatusSnapshot {
-	return haproxy.StatusSnapshot{Running: true, Version: "3.5.1"}
+	return haproxy.StatusSnapshot{Running: true, Ready: s.ready, Version: "3.5.1"}
 }
+func (s *stubProvider) Ready() (bool, string)                 { return s.ready, s.readyReason }
 func (s *stubProvider) CurrentDynamic() *config.DynamicConfig { return s.dyn }
 func (s *stubProvider) CurrentTuning() config.TuningConfig    { return config.DefaultTuning() }
 func (s *stubProvider) CurrentConfig() (string, error)        { return "global\n", nil }
@@ -61,5 +64,24 @@ func TestAPIRedactsBasicAuthPasswordHashes(t *testing.T) {
 	// Ensure original in-memory BasicAuth config was NOT mutated by redaction
 	if dyn.HTTP.Middlewares["admin-auth@file"].BasicAuth.Users[0] != "alice:"+secretHash {
 		t.Fatalf("redaction mutated original BasicAuth users slice")
+	}
+}
+
+func TestReadyEndpointReflectsProxyReadiness(t *testing.T) {
+	unreadySrv := NewServer("127.0.0.1:0", &stubProvider{ready: false, readyReason: "haproxy not running"})
+	rec := httptest.NewRecorder()
+	unreadySrv.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/ready", nil))
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("expected 503 when not ready, got %d", rec.Code)
+	}
+	if !strings.Contains(rec.Body.String(), "haproxy not running") {
+		t.Fatalf("expected failure reason in body, got %q", rec.Body.String())
+	}
+
+	readySrv := NewServer("127.0.0.1:0", &stubProvider{ready: true})
+	rec2 := httptest.NewRecorder()
+	readySrv.Handler().ServeHTTP(rec2, httptest.NewRequest(http.MethodGet, "/ready", nil))
+	if rec2.Code != http.StatusOK {
+		t.Fatalf("expected 200 when ready, got %d", rec2.Code)
 	}
 }

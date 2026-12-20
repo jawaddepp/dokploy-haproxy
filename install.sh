@@ -290,8 +290,8 @@ main() {
     check_port_conflict 80
     check_port_conflict 443
 
-    PRIVATE_IP="$(detect_private_ip)"
-    PUBLIC_IP="$(detect_public_ip)"
+    PRIVATE_IP="${PRIVATE_IP:-$(detect_private_ip)}"
+    PUBLIC_IP="${PUBLIC_IP:-$(detect_public_ip)}"
     ADVERTISE_ADDR="${ADVERTISE_ADDR:-${PRIVATE_IP:-${PUBLIC_IP}}}"
     if ! is_valid_advertise_addr "$ADVERTISE_ADDR"; then
         fail "Could not detect a valid advertise address ('${ADVERTISE_ADDR}'). Re-run with ADVERTISE_ADDR=<your-server-ip>."
@@ -519,7 +519,7 @@ EOF
         ok "dokploy-postgres service already running."
     fi
 
-    # 6. Deploy HAProxy 3.4 LTS standalone reverse proxy (ports 80/443/443udp)
+    # 6. Deploy HAProxy 3.5 standalone reverse proxy (ports 80/443/443udp)
     if docker service inspect dokploy-traefik >/dev/null 2>&1; then
         log "Removing legacy dokploy-traefik Swarm service..."
         docker service rm dokploy-traefik >/dev/null 2>&1 || true
@@ -529,7 +529,10 @@ EOF
         log "Removing legacy dokploy-traefik container..."
         docker rm -f dokploy-traefik >/dev/null 2>&1 || true
     fi
+    EXTRA_PROXY_NETS=""
     if docker ps -a --format '{{.Names}}' | grep -qx 'dokploy-haproxy'; then
+        # Preserve any additional user project networks attached to the standalone proxy before recreating it.
+        EXTRA_PROXY_NETS="$(docker inspect --format '{{range $k, $v := .NetworkSettings.Networks}}{{if ne $k "dokploy-network"}}{{$k}} {{end}}{{end}}' dokploy-haproxy 2>/dev/null || true)"
         log "Recreating dokploy-haproxy container with ${HAPROXY_IMAGE_FULL}..."
         docker rm -f dokploy-haproxy >/dev/null 2>&1 || true
     fi
@@ -552,6 +555,13 @@ EOF
         -v "${AUTH_SECRET_FILE}:/etc/dokploy/.better_auth_secret:ro" \
         -v /var/run/docker.sock:/var/run/docker.sock \
         "$HAPROXY_IMAGE_FULL" >/dev/null
+
+    if [ -n "$EXTRA_PROXY_NETS" ]; then
+        for net_name in $EXTRA_PROXY_NETS; do
+            log "Re-attaching preserved network '${net_name}' to dokploy-haproxy..."
+            docker network connect "$net_name" dokploy-haproxy >/dev/null 2>&1 || warn "Could not re-attach network '${net_name}'."
+        done
+    fi
 
     # 7. Deploy Dokploy panel (internal only — NO public port 3000 exposed!)
     if docker service inspect dokploy >/dev/null 2>&1; then
@@ -586,23 +596,30 @@ EOF
         --env DOKPLOY_ENTRY_ALLOW_WEBHOOKS="${ALLOW_WEBHOOKS}" \
         "$DOKPLOY_IMAGE" >/dev/null
 
-    # 8. Wait for Dokploy + HAProxy end-to-end readiness
+    # 8. Wait for Dokploy + HAProxy end-to-end readiness (bounded timeouts)
     log "Waiting for Dokploy + HAProxy to initialize database and come online..."
+    URL_HOST="$PUBLIC_IP"
+    case "$URL_HOST" in
+        *:*) URL_HOST="[${URL_HOST}]" ;;
+    esac
     ready=0
     i=0
     while [ "$i" -lt 45 ]; do
+        # Verify both HAProxy worker readiness and end-to-end panel entry redirect.
         # Pass magic URL via curl stdin config (-K -) so MAGIC_PATH never appears in /proc/<pid>/cmdline.
-        code="$(printf 'url = "http://127.0.0.1/%s"\n' "$MAGIC_PATH" | curl -s -o /dev/null -w '%{http_code}' -H "Host: ${PUBLIC_IP}" -K - 2>/dev/null || true)"
-        code="${code:-000}"
-        if [ "$code" = "302" ]; then
-            ready=1
-            break
+        if docker exec dokploy-haproxy dokploy-haproxy-ctrl --healthcheck >/dev/null 2>&1; then
+            code="$(printf 'url = "http://127.0.0.1/%s"\n' "$MAGIC_PATH" | curl -s --connect-timeout 3 --max-time 5 -o /dev/null -w '%{http_code}' -H "Host: ${URL_HOST}" -K - 2>/dev/null || true)"
+            code="${code:-000}"
+            if [ "$code" = "302" ]; then
+                ready=1
+                break
+            fi
         fi
         i=$((i + 1))
         sleep 2
     done
 
-    root_code="$(curl -s -o /dev/null -w '%{http_code}' -H "Host: ${PUBLIC_IP}" "http://127.0.0.1/" 2>/dev/null || true)"
+    root_code="$(curl -s --connect-timeout 3 --max-time 5 -o /dev/null -w '%{http_code}' -H "Host: ${URL_HOST}" "http://127.0.0.1/" 2>/dev/null || true)"
     root_code="${root_code:-000}"
 
     printf '\n'
@@ -618,7 +635,7 @@ EOF
     if [ "$root_code" = "000" ]; then
         root_status="SILENT-DROP (0 bytes — server looks completely offline to scanners)"
     fi
-    printf '  Fixed Secret Login URL : \033[1;32mhttp://%s/%s\033[0m\n' "$PUBLIC_IP" "$MAGIC_PATH"
+    printf '  Fixed Secret Login URL : \033[1;32mhttp://%s/%s\033[0m\n' "$URL_HOST" "$MAGIC_PATH"
     printf '  Unauthorized Traffic   : %s\n' "$root_status"
     printf '  Port 3000 Exposure     : CLOSED (internal dokploy-network only)\n'
     printf '  TLS Unknown SNI (:443) : STRICT-SNI REJECT (0 certs exposed)\n'

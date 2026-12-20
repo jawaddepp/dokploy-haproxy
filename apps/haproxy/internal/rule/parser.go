@@ -400,6 +400,10 @@ func ExtractHosts(ruleStr string) []string {
 		if n == nil {
 			return
 		}
+		if n.Kind == NodeNot {
+			// Never derive positive hostnames / ACME certificates from negated `!Host(...)` clauses.
+			return
+		}
 		if n.Kind == NodeMatcher {
 			name := strings.ToLower(n.Name)
 			if name == "host" || name == "hostsni" {

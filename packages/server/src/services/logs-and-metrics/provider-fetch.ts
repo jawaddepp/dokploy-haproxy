@@ -1,7 +1,7 @@
 import { type LookupAddress, lookup } from "node:dns";
 import { BlockList, isIP, type LookupFunction } from "node:net";
 import { IS_CLOUD } from "@dokploy/server/constants";
-import { Agent } from "undici";
+import { Agent, fetch as undiciFetch } from "undici";
 
 export const PROVIDER_REQUEST_TIMEOUT_MS = 15_000;
 
@@ -93,11 +93,19 @@ export const guardedFetch: typeof fetch = async (input, init) => {
 	assertNotBlockedEndpoint(
 		input instanceof Request ? input.url : String(input),
 	);
+	// Respect Vitest/test mocks on globalThis.fetch; use matching undici fetch + Agent in production
+	// so Node 26's bundled Undici 8 and packaged Undici 6 never clash on dispatcher internals.
+	const isMockedGlobalFetch =
+		typeof (globalThis.fetch as unknown as { mock?: unknown })?.mock ===
+		"object";
+	const transport = isMockedGlobalFetch
+		? globalThis.fetch
+		: (undiciFetch as unknown as typeof fetch);
 	try {
-		return await fetch(input, {
+		return await transport(input, {
 			...init,
 			redirect: "error",
-			// @ts-expect-error Node's fetch accepts an undici dispatcher, but lib.dom's RequestInit doesn't declare it.
+			// @ts-expect-error undici fetch accepts an undici dispatcher, but lib.dom's RequestInit doesn't declare it.
 			dispatcher: guardedAgent,
 		});
 	} catch (error) {
@@ -108,8 +116,13 @@ export const guardedFetch: typeof fetch = async (input, init) => {
 	}
 };
 
-export const providerFetch = (url: string, init: RequestInit = {}) =>
-	guardedFetch(url, {
+export const providerFetch = (url: string, init: RequestInit = {}) => {
+	const timeoutSignal = AbortSignal.timeout(PROVIDER_REQUEST_TIMEOUT_MS);
+	const signal = init.signal
+		? AbortSignal.any([init.signal, timeoutSignal])
+		: timeoutSignal;
+	return guardedFetch(url, {
 		...init,
-		signal: AbortSignal.timeout(PROVIDER_REQUEST_TIMEOUT_MS),
+		signal,
 	});
+};

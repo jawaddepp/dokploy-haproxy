@@ -104,7 +104,7 @@ export const createStaticHandler = (distDir: string) => {
 			return true;
 		}
 
-		if (bunHandle && fileSize <= 8 * 1024 * 1024) {
+		if (bunHandle && fileSize <= 256 * 1024) {
 			const bytes = new Uint8Array(await bunHandle.arrayBuffer());
 			res.end(bytes);
 			return true;

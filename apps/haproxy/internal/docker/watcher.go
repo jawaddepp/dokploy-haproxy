@@ -26,17 +26,21 @@ var (
 )
 
 type Watcher struct {
-	mu               sync.Mutex
-	socketPath       string
-	defaultNetwork   string
-	exposedByDefault bool
-	enableDocker     bool
-	enableSwarm      bool
-	defaultRule      string
-	lastInternalNets map[string]bool
-	hasInternalNets  bool
-	client           *http.Client
-	streamClient     *http.Client
+	mu                sync.Mutex
+	socketPath        string
+	defaultNetwork    string
+	exposedByDefault  bool
+	enableDocker      bool
+	enableSwarm       bool
+	defaultRule       string
+	lastInternalNets  map[string]bool
+	hasInternalNets   bool
+	lastDockerDyn     *config.DynamicConfig
+	hasDockerSnapshot bool
+	lastSwarmDyn      *config.DynamicConfig
+	hasSwarmSnapshot  bool
+	client            *http.Client
+	streamClient      *http.Client
 }
 
 type Options struct {
@@ -46,6 +50,17 @@ type Options struct {
 	EnableDocker     bool
 	EnableSwarm      bool
 	DefaultRule      string
+}
+
+func (w *Watcher) Options() Options {
+	return Options{
+		SocketPath:       w.socketPath,
+		DefaultNetwork:   w.defaultNetwork,
+		ExposedByDefault: w.exposedByDefault,
+		EnableDocker:     w.enableDocker,
+		EnableSwarm:      w.enableSwarm,
+		DefaultRule:      w.defaultRule,
+	}
 }
 
 func NewWatcher(opts Options) *Watcher {
@@ -199,7 +214,7 @@ func (w *Watcher) streamEvents(ctx context.Context, endpoint string, onChange fu
 		relevant := strings.HasPrefix(evt.Action, "health_status")
 		if !relevant {
 			switch evt.Action {
-			case "start", "stop", "die", "destroy", "pause", "unpause",
+			case "create", "start", "stop", "die", "destroy", "pause", "unpause",
 				"update", "remove", "connect", "disconnect":
 				relevant = true
 			}
@@ -247,7 +262,13 @@ func (w *Watcher) Discover(ctx context.Context) (*config.DynamicConfig, []string
 		containers, err := w.listContainers(ctx)
 		if err != nil {
 			errs = append(errs, fmt.Sprintf("docker list containers: %v", err))
+			w.mu.Lock()
+			if w.hasDockerSnapshot && w.lastDockerDyn != nil {
+				config.MergeDynamic(out, w.lastDockerDyn, "docker")
+			}
+			w.mu.Unlock()
 		} else {
+			dockerDoc := config.NewDynamicConfig()
 			proxyNets := detectProxyNetworks(containers, w.defaultNetwork)
 			sort.Slice(containers, func(i, j int) bool { return containers[i].ID < containers[j].ID })
 			for _, c := range containers {
@@ -269,15 +290,30 @@ func (w *Watcher) Discover(ctx context.Context) (*config.DynamicConfig, []string
 				defaultPort := pickDefaultPort(c.Ports)
 				name := cleanContainerName(c.Names, c.ID)
 				doc := ParseLabels(name, ip, defaultPort, c.Labels, "docker", w.defaultRule)
-				config.MergeDynamic(out, doc, "docker")
+				config.MergeDynamic(dockerDoc, doc, "docker")
 			}
+			w.mu.Lock()
+			w.lastDockerDyn = dockerDoc
+			w.hasDockerSnapshot = true
+			w.mu.Unlock()
+			config.MergeDynamic(out, dockerDoc, "docker")
 		}
 	}
 
 discoverSwarm:
 	if w.enableSwarm {
 		services, err := w.listSwarmServices(ctx)
-		if err == nil {
+		if err != nil {
+			if !strings.Contains(err.Error(), "status 503") {
+				errs = append(errs, fmt.Sprintf("docker list swarm services: %v", err))
+			}
+			w.mu.Lock()
+			if w.hasSwarmSnapshot && w.lastSwarmDyn != nil {
+				config.MergeDynamic(out, w.lastSwarmDyn, "swarm")
+			}
+			w.mu.Unlock()
+		} else {
+			swarmDoc := config.NewDynamicConfig()
 			sort.Slice(services, func(i, j int) bool { return services[i].ID < services[j].ID })
 			for _, svc := range services {
 				if !isEnabled(svc.Spec.Labels, w.exposedByDefault) {
@@ -289,8 +325,13 @@ discoverSwarm:
 					continue
 				}
 				doc := ParseLabels(host, host, 80, svc.Spec.Labels, "swarm", w.defaultRule)
-				config.MergeDynamic(out, doc, "swarm")
+				config.MergeDynamic(swarmDoc, doc, "swarm")
 			}
+			w.mu.Lock()
+			w.lastSwarmDyn = swarmDoc
+			w.hasSwarmSnapshot = true
+			w.mu.Unlock()
+			config.MergeDynamic(out, swarmDoc, "swarm")
 		}
 	}
 

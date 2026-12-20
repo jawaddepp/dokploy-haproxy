@@ -70,13 +70,19 @@ type ServiceURL struct {
 }
 
 type Sink struct {
-	mu       sync.Mutex
-	listen   string
-	filePath string
-	file     *os.File
-	writer   *bufio.Writer
-	conn     *net.UDPConn
-	counter  atomic.Uint64
+	mu           sync.Mutex
+	listen       string
+	filePath     string
+	file         *os.File
+	writer       *bufio.Writer
+	conn         *net.UDPConn
+	counter      atomic.Uint64
+	droppedCount atomic.Int64
+	writeErrors  atomic.Int64
+}
+
+func (s *Sink) Stats() (dropped, writeErrors int64) {
+	return s.droppedCount.Load(), s.writeErrors.Load()
 }
 
 func NewSink(listenAddr string) *Sink {
@@ -163,6 +169,7 @@ func (s *Sink) Start(ctx context.Context) error {
 				s.mu.Lock()
 				if s.writer != nil {
 					if flushErr := s.writer.Flush(); flushErr != nil && s.file != nil {
+						s.writeErrors.Add(1)
 						s.writer.Reset(s.file)
 					}
 				}
@@ -198,10 +205,14 @@ func (s *Sink) Start(ctx context.Context) error {
 			s.mu.Lock()
 			if s.writer != nil {
 				if _, wErr := s.writer.Write(encoded); wErr != nil {
+					s.writeErrors.Add(1)
+					s.droppedCount.Add(1)
 					if s.file != nil {
 						s.writer.Reset(s.file)
 					}
 				} else if bErr := s.writer.WriteByte('\n'); bErr != nil && s.file != nil {
+					s.writeErrors.Add(1)
+					s.droppedCount.Add(1)
 					s.writer.Reset(s.file)
 				}
 			}

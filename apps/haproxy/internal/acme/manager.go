@@ -87,20 +87,21 @@ type CertPusher interface {
 }
 
 type Manager struct {
-	mu            sync.Mutex
-	storeMu       sync.Mutex
-	certsDir      string
-	crtListPath   string
-	defaultCert   string
-	httpProvider  challenge.Provider
-	pusher        CertPusher
-	lastCrtHash   string
-	writtenHashes map[string]string // certPath -> sha256(combined PEM) to avoid redundant disk writes
-	summary       api.CertSummary
-	desired       map[string]desiredCert // key: resolver + "|" + main
-	resolvers     map[string]*config.ACMEConfig
-	backoff       map[string]backoffState
-	notifyCh      chan struct{}
+	mu             sync.Mutex
+	storeMu        sync.Mutex
+	certsDir       string
+	crtListPath    string
+	defaultCert    string
+	httpProvider   challenge.Provider
+	pusher         CertPusher
+	lastCrtHash    string
+	writtenHashes  map[string]string           // certPath -> sha256(combined PEM) to avoid redundant disk writes
+	lastGoodStores map[string]traefikAcmeStore // storePath -> last valid parsed acme.json snapshot
+	summary        api.CertSummary
+	desired        map[string]desiredCert // key: resolver + "|" + main
+	resolvers      map[string]*config.ACMEConfig
+	backoff        map[string]backoffState
+	notifyCh       chan struct{}
 }
 
 type desiredCert struct {
@@ -129,16 +130,17 @@ func NewManager(opts Options) *Manager {
 		opts.CrtListPath = "/var/lib/dokploy-haproxy/crt-list.txt"
 	}
 	return &Manager{
-		certsDir:      opts.CertsDir,
-		crtListPath:   opts.CrtListPath,
-		defaultCert:   filepath.Join(opts.CertsDir, "default.pem"),
-		httpProvider:  opts.HTTPProvider,
-		pusher:        opts.Pusher,
-		writtenHashes: make(map[string]string),
-		desired:       make(map[string]desiredCert),
-		resolvers:     make(map[string]*config.ACMEConfig),
-		backoff:       make(map[string]backoffState),
-		notifyCh:      make(chan struct{}, 1),
+		certsDir:       opts.CertsDir,
+		crtListPath:    opts.CrtListPath,
+		defaultCert:    filepath.Join(opts.CertsDir, "default.pem"),
+		httpProvider:   opts.HTTPProvider,
+		pusher:         opts.Pusher,
+		writtenHashes:  make(map[string]string),
+		lastGoodStores: make(map[string]traefikAcmeStore),
+		desired:        make(map[string]desiredCert),
+		resolvers:      make(map[string]*config.ACMEConfig),
+		backoff:        make(map[string]backoffState),
+		notifyCh:       make(chan struct{}, 1),
 	}
 }
 
@@ -193,6 +195,15 @@ func (m *Manager) SyncStaticAndCustom(static *config.StaticConfig, dynamic *conf
 	activeCertFiles := map[string]bool{filepath.Base(m.defaultCert): true}
 	customCount := 0
 	acmeCount := 0
+	anyPemChanged := false
+	storeDegraded := false
+	var syncErrMsgs []string
+	type updatedCert struct {
+		path     string
+		pemBytes []byte
+		sniNames []string
+	}
+	var updatedCerts []updatedCert
 
 	// 0. Optional tls.stores.default.defaultCertificate override
 	if dynamic != nil && dynamic.TLS != nil && dynamic.TLS.Stores != nil {
@@ -208,7 +219,10 @@ func (m *Manager) SyncStaticAndCustom(static *config.StaticConfig, dynamic *conf
 						combined := combinePEM(certPEM, keyPEM)
 						sum := sha256.Sum256(combined)
 						outPath := filepath.Join(m.certsDir, "default-store-"+hex.EncodeToString(sum[:8])+".pem")
-						if m.writeCertIfChangedLocked(outPath, combined) == nil {
+						if wrote, wErr := m.writeCertIfChangedLocked(outPath, combined); wErr == nil {
+							if wrote {
+								anyPemChanged = true
+							}
 							activeCertFiles[filepath.Base(outPath)] = true
 							defaultEntry = outPath
 						}
@@ -240,8 +254,13 @@ func (m *Manager) SyncStaticAndCustom(static *config.StaticConfig, dynamic *conf
 			names := filterValidSNINames(extractCertDNSNames(certPEM))
 			sum := sha256.Sum256(combined)
 			outPath := filepath.Join(m.certsDir, "custom-"+hex.EncodeToString(sum[:8])+".pem")
-			if err := m.writeCertIfChangedLocked(outPath, combined); err != nil {
+			wrote, err := m.writeCertIfChangedLocked(outPath, combined)
+			if err != nil {
 				continue
+			}
+			if wrote {
+				anyPemChanged = true
+				updatedCerts = append(updatedCerts, updatedCert{path: outPath, pemBytes: combined, sniNames: names})
 			}
 			activeCertFiles[filepath.Base(outPath)] = true
 			line := outPath
@@ -276,10 +295,21 @@ func (m *Manager) SyncStaticAndCustom(static *config.StaticConfig, dynamic *conf
 
 	for _, storePath := range sortedStorages {
 		m.storeMu.Lock()
-		store, err := loadAcmeStore(storePath)
+		store, err := loadAcmeStoreStrict(storePath)
 		m.storeMu.Unlock()
 		if err != nil {
-			continue
+			// Retain previous valid store snapshot on transient read/JSON parse error so live customer TLS certs are NEVER evicted.
+			storeDegraded = true
+			msg := fmt.Sprintf("unreadable acme store %s (retaining previous certificates): %v", storePath, err)
+			log.Printf("[acme] %s", msg)
+			syncErrMsgs = append(syncErrMsgs, msg)
+			prev, hasPrev := m.lastGoodStores[storePath]
+			if !hasPrev {
+				continue
+			}
+			store = prev
+		} else {
+			m.lastGoodStores[storePath] = store
 		}
 		resNames := make([]string, 0, len(store))
 		for rn := range store {
@@ -311,8 +341,13 @@ func (m *Manager) SyncStaticAndCustom(static *config.StaticConfig, dynamic *conf
 					continue
 				}
 				outPath := m.acmeCertFilePath(rn, sc.Domain.Main)
-				if err := m.writeCertIfChangedLocked(outPath, combined); err != nil {
+				wrote, err := m.writeCertIfChangedLocked(outPath, combined)
+				if err != nil {
 					continue
+				}
+				if wrote {
+					anyPemChanged = true
+					updatedCerts = append(updatedCerts, updatedCert{path: outPath, pemBytes: combined, sniNames: names})
 				}
 				activeCertFiles[filepath.Base(outPath)] = true
 				dynamicEntries = append(dynamicEntries, outPath+" "+strings.Join(names, " "))
@@ -327,21 +362,23 @@ func (m *Manager) SyncStaticAndCustom(static *config.StaticConfig, dynamic *conf
 		}
 	}
 
-	// Remove stale PEM files left behind by deleted/replaced certificates
-	if entries, err := os.ReadDir(m.certsDir); err == nil {
-		for _, e := range entries {
-			name := e.Name()
-			if !e.IsDir() && strings.HasSuffix(name, ".pem") && !activeCertFiles[name] {
-				full := filepath.Join(m.certsDir, name)
-				_ = os.Remove(full)
-				delete(m.writtenHashes, full)
+	// Remove stale PEM files left behind by deleted/replaced certificates ONLY when all ACME stores loaded cleanly.
+	if !storeDegraded {
+		if entries, err := os.ReadDir(m.certsDir); err == nil {
+			for _, e := range entries {
+				name := e.Name()
+				if !e.IsDir() && strings.HasSuffix(name, ".pem") && !activeCertFiles[name] {
+					full := filepath.Join(m.certsDir, name)
+					_ = os.Remove(full)
+					delete(m.writtenHashes, full)
+				}
 			}
 		}
-	}
-	// Also prune writtenHashes entries for files removed externally
-	for p := range m.writtenHashes {
-		if !activeCertFiles[filepath.Base(p)] {
-			delete(m.writtenHashes, p)
+		// Also prune writtenHashes entries for files removed externally
+		for p := range m.writtenHashes {
+			if !activeCertFiles[filepath.Base(p)] {
+				delete(m.writtenHashes, p)
+			}
 		}
 	}
 
@@ -374,17 +411,38 @@ func (m *Manager) SyncStaticAndCustom(static *config.StaticConfig, dynamic *conf
 	m.summary.ACME = acmeCount
 	m.summary.Total = customCount + acmeCount
 	m.summary.Domains = activeDomains
+	if len(syncErrMsgs) > 0 {
+		m.summary.LastError = strings.Join(syncErrMsgs, "; ")
+	}
 
 	crtContent := strings.Join(crtLines, "\n") + "\n"
 	sum := sha256.Sum256([]byte(crtContent))
 	hash := hex.EncodeToString(sum[:])
 
-	changed := hash != m.lastCrtHash
-	if changed {
+	crtListChanged := hash != m.lastCrtHash
+	if crtListChanged {
 		if err := writeFileAtomic(m.crtListPath, []byte(crtContent), 0o644); err != nil {
 			return false, fmt.Errorf("write crt-list: %w", err)
 		}
 		m.lastCrtHash = hash
+	}
+
+	// If existing cert file content rotated under the same filename (e.g. renewal serial 101 -> 202)
+	// while crt-list.txt remained textually identical, push live updates via Runtime API first
+	// and request a HAProxy reload whenever runtime push is unavailable or fails.
+	needsReload := crtListChanged
+	if anyPemChanged && !crtListChanged {
+		if m.pusher == nil || len(updatedCerts) == 0 {
+			needsReload = true
+		} else {
+			for _, uc := range updatedCerts {
+				if pushErr := m.pusher.PushCertZeroReload(uc.path, m.crtListPath, uc.pemBytes, uc.sniNames); pushErr != nil {
+					log.Printf("[acme] runtime cert update for %s failed (%v); requesting hitless reload", uc.path, pushErr)
+					needsReload = true
+					break
+				}
+			}
+		}
 	}
 
 	// Wake background ACME loop to issue any missing certs
@@ -393,7 +451,10 @@ func (m *Manager) SyncStaticAndCustom(static *config.StaticConfig, dynamic *conf
 	default:
 	}
 
-	return changed, nil
+	if len(syncErrMsgs) > 0 {
+		return needsReload, errors.New(strings.Join(syncErrMsgs, "; "))
+	}
+	return needsReload, nil
 }
 
 // RunLoop asynchronously issues missing certificates and renews expiring certificates (<30d left).
@@ -426,19 +487,19 @@ func (m *Manager) RunLoop(ctx context.Context) {
 	}
 }
 
-func (m *Manager) writeCertIfChangedLocked(outPath string, combined []byte) error {
+func (m *Manager) writeCertIfChangedLocked(outPath string, combined []byte) (bool, error) {
 	sum := sha256.Sum256(combined)
 	digest := hex.EncodeToString(sum[:])
 	if prev, ok := m.writtenHashes[outPath]; ok && prev == digest {
 		if _, err := os.Stat(outPath); err == nil {
-			return nil
+			return false, nil
 		}
 	}
 	if err := writeFileAtomic(outPath, combined, 0o600); err != nil {
-		return err
+		return false, err
 	}
 	m.writtenHashes[outPath] = digest
-	return nil
+	return true, nil
 }
 
 func (m *Manager) reconcileACME(ctx context.Context) {
@@ -457,19 +518,20 @@ func (m *Manager) reconcileACME(ctx context.Context) {
 	sort.Slice(desiredCopy, func(i, j int) bool { return desiredCopy[i].main < desiredCopy[j].main })
 
 	// Load each unique acme.json storage file ONCE per reconcile pass (eliminates O(N^2) disk reads).
-	storeCache := make(map[string]traefikAcmeStore)
-	loadCachedStore := func(path string) traefikAcmeStore {
-		if st, ok := storeCache[path]; ok {
-			return st
+	type storeCacheEntry struct {
+		store traefikAcmeStore
+		err   error
+	}
+	storeCache := make(map[string]storeCacheEntry)
+	loadCachedStore := func(path string) (traefikAcmeStore, error) {
+		if entry, ok := storeCache[path]; ok {
+			return entry.store, entry.err
 		}
 		m.storeMu.Lock()
-		st, err := loadAcmeStore(path)
+		st, err := loadAcmeStoreStrict(path)
 		m.storeMu.Unlock()
-		if err != nil {
-			st = make(traefikAcmeStore)
-		}
-		storeCache[path] = st
-		return st
+		storeCache[path] = storeCacheEntry{store: st, err: err}
+		return st, err
 	}
 
 	for _, dc := range desiredCopy {
@@ -487,7 +549,11 @@ func (m *Manager) reconcileACME(ctx context.Context) {
 			continue
 		}
 
-		store := loadCachedStore(acmeCfg.Storage)
+		store, storeErr := loadCachedStore(acmeCfg.Storage)
+		if storeErr != nil {
+			log.Printf("[acme] skipping issuance for %s: unreadable acme store %s: %v", dc.main, acmeCfg.Storage, storeErr)
+			continue
+		}
 		if !needsIssuanceOrRenewal(store[dc.resolver], dc.main, dc.sans) {
 			continue
 		}
@@ -507,10 +573,10 @@ func (m *Manager) reconcileACME(ctx context.Context) {
 
 func (m *Manager) obtainAndInstallCert(ctx context.Context, resolverName string, acmeCfg *config.ACMEConfig, mainDomain string, sans []string) error {
 	m.storeMu.Lock()
-	store, err := loadAcmeStore(acmeCfg.Storage)
+	store, err := loadAcmeStoreStrict(acmeCfg.Storage)
 	m.storeMu.Unlock()
 	if err != nil {
-		store = make(traefikAcmeStore)
+		return fmt.Errorf("load acme store %s: %w", acmeCfg.Storage, err)
 	}
 	rs := store[resolverName]
 	if rs == nil {
@@ -570,6 +636,9 @@ func (m *Manager) obtainAndInstallCert(ctx context.Context, resolverName string,
 			return fmt.Errorf("set dns01 provider: %w", err)
 		}
 	} else if m.httpProvider != nil {
+		if acmeCfg.TLSChallenge != nil && acmeCfg.HTTPChallenge == nil {
+			log.Printf("[acme] warning: tlsChallenge on resolver %q is not supported; falling back to HTTP-01", resolverName)
+		}
 		if err := client.Challenge.SetHTTP01Provider(m.httpProvider); err != nil {
 			return fmt.Errorf("set http01 provider: %w", err)
 		}
@@ -598,9 +667,9 @@ func (m *Manager) obtainAndInstallCert(ctx context.Context, resolverName string,
 		rs.Account.Registration = reg
 		m.storeMu.Lock()
 		_ = withAcmeStoreLock(acmeCfg.Storage, func() error {
-			latestStore, loadErr := loadAcmeStore(acmeCfg.Storage)
+			latestStore, loadErr := loadAcmeStoreStrict(acmeCfg.Storage)
 			if loadErr != nil {
-				latestStore = store
+				return fmt.Errorf("refusing to overwrite unreadable acme store: %w", loadErr)
 			}
 			latestRS := latestStore[resolverName]
 			if latestRS == nil {
@@ -632,9 +701,9 @@ func (m *Manager) obtainAndInstallCert(ctx context.Context, resolverName string,
 	}
 	m.storeMu.Lock()
 	saveErr := withAcmeStoreLock(acmeCfg.Storage, func() error {
-		latestStore, loadErr := loadAcmeStore(acmeCfg.Storage)
+		latestStore, loadErr := loadAcmeStoreStrict(acmeCfg.Storage)
 		if loadErr != nil {
-			latestStore = store
+			return fmt.Errorf("refusing to overwrite unreadable acme store: %w", loadErr)
 		}
 		latestRS := latestStore[resolverName]
 		if latestRS == nil {
@@ -656,25 +725,29 @@ func (m *Manager) obtainAndInstallCert(ctx context.Context, resolverName string,
 	combined := combinePEM(res.Certificate, res.PrivateKey)
 	outPath := m.acmeCertFilePath(resolverName, mainDomain)
 	m.mu.Lock()
-	writeErr := m.writeCertIfChangedLocked(outPath, combined)
+	_, writeErr := m.writeCertIfChangedLocked(outPath, combined)
 	m.mu.Unlock()
 	if writeErr != nil {
 		return fmt.Errorf("write pem %s: %w", outPath, writeErr)
 	}
 
 	sniNames := filterValidSNINames(collectStoredDomainNames(stored.Domain, res.Certificate))
-	m.appendCrtListEntry(outPath, sniNames)
+	if err := m.appendCrtListEntry(outPath, sniNames); err != nil {
+		return fmt.Errorf("update crt-list: %w", err)
+	}
 
 	if m.pusher != nil {
 		if pushErr := m.pusher.PushCertZeroReload(outPath, m.crtListPath, combined, sniNames); pushErr != nil {
 			log.Printf("[acme] runtime socket push failed (%v); falling back to hitless reload", pushErr)
-			_ = m.pusher.ForceReload()
+			if reloadErr := m.pusher.ForceReload(); reloadErr != nil {
+				return fmt.Errorf("push cert failed (%v) and fallback reload failed: %w", pushErr, reloadErr)
+			}
 		}
 	}
 	return nil
 }
 
-func (m *Manager) appendCrtListEntry(certPath string, sniNames []string) {
+func (m *Manager) appendCrtListEntry(certPath string, sniNames []string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	raw, _ := os.ReadFile(m.crtListPath)
@@ -705,7 +778,9 @@ func (m *Manager) appendCrtListEntry(certPath string, sniNames []string) {
 		sort.Strings(lines[1:])
 	}
 	content := strings.Join(lines, "\n") + "\n"
-	_ = writeFileAtomic(m.crtListPath, []byte(content), 0o644)
+	if err := writeFileAtomic(m.crtListPath, []byte(content), 0o644); err != nil {
+		return err
+	}
 	sum := sha256.Sum256([]byte(content))
 	m.lastCrtHash = hex.EncodeToString(sum[:])
 
@@ -724,6 +799,7 @@ func (m *Manager) appendCrtListEntry(certPath string, sniNames []string) {
 		m.summary.ACME++
 	}
 	m.summary.Total = m.summary.Custom + m.summary.ACME
+	return nil
 }
 
 func (m *Manager) acmeCertFilePath(resolver, mainDomain string) string {
@@ -876,15 +952,26 @@ func collectDesiredCerts(static *config.StaticConfig, dynamic *config.DynamicCon
 		if resolver == "" || main == "" || !compiler.ValidateSNIName(main) {
 			return
 		}
-		var normSANs []string
-		for _, s := range sans {
-			ns := compiler.NormalizeHostASCII(s)
-			if ns != "" && compiler.ValidateSNIName(ns) {
-				normSANs = append(normSANs, ns)
+		key := resolver + "|" + main
+		seen := make(map[string]bool)
+		var mergedSANs []string
+		if existing, ok := out[key]; ok {
+			for _, s := range existing.sans {
+				if !seen[s] {
+					seen[s] = true
+					mergedSANs = append(mergedSANs, s)
+				}
 			}
 		}
-		key := resolver + "|" + main
-		out[key] = desiredCert{resolver: resolver, main: main, sans: normSANs}
+		for _, s := range sans {
+			ns := compiler.NormalizeHostASCII(s)
+			if ns != "" && ns != main && compiler.ValidateSNIName(ns) && !seen[ns] {
+				seen[ns] = true
+				mergedSANs = append(mergedSANs, ns)
+			}
+		}
+		sort.Strings(mergedSANs)
+		out[key] = desiredCert{resolver: resolver, main: main, sans: mergedSANs}
 	}
 
 	// Default certResolver & static domains configured at entrypoint level (e.g. entryPoints.websecure.http.tls)
@@ -913,7 +1000,13 @@ func collectDesiredCerts(static *config.StaticConfig, dynamic *config.DynamicCon
 	}
 
 	if dynamic.HTTP != nil {
-		for _, r := range dynamic.HTTP.Routers {
+		routerNames := make([]string, 0, len(dynamic.HTTP.Routers))
+		for name := range dynamic.HTTP.Routers {
+			routerNames = append(routerNames, name)
+		}
+		sort.Strings(routerNames)
+		for _, rName := range routerNames {
+			r := dynamic.HTTP.Routers[rName]
 			if r == nil {
 				continue
 			}
@@ -1063,6 +1156,13 @@ func needsIssuanceOrRenewal(rs *traefikResolverStore, mainDomain string, sans []
 		}
 		certPEM, err := base64.StdEncoding.DecodeString(sc.Certificate)
 		if err != nil {
+			return true
+		}
+		keyPEM, err := base64.StdEncoding.DecodeString(sc.Key)
+		if err != nil {
+			return true
+		}
+		if _, err := tls.X509KeyPair(certPEM, keyPEM); err != nil {
 			return true
 		}
 		block, _ := pem.Decode(certPEM)
@@ -1216,9 +1316,14 @@ func buildDNSProvider(name string) (challenge.Provider, error) {
 	}
 }
 
-func loadAcmeStore(path string) (traefikAcmeStore, error) {
+// loadAcmeStoreStrict distinguishes a missing file (valid initial bootstrap: empty store, nil error)
+// from I/O or JSON parse failures (non-nil error so callers NEVER evict live certs or overwrite acme.json).
+func loadAcmeStoreStrict(path string) (traefikAcmeStore, error) {
 	raw, err := os.ReadFile(path)
 	if err != nil {
+		if os.IsNotExist(err) {
+			return make(traefikAcmeStore), nil
+		}
 		return nil, err
 	}
 	if len(strings.TrimSpace(string(raw))) == 0 {
@@ -1232,6 +1337,10 @@ func loadAcmeStore(path string) (traefikAcmeStore, error) {
 		store = make(traefikAcmeStore)
 	}
 	return store, nil
+}
+
+func loadAcmeStore(path string) (traefikAcmeStore, error) {
+	return loadAcmeStoreStrict(path)
 }
 
 func saveAcmeStore(path string, store traefikAcmeStore) error {

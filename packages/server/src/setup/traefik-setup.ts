@@ -67,18 +67,11 @@ export const initializeStandaloneTraefik = (options: TraefikOptions = {}) =>
 
 const runQueued = (serverId: string | undefined, task: () => Promise<void>) => {
 	const key = serverId ?? "local";
-	const run = (recreateQueue.get(key) ?? Promise.resolve()).then(task);
-	// So a hung Docker call can't block later recreates without leaking a 5m timer.
-	let timer: ReturnType<typeof setTimeout> | undefined;
-	const timeout = new Promise<void>((resolve) => {
-		timer = setTimeout(resolve, 5 * 60_000);
-		timer.unref();
-	});
-	const settled = Promise.race([run.catch(() => {}), timeout])
-		.finally(() => {
-			if (timer) clearTimeout(timer);
-		})
-		.then(() => {});
+	// Strictly serialize per-server proxy mutations until the prior operation actually settles
+	// so two Docker recreates/restores can never overlap and remove each other's containers.
+	const prev = recreateQueue.get(key) ?? Promise.resolve();
+	const run = prev.then(task);
+	const settled = run.catch(() => {});
 	recreateQueue.set(key, settled);
 	void settled.then(() => {
 		if (recreateQueue.get(key) === settled) {
@@ -272,12 +265,14 @@ const restoreBackupTraefikUnlocked = async (serverId?: string) => {
 		return;
 	}
 	let currentInfo = await inspect(PROXY_CONTAINER_NAME);
-	if (
+	const currentUnhealthyState =
 		currentInfo &&
-		backupInfo &&
 		(currentInfo.State.Status === "created" ||
-			(nextInfo !== null && !currentInfo.State.Running))
-	) {
+			currentInfo.State.Status === "exited" ||
+			currentInfo.State.Status === "dead" ||
+			currentInfo.State.Restarting ||
+			(nextInfo !== null && !currentInfo.State.Running));
+	if (currentInfo && backupInfo && currentUnhealthyState) {
 		await docker.getContainer(currentInfo.Id).remove({ force: true });
 		currentInfo = null;
 	}

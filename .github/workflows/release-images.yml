@@ -13,6 +13,10 @@ permissions:
   contents: read
   packages: write
 
+concurrency:
+  group: release-images-${{ github.ref }}
+  cancel-in-progress: false
+
 env:
   REGISTRY: ghcr.io
   PROXY_IMAGE: ghcr.io/jawaddepp/dokploy-haproxy/proxy
@@ -49,6 +53,7 @@ jobs:
           push: true
           tags: |
             ${{ env.PROXY_IMAGE }}:${{ env.HAPROXY_VERSION }}
+            ${{ env.PROXY_IMAGE }}:sha-${{ github.sha }}
             ${{ env.PROXY_IMAGE }}:latest
           cache-from: type=gha,scope=proxy
           cache-to: type=gha,mode=max,scope=proxy
@@ -77,7 +82,9 @@ jobs:
           file: ./Dockerfile
           platforms: linux/amd64
           push: true
-          tags: ${{ env.PANEL_IMAGE }}:latest-amd64
+          tags: |
+            ${{ env.PANEL_IMAGE }}:sha-${{ github.sha }}-amd64
+            ${{ env.PANEL_IMAGE }}:latest-amd64
           cache-from: type=gha,scope=panel-amd64
           cache-to: type=gha,mode=max,scope=panel-amd64
 
@@ -105,7 +112,9 @@ jobs:
           file: ./Dockerfile
           platforms: linux/arm64
           push: true
-          tags: ${{ env.PANEL_IMAGE }}:latest-arm64
+          tags: |
+            ${{ env.PANEL_IMAGE }}:sha-${{ github.sha }}-arm64
+            ${{ env.PANEL_IMAGE }}:latest-arm64
           cache-from: type=gha,scope=panel-arm64
           cache-to: type=gha,mode=max,scope=panel-arm64
 
@@ -130,9 +139,14 @@ jobs:
       - name: Create and push multi-arch manifests
         run: |
           VERSION=$(node -p "require('./apps/dokploy/package.json').version")
+          SHA_AMD64="${PANEL_IMAGE}:sha-${GITHUB_SHA}-amd64"
+          SHA_ARM64="${PANEL_IMAGE}:sha-${GITHUB_SHA}-arm64"
           docker buildx imagetools create -t "${PANEL_IMAGE}:latest" \
-            "${PANEL_IMAGE}:latest-amd64" \
-            "${PANEL_IMAGE}:latest-arm64"
+            "${SHA_AMD64}" \
+            "${SHA_ARM64}"
+          docker buildx imagetools create -t "${PANEL_IMAGE}:sha-${GITHUB_SHA}" \
+            "${SHA_AMD64}" \
+            "${SHA_ARM64}"
           docker buildx imagetools create -t "${PANEL_IMAGE}:${VERSION}" \
-            "${PANEL_IMAGE}:latest-amd64" \
-            "${PANEL_IMAGE}:latest-arm64"
+            "${SHA_AMD64}" \
+            "${SHA_ARM64}"

@@ -830,10 +830,13 @@ func compileHTTPBackend(
 	resolvedMWs := expandMiddlewares(mwNames, rt.Provider, dynamic, res)
 
 	hasRedirectScheme := false
+	hasRedirectToHTTPS := false
 	for _, mw := range resolvedMWs {
 		if mw.mw.RedirectScheme != nil {
 			hasRedirectScheme = true
-			break
+			if strings.EqualFold(strings.TrimSpace(mw.mw.RedirectScheme.Scheme), "https") {
+				hasRedirectToHTTPS = true
+			}
 		}
 	}
 
@@ -975,8 +978,9 @@ func compileHTTPBackend(
 		sb.WriteString("\n")
 		return nil
 	}
-	// On plaintext entrypoints without trusted proxies, a redirectScheme-to-https router never reaches servers.
-	if !epIsHTTPS && hasRedirectScheme && (ep == nil || ep.ForwardedHeaders == nil || (!ep.ForwardedHeaders.Insecure && len(ep.ForwardedHeaders.TrustedIPs) == 0)) {
+	// On plaintext entrypoints without trusted proxies, an unconditional redirectScheme-to-https router never reaches servers.
+	// Retain servers when redirecting to http (since plaintext requests fall through directly to the backend).
+	if !epIsHTTPS && hasRedirectToHTTPS && (ep == nil || ep.ForwardedHeaders == nil || (!ep.ForwardedHeaders.Insecure && len(ep.ForwardedHeaders.TrustedIPs) == 0)) {
 		sb.WriteString("\n")
 		return nil
 	}
@@ -986,17 +990,65 @@ func compileHTTPBackend(
 	if svc.LoadBalancer != nil {
 		servers = collectLBServers(svc.LoadBalancer)
 	} else if svc.Weighted != nil {
+		type weightedChild struct {
+			weight  int
+			servers []backendServer
+		}
+		var children []weightedChild
+		lcmReplicas := 1
+		gcd := func(a, b int) int {
+			for b != 0 {
+				a, b = b, a%b
+			}
+			return a
+		}
 		for _, ws := range svc.Weighted.Services {
 			_, targetSvc, ok := config.ResolveRef(dynamic.HTTP.Services, ws.Name, svc.Provider)
 			if !ok || targetSvc.LoadBalancer == nil {
 				continue
 			}
-			w := ws.Weight
-			if w <= 0 {
-				w = 1
+			childSrvs := collectLBServers(targetSvc.LoadBalancer)
+			if len(childSrvs) == 0 {
+				continue
 			}
-			for _, srv := range collectLBServers(targetSvc.LoadBalancer) {
-				srv.weight = w
+			w := ws.Weight
+			if w < 0 {
+				w = 0
+			}
+			children = append(children, weightedChild{weight: w, servers: childSrvs})
+			n := len(childSrvs)
+			if lcmReplicas < 10000 {
+				lcmReplicas = (lcmReplicas / gcd(lcmReplicas, n)) * n
+			}
+		}
+		// Distribute child service weights proportionally across replicas, scaled into HAProxy's [0..256] weight range.
+		maxRaw := 0
+		for _, ch := range children {
+			if ch.weight <= 0 {
+				continue
+			}
+			perSrv := ch.weight * (lcmReplicas / len(ch.servers))
+			if perSrv > maxRaw {
+				maxRaw = perSrv
+			}
+		}
+		for _, ch := range children {
+			perSrv := 0
+			if ch.weight > 0 {
+				perSrv = ch.weight * (lcmReplicas / len(ch.servers))
+				if maxRaw > 256 {
+					perSrv = (perSrv * 256) / maxRaw
+				}
+				if perSrv < 1 {
+					perSrv = 1
+				}
+				if perSrv > 256 {
+					perSrv = 256
+				}
+			}
+			for _, srv := range ch.servers {
+				srv.weight = perSrv
+				srv.hasWeight = true
 				servers = append(servers, srv)
 			}
 		}
@@ -1007,10 +1059,38 @@ func compileHTTPBackend(
 		return nil
 	}
 
-	// PassHostHeader=false rewrites Host header to target server host
+	// PassHostHeader=false rewrites Host header to each target server's authority.
+	// When multiple distinct server authorities exist, select the target server deterministically via
+	// round-robin before rewriting Host and pin it via use-server so every backend receives its own Host.
+	var passHostUseServers []string
 	if svc.LoadBalancer != nil && svc.LoadBalancer.PassHostHeader != nil && !*svc.LoadBalancer.PassHostHeader {
-		if hostTok, err := EscapeLogFormatToken(servers[0].hostHeader); err == nil && hostTok != "" {
-			fmt.Fprintf(sb, "    http-request set-header Host %s\n", hostTok)
+		distinctHosts := false
+		for i := 1; i < len(servers); i++ {
+			if servers[i].hostHeader != servers[0].hostHeader {
+				distinctHosts = true
+				break
+			}
+		}
+		if !distinctHosts || len(servers) == 1 {
+			if hostTok, err := EscapeLogFormatToken(servers[0].hostHeader); err == nil && hostTok != "" {
+				fmt.Fprintf(sb, "    http-request set-header Host %s\n", hostTok)
+			}
+		} else {
+			n := len(servers)
+			rrVar := "proc.rr_" + beID
+			fmt.Fprintf(sb, "    http-request set-var(txn.rr) var(%s),add(1),mod(%d)\n", rrVar, n)
+			fmt.Fprintf(sb, "    http-request set-var(%s) var(txn.rr)\n", rrVar)
+			// Fallback Host in case the selected server is down and HAProxy falls back to balance.
+			if hostTok, err := EscapeLogFormatToken(servers[0].hostHeader); err == nil && hostTok != "" {
+				fmt.Fprintf(sb, "    http-request set-header Host %s\n", hostTok)
+			}
+			for i, srv := range servers {
+				srvName := fmt.Sprintf("s%d", i)
+				if hostTok, err := EscapeLogFormatToken(srv.hostHeader); err == nil && hostTok != "" {
+					fmt.Fprintf(sb, "    http-request set-header Host %s if { var(txn.rr) -m int eq %d } { srv_is_up(%s) }\n", hostTok, i, srvName)
+					passHostUseServers = append(passHostUseServers, fmt.Sprintf("    use-server %s if { var(txn.rr) -m int eq %d } { srv_is_up(%s) }\n", srvName, i, srvName))
+				}
+			}
 		}
 	}
 
@@ -1046,10 +1126,14 @@ func compileHTTPBackend(
 	// Health check
 	hasHealthCheck := false
 	hcInter := "10s"
+	hcPort := 0
 	if svc.LoadBalancer != nil && svc.LoadBalancer.HealthCheck != nil && svc.LoadBalancer.HealthCheck.Path != "" {
 		hc := svc.LoadBalancer.HealthCheck
 		if pathTok, pathErr := EscapeToken(strings.TrimSpace(hc.Path)); pathErr == nil && pathTok != "" {
 			hasHealthCheck = true
+			if hc.Port > 0 && hc.Port <= 65535 {
+				hcPort = hc.Port
+			}
 			method := "GET"
 			if ValidateHTTPMethod(hc.Method) {
 				method = strings.ToUpper(strings.TrimSpace(hc.Method))
@@ -1063,6 +1147,21 @@ func compileHTTPBackend(
 			if tok, err := EscapeToken(hostHdr); err == nil && tok != "" {
 				checkCmd += " hdr Host " + tok
 			}
+			if len(hc.Headers) > 0 {
+				hkNames := make([]string, 0, len(hc.Headers))
+				for k := range hc.Headers {
+					hkNames = append(hkNames, k)
+				}
+				sort.Strings(hkNames)
+				for _, k := range hkNames {
+					if strings.EqualFold(k, "Host") || !ValidateHeaderName(k) {
+						continue
+					}
+					if vTok, vErr := EscapeToken(hc.Headers[k]); vErr == nil && vTok != "" {
+						checkCmd += " hdr " + k + " " + vTok
+					}
+				}
+			}
 			sb.WriteString(checkCmd + "\n")
 			sb.WriteString("    http-check expect status 200-399\n")
 			if hc.Interval != "" {
@@ -1072,6 +1171,10 @@ func compileHTTPBackend(
 				fmt.Fprintf(sb, "    timeout check %s\n", SanitizeDuration(hc.Timeout, "5s"))
 			}
 		}
+	}
+
+	for _, usLine := range passHostUseServers {
+		sb.WriteString(usLine)
 	}
 
 	insecureBackendTLS := static.ServersTransport != nil && static.ServersTransport.InsecureSkipVerify
@@ -1110,7 +1213,7 @@ func compileHTTPBackend(
 		if srv.scheme == "h2c" || (svc.HAProxy != nil && strings.EqualFold(svc.HAProxy.Proto, "h2")) {
 			line += " proto h2"
 		}
-		if srv.weight > 0 {
+		if srv.weight > 0 || srv.hasWeight {
 			line += fmt.Sprintf(" weight %d", srv.weight)
 		}
 		if svc.HAProxy != nil && svc.HAProxy.MaxConn > 0 {
@@ -1121,6 +1224,9 @@ func compileHTTPBackend(
 		}
 		if hasHealthCheck {
 			line += fmt.Sprintf(" check inter %s", hcInter)
+			if hcPort > 0 {
+				line += fmt.Sprintf(" port %d", hcPort)
+			}
 		}
 		sb.WriteString(line + "\n")
 	}
@@ -1136,7 +1242,7 @@ type resolvedMiddleware struct {
 
 func expandMiddlewares(names []string, defaultProvider string, dynamic *config.DynamicConfig, res *CompileResult) []resolvedMiddleware {
 	var out []resolvedMiddleware
-	visited := make(map[string]bool)
+	inStack := make(map[string]bool)
 
 	var expand func(list []string, prov string)
 	expand = func(list []string, prov string) {
@@ -1146,12 +1252,14 @@ func expandMiddlewares(names []string, defaultProvider string, dynamic *config.D
 				res.Warnings = append(res.Warnings, fmt.Sprintf("middleware %q not found", ref))
 				continue
 			}
-			if visited[key] {
-				continue
-			}
-			visited[key] = true
 			if mw.Chain != nil && len(mw.Chain.Middlewares) > 0 {
+				if inStack[key] {
+					res.Warnings = append(res.Warnings, fmt.Sprintf("middleware chain cycle detected at %q", key))
+					continue
+				}
+				inStack[key] = true
 				expand(mw.Chain.Middlewares, mw.Provider)
+				delete(inStack, key)
 				continue
 			}
 			out = append(out, resolvedMiddleware{name: key, mw: mw})
@@ -2075,6 +2183,7 @@ type backendServer struct {
 	port       int
 	hostHeader string
 	weight     int
+	hasWeight  bool
 }
 
 func collectLBServers(lb *config.HTTPLoadBalancer) []backendServer {

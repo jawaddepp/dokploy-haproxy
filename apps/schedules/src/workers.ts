@@ -3,6 +3,15 @@ import { logger } from "./logger.js";
 import type { QueueJob } from "./schema.js";
 import { runJobs } from "./utils.js";
 
+const parsedConcurrency = Number.parseInt(
+	process.env.SCHEDULES_CONCURRENCY ?? "",
+	10,
+);
+const workerConcurrency =
+	Number.isFinite(parsedConcurrency) && parsedConcurrency > 0
+		? parsedConcurrency
+		: 10;
+
 export const firstWorker = new Worker(
 	"backupQueue",
 	async (job: Job<QueueJob>) => {
@@ -10,7 +19,7 @@ export const firstWorker = new Worker(
 		await runJobs(job.data);
 	},
 	{
-		concurrency: 100,
+		concurrency: workerConcurrency,
 		connection: {
 			url: process.env.REDIS_URL!,
 		},
@@ -23,7 +32,7 @@ export const secondWorker = new Worker(
 		await runJobs(job.data);
 	},
 	{
-		concurrency: 100,
+		concurrency: workerConcurrency,
 		connection: {
 			url: process.env.REDIS_URL!,
 		},
@@ -37,7 +46,7 @@ export const thirdWorker = new Worker(
 		await runJobs(job.data);
 	},
 	{
-		concurrency: 100,
+		concurrency: workerConcurrency,
 		connection: {
 			url: process.env.REDIS_URL!,
 		},

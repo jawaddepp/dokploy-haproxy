@@ -6,7 +6,7 @@ This fork replaces Traefik with **HAProxy 3.5.1** (`epoll` + `splice` + `PCRE2-J
 
 - **Data plane (100% pure C HAProxy 3.5.1):**
   - Handles all HTTP/1.1, HTTP/2, HTTP/3 (QUIC), WebSockets, SSE, gRPC (`h2c`), and L4 TCP/SNI passthrough traffic natively.
-  - **Enabled by default for maximum raw HAProxy speed:** **O(1) hash-map routing (`map_str`)** for all pure `Host()` / `Host() && PathPrefix('/')` routes (constant ~10ns lookup whether hosting 1 or 1,000+ projects), zero per-request `set-var` or Lua overhead on normal traffic, TCP Fast Open (`tfo`), stateless `libslz` Gzip compression with `maxcompcpuusage 85` CPU protection (zero per-connection RAM; preserves pre-compressed Brotli `.br` from Next.js/Nginx), `http-reuse safe` backend keep-alive connection pooling, `option splice-auto` zero-copy kernel splicing, `option tcp-smart-accept` / `option tcp-smart-connect` / `option tcpka`, 100k TLS session resumption cache, `maxconn 20000`, and `hard-stop-after 30s` (prevents worker memory drift across rapid multi-project deployments).
+  - **Enabled by default for maximum raw HAProxy speed:** **O(1) hash-map routing (`map_str`)** for all pure `Host()` / `Host() && PathPrefix('/')` routes, zero per-request `set-var` or Lua overhead on normal traffic, TCP Fast Open (`tfo`), stateless `libslz` Gzip compression with `maxcompcpuusage 85` CPU protection (zero per-connection RAM; preserves pre-compressed Brotli `.br` from Next.js/Nginx), `http-reuse safe` backend keep-alive connection pooling, `option splice-auto` zero-copy kernel splicing, `option tcp-smart-accept` / `option tcp-smart-connect` / `option tcpka`, 100k TLS session resumption cache, `maxconn 20000`, and `hard-stop-after 5m` (allows active WebSocket/streaming connections to drain cleanly across reloads).
   - **Hardened by default for security:** worker privilege drop (`user haproxy` / `group haproxy` + `chroot auto`), TLS 1.2/1.3 AEAD-only ciphers (`no-tls-tickets`), default security headers (`X-Content-Type-Options: nosniff`, `Referrer-Policy: strict-origin-when-cross-origin`), `Proxy` header stripping (HTTPoxy protection), Slowloris/FIN timeouts, and verified backend TLS when `serversTransport.insecureSkipVerify` is false.
 - **Control plane (`dokploy-haproxy-ctrl`, statically compiled Go binary):**
   - Watches `/etc/traefik/traefik.yml`, `/etc/dokploy/traefik/dynamic/*.yml` (recursively with per-file fault isolation), and `/var/run/docker.sock` (Docker Compose containers, scaled multi-replica services, unhealthy container filtering, and Swarm services; supports `traefik.*` and native `haproxy.*` labels).
@@ -19,7 +19,7 @@ This fork replaces Traefik with **HAProxy 3.5.1** (`epoll` + `splice` + `PCRE2-J
 ## Quick Build & Multi-Server Setup
 
 ```bash
-# 1. Build the lightweight dokploy-haproxy image (~82.6 MB)
+# 1. Build the lightweight dokploy-haproxy image (~89 MB)
 bash scripts/build-haproxy.sh
 
 # 2. For multi-server (remote VPS) deployments, push to your registry and set on Dokploy:

@@ -85,8 +85,11 @@ export interface InMemoryQueueOptions {
 
 export class InMemoryQueue {
 	private partitions = new Map<string, Partition>();
+	private drainingPartitions = new Set<string>();
+	private pendingDrains = new Set<string>();
+	private activeDoneWaiters: Array<() => void> = [];
 	private processor: Processor | null = null;
-	private running = false;
+	private state: "idle" | "running" | "draining" | "closed" = "idle";
 	private seq = 0;
 	private readonly resolveConcurrency: InMemoryQueueOptions["resolveConcurrency"];
 	private readonly now: () => number;
@@ -105,6 +108,31 @@ export class InMemoryQueue {
 		return partition;
 	}
 
+	private pruneIfEmpty(key: string) {
+		const partition = this.partitions.get(key);
+		if (
+			partition &&
+			partition.waiting.length === 0 &&
+			partition.active.length === 0
+		) {
+			this.partitions.delete(key);
+		}
+	}
+
+	private hasActiveJobs(): boolean {
+		for (const partition of this.partitions.values()) {
+			if (partition.active.length > 0) return true;
+		}
+		return false;
+	}
+
+	private notifyIfDrained() {
+		if (!this.hasActiveJobs() && this.activeDoneWaiters.length > 0) {
+			const waiters = this.activeDoneWaiters.splice(0);
+			for (const resolve of waiters) resolve();
+		}
+	}
+
 	/**
 	 * Register the worker that processes each job. Registering a processor also
 	 * starts the queue: in dev (tsx/Next) the module that calls `run()` and the
@@ -113,17 +141,24 @@ export class InMemoryQueue {
 	 */
 	process(processor: Processor) {
 		this.processor = processor;
-		this.running = true;
-		this.schedule();
+		if (this.state === "idle") {
+			this.state = "running";
+		}
+		this.scheduleAll();
 	}
 
 	run() {
-		this.running = true;
-		this.schedule();
+		if (this.state !== "draining" && this.state !== "closed") {
+			this.state = "running";
+			this.scheduleAll();
+		}
 		return Promise.resolve();
 	}
 
 	async add(data: DeploymentJob): Promise<{ id: string }> {
+		if (this.state === "draining" || this.state === "closed") {
+			throw new Error("Deployment queue is shutting down");
+		}
 		const id = `job-${++this.seq}`;
 		const partitionKey = getPartition(data);
 		const job: InternalJob = {
@@ -136,7 +171,7 @@ export class InMemoryQueue {
 			group: getGroup(data),
 		};
 		this.getPartitionState(partitionKey).waiting.push(job);
-		this.schedule();
+		this.schedulePartition(partitionKey);
 		return { id };
 	}
 
@@ -171,10 +206,13 @@ export class InMemoryQueue {
 
 	/** Remove a single waiting job by id. Active jobs cannot be removed. */
 	remove(id: string): Promise<void> {
-		for (const partition of this.partitions.values()) {
+		for (const [key, partition] of this.partitions.entries()) {
 			const before = partition.waiting.length;
 			partition.waiting = partition.waiting.filter((job) => job.id !== id);
-			if (partition.waiting.length !== before) break;
+			if (partition.waiting.length !== before) {
+				this.pruneIfEmpty(key);
+				break;
+			}
 		}
 		return Promise.resolve();
 	}
@@ -182,12 +220,13 @@ export class InMemoryQueue {
 	/** Remove waiting jobs matching a predicate. Active jobs are not affected. */
 	removeWaiting(predicate: (data: DeploymentJob) => boolean): number {
 		let removed = 0;
-		for (const partition of this.partitions.values()) {
+		for (const [key, partition] of this.partitions.entries()) {
 			partition.waiting = partition.waiting.filter((job) => {
 				const match = predicate(job.data);
 				if (match) removed++;
 				return !match;
 			});
+			this.pruneIfEmpty(key);
 		}
 		return removed;
 	}
@@ -195,9 +234,10 @@ export class InMemoryQueue {
 	/** Drop every waiting job across all partitions. */
 	clearWaiting(): number {
 		let removed = 0;
-		for (const partition of this.partitions.values()) {
+		for (const [key, partition] of this.partitions.entries()) {
 			removed += partition.waiting.length;
 			partition.waiting = [];
+			this.pruneIfEmpty(key);
 		}
 		return removed;
 	}
@@ -206,39 +246,90 @@ export class InMemoryQueue {
 		// No-op: kept for BullMQ API compatibility (error events, etc).
 	}
 
-	close() {
-		this.running = false;
-		return Promise.resolve();
+	/**
+	 * Stops starting any new jobs and waits up to `timeoutMs` for currently
+	 * active jobs to finish before marking the queue closed.
+	 */
+	async close(timeoutMs = 15_000): Promise<void> {
+		if (this.state === "closed") return;
+		this.state = "draining";
+		this.pendingDrains.clear();
+		if (this.hasActiveJobs() && timeoutMs > 0) {
+			await new Promise<void>((resolve) => {
+				let done = false;
+				const finish = () => {
+					if (done) return;
+					done = true;
+					clearTimeout(timer);
+					resolve();
+				};
+				const timer = setTimeout(finish, timeoutMs);
+				timer.unref?.();
+				this.activeDoneWaiters.push(finish);
+			});
+		}
+		this.state = "closed";
 	}
 
-	private schedule() {
-		if (!this.running || !this.processor) return;
-		for (const key of this.partitions.keys()) {
-			void this.drainPartition(key);
+	private scheduleAll() {
+		if (this.state !== "running" || !this.processor) return;
+		for (const [key, partition] of this.partitions.entries()) {
+			if (partition.waiting.length > 0) {
+				this.schedulePartition(key);
+			}
 		}
 	}
 
-	private async drainPartition(key: string) {
+	private schedulePartition(key: string) {
+		if (this.state !== "running" || !this.processor) return;
 		const partition = this.partitions.get(key);
-		if (!partition || !this.processor) return;
+		if (!partition || partition.waiting.length === 0) return;
+		if (this.drainingPartitions.has(key)) {
+			this.pendingDrains.add(key);
+			return;
+		}
+		void this.drainPartition(key);
+	}
 
-		const concurrency = Math.max(1, await this.resolveConcurrency(key));
+	private async drainPartition(key: string) {
+		if (this.state !== "running" || !this.processor) return;
+		const partition = this.partitions.get(key);
+		if (!partition || partition.waiting.length === 0) {
+			this.pruneIfEmpty(key);
+			return;
+		}
+		if (this.drainingPartitions.has(key)) {
+			this.pendingDrains.add(key);
+			return;
+		}
+		this.drainingPartitions.add(key);
+		try {
+			const concurrency = Math.max(1, await this.resolveConcurrency(key));
+			// Re-verify queue state after awaiting concurrency so close() prevents post-close starts.
+			if (this.state !== "running" || !this.processor) return;
 
-		while (partition.active.length < concurrency) {
-			// First waiting job whose group is not already running.
-			const index = partition.waiting.findIndex(
-				(job) => !partition.activeGroups.has(job.group),
-			);
-			if (index === -1) break;
+			while (partition.active.length < concurrency) {
+				// First waiting job whose group is not already running.
+				const index = partition.waiting.findIndex(
+					(job) => !partition.activeGroups.has(job.group),
+				);
+				if (index === -1) break;
 
-			const job = partition.waiting.splice(index, 1)[0];
-			if (!job) break;
-			job.state = "active";
-			job.processedOn = this.now();
-			partition.activeGroups.add(job.group);
-			partition.active.push(job);
+				const job = partition.waiting.splice(index, 1)[0];
+				if (!job) break;
+				job.state = "active";
+				job.processedOn = this.now();
+				partition.activeGroups.add(job.group);
+				partition.active.push(job);
 
-			void this.runJob(job);
+				void this.runJob(job);
+			}
+		} finally {
+			this.drainingPartitions.delete(key);
+			this.pruneIfEmpty(key);
+			if (this.pendingDrains.delete(key) && this.state === "running") {
+				this.schedulePartition(key);
+			}
 		}
 	}
 
@@ -255,8 +346,12 @@ export class InMemoryQueue {
 				partition.active = partition.active.filter((j) => j.id !== job.id);
 				partition.activeGroups.delete(job.group);
 			}
-			// A slot (and possibly the group) freed up — try to schedule more.
-			void this.drainPartition(job.partition);
+			this.pruneIfEmpty(job.partition);
+			this.notifyIfDrained();
+			// Only drain more jobs if the queue is still running (never after close()).
+			if (this.state === "running") {
+				this.schedulePartition(job.partition);
+			}
 		}
 	}
 }

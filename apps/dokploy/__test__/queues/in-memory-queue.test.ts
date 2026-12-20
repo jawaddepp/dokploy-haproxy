@@ -334,4 +334,51 @@ describe("InMemoryQueue job management", () => {
 
 		expect(started).toEqual(["a", "b"]);
 	});
+
+	it("does not start waiting jobs after close() while draining active work", async () => {
+		const started: string[] = [];
+		const activeA = deferred();
+		const queue = new InMemoryQueue({ resolveConcurrency: () => 1 });
+		queue.process(async (job) => {
+			const id = (job.data as any).applicationId;
+			started.push(id);
+			if (id === "a") await activeA.promise;
+		});
+		await queue.run();
+
+		await queue.add(appJob("a"));
+		await queue.add(appJob("b"));
+		await flush();
+		expect(started).toEqual(["a"]);
+
+		const closing = queue.close(5000);
+		await expect(queue.add(appJob("c"))).rejects.toThrow(/shutting down/i);
+
+		activeA.release();
+		await closing;
+		await flush();
+		expect(started).toEqual(["a"]);
+	});
+
+	it("resolves concurrency only for the affected partition instead of scanning historical partitions", async () => {
+		let resolverCalls = 0;
+		const queue = new InMemoryQueue({
+			resolveConcurrency: () => {
+				resolverCalls++;
+				return 1;
+			},
+		});
+		queue.process(async () => {});
+		await queue.run();
+
+		for (let i = 0; i < 100; i++) {
+			await queue.add(appJob(`app-${i}`, `srv-${i}`));
+		}
+		await flush();
+		resolverCalls = 0;
+
+		await queue.add(appJob("app-final", "srv-final"));
+		await flush();
+		expect(resolverCalls).toBe(1);
+	});
 });

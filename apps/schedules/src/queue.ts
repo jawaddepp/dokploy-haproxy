@@ -7,8 +7,8 @@ export const jobQueue = new Queue("backupQueue", {
 		url: process.env.REDIS_URL!,
 	},
 	defaultJobOptions: {
-		removeOnComplete: true,
-		removeOnFail: true,
+		removeOnComplete: { count: 100 },
+		removeOnFail: { count: 200 },
 	},
 });
 

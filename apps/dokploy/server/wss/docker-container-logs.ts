@@ -130,17 +130,27 @@ export const setupDockerContainerLogsWebSocketServer = (
 			}
 		}, 45000); // 45 seconds
 		stopLogs = () => clearInterval(pingInterval);
+		const sendBounded = (chunk: string) => {
+			if (ws.readyState === ws.OPEN && ws.bufferedAmount < 2_000_000) {
+				ws.send(chunk);
+			}
+		};
 		try {
 			if (serverId) {
 				const server = await findServerById(serverId);
 				if (closed) return;
 
 				if (server.organizationId !== session.activeOrganizationId) {
+					clearInterval(pingInterval);
 					ws.close();
 					return;
 				}
 
-				if (!server.sshKeyId) return;
+				if (!server.sshKeyId) {
+					clearInterval(pingInterval);
+					ws.close(4000, "No SSH key configured");
+					return;
+				}
 				const client = new Client();
 				client
 					.once("ready", () => {
@@ -151,33 +161,35 @@ export const setupDockerContainerLogsWebSocketServer = (
 						} --follow ${containerId}`;
 						const escapedSearch = search ? search.replace(/'/g, "'\\''") : "";
 						const command = search
-							? `${baseCommand} 2>&1 | grep --line-buffered -iF "${escapedSearch}"`
+							? `${baseCommand} 2>&1 | grep --line-buffered -iF '${escapedSearch}'`
 							: baseCommand;
 						// Use pty: true to ensure the remote process receives SIGHUP when SSH connection closes
 						// This is crucial for terminating docker logs processes when the connection is closed
 						client.exec(command, { pty: true }, (err, stream) => {
 							if (err) {
 								console.error("Execution error:", err);
+								clearInterval(pingInterval);
 								ws.close();
 								client.end();
 								return;
 							}
 							stream
 								.on("close", () => {
+									clearInterval(pingInterval);
 									client.end();
 									ws.close();
 								})
 								.on("data", (data: string) => {
-									ws.send(data.toString());
+									sendBounded(data.toString());
 								})
 								.stderr.on("data", (data) => {
-									ws.send(data.toString());
+									sendBounded(data.toString());
 								});
 						});
 					})
 					.on("error", (err) => {
 						console.error("SSH connection error:", err);
-						ws.send(`SSH error: ${err.message}`);
+						sendBounded(`SSH error: ${err.message}`);
 						clearInterval(pingInterval);
 						ws.close(); // Cierra el WebSocket si hay un error con SSH
 						client.end();
@@ -194,6 +206,7 @@ export const setupDockerContainerLogsWebSocketServer = (
 				};
 			} else {
 				if (IS_CLOUD) {
+					clearInterval(pingInterval);
 					ws.send("This feature is not available in the cloud version.");
 					ws.close();
 					return;
@@ -204,8 +217,9 @@ export const setupDockerContainerLogsWebSocketServer = (
 				} --tail ${tail} ${
 					since === "all" ? "" : `--since ${since}`
 				} --follow ${containerId}`;
+				const escapedSearch = search ? search.replace(/'/g, "'\\''") : "";
 				const command = search
-					? `${baseCommand} 2>&1 | grep -iF '${search}'`
+					? `${baseCommand} 2>&1 | grep -iF '${escapedSearch}'`
 					: baseCommand;
 				const ptyProcess = spawnPty(shell, ["-c", command], {
 					name: "xterm-256color",
@@ -216,9 +230,7 @@ export const setupDockerContainerLogsWebSocketServer = (
 				});
 
 				ptyProcess.onData((data) => {
-					if (ws.readyState === ws.OPEN) {
-						ws.send(data);
-					}
+					sendBounded(data);
 				});
 				ptyProcess.onExit(() => {
 					clearInterval(pingInterval);
@@ -242,15 +254,18 @@ export const setupDockerContainerLogsWebSocketServer = (
 					} catch (error) {
 						// @ts-expect-error
 						const errorMessage = error?.message as unknown as string;
-						ws.send(errorMessage);
+						sendBounded(errorMessage);
 					}
 				});
 			}
 		} catch (error) {
+			clearInterval(pingInterval);
 			// @ts-expect-error
 			const errorMessage = error?.message as unknown as string;
-
-			ws.send(errorMessage);
+			if (ws.readyState === ws.OPEN) {
+				ws.send(errorMessage);
+				ws.close();
+			}
 		}
 	});
 };
