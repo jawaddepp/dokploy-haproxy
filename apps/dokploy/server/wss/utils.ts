@@ -147,6 +147,18 @@ export const setupLocalServerSSHKey = async () => {
 	return privateKey;
 };
 
+/**
+ * Safely parses an incoming WebSocket request URL without throwing on malformed
+ * request targets or missing/invalid Host headers.
+ */
+export const parseWssRequestUrl = (req: IncomingMessage): URL | null => {
+	try {
+		return new URL(req.url || "/", "http://localhost");
+	} catch {
+		return null;
+	}
+};
+
 // 1000 normal, 1001 going away, 1005 closed without a status code.
 const NORMAL_CLOSE_CODES = new Set([1000, 1001, 1005]);
 
@@ -159,7 +171,8 @@ export const auditWssConnection = (
 	},
 ) => {
 	if (!isAuditStreamEnabled()) return;
-	const url = new URL(req.url || "", "http://localhost");
+	const url = parseWssRequestUrl(req);
+	if (!url) return;
 	const fields = {
 		source: "wss" as const,
 		path: url.pathname,

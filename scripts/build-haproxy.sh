@@ -1,11 +1,13 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+cd "$(dirname "$0")/.."
+
 HAPROXY_VERSION="${HAPROXY_VERSION:-3.5.1}"
 HAPROXY_IMAGE="${HAPROXY_IMAGE:-dokploy-haproxy}"
 
 echo "Building ${HAPROXY_IMAGE}:${HAPROXY_VERSION}..."
-docker build \
+DOCKER_BUILDKIT=1 docker build \
   -f Dockerfile.haproxy \
   -t "${HAPROXY_IMAGE}:${HAPROXY_VERSION}" \
   -t "${HAPROXY_IMAGE}:latest" \

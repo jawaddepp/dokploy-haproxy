@@ -318,6 +318,12 @@ func redactGeneratedConfig(cfg string) string {
 			lines[i] = "    acl __stealth_magic_path path -m str -- <REDACTED>"
 		} else if strings.HasPrefix(trimmed, "acl __stealth_valid_cookie ") {
 			lines[i] = "    acl __stealth_valid_cookie req.cook(__dokploy_gate) -m str -- <REDACTED>"
+		} else if strings.HasPrefix(trimmed, "http-request set-header ") || strings.HasPrefix(trimmed, "http-response set-header ") {
+			fields := strings.Fields(trimmed)
+			if len(fields) >= 4 && isSensitiveHeaderName(fields[2]) {
+				indent := line[:len(line)-len(strings.TrimLeft(line, " \t"))]
+				lines[i] = fmt.Sprintf("%s%s %s %s <REDACTED>", indent, fields[0], fields[1], fields[2])
+			}
 		}
 	}
 	return strings.Join(lines, "\n")

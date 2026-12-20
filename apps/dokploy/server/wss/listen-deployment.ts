@@ -12,7 +12,7 @@ import { Client } from "ssh2";
 import { WebSocketServer } from "ws";
 import { assertDeploymentAccess } from "../api/utils/deployment-access";
 import { hasPlanOverWss, isSignInBlockedOverWss } from "./plan";
-import { auditWssConnection } from "./utils";
+import { auditWssConnection, parseWssRequestUrl } from "./utils";
 
 export const setupDeploymentLogsWebSocketServer = (
 	server: http.Server<typeof http.IncomingMessage, typeof http.ServerResponse>,
@@ -23,7 +23,12 @@ export const setupDeploymentLogsWebSocketServer = (
 	});
 
 	server.on("upgrade", (req, socket, head) => {
-		const { pathname } = new URL(req.url || "", `http://${req.headers.host}`);
+		const url = parseWssRequestUrl(req);
+		if (!url) {
+			socket.destroy();
+			return;
+		}
+		const { pathname } = url;
 
 		if (pathname === "/_next/webpack-hmr") {
 			return;
@@ -36,7 +41,11 @@ export const setupDeploymentLogsWebSocketServer = (
 	});
 
 	wssTerm.on("connection", async (ws, req) => {
-		const url = new URL(req.url || "", `http://${req.headers.host}`);
+		const url = parseWssRequestUrl(req);
+		if (!url) {
+			ws.close(1008, "Invalid request URL");
+			return;
+		}
 		const logPath = url.searchParams.get("logPath");
 		const serverId = url.searchParams.get("serverId");
 		const { user, session } = await validateRequest(req);

@@ -31,7 +31,7 @@ func TestHAProxy351(t *testing.T) {
 	t.Setenv("BETTER_AUTH_SECRET", "offline-test-only")
 	t.Setenv("DOKPLOY_STEALTH_DROP", "true")
 	t.Setenv("DOKPLOY_ENTRY_ALLOW_WEBHOOKS", "true")
-	for _, scenario := range []string{"default", "ghost100", "mixed1000", "h2c", "quic", "no-http3", "custom", "small-nofile", "tcp-sni-proxy-dashboard", "ipv6-host"} {
+	for _, scenario := range []string{"default", "ghost100", "mixed1000", "h2c", "quic", "no-http3", "custom", "small-nofile", "tcp-sni-proxy-dashboard", "ipv6-host", "batch1-hardening"} {
 		t.Run(scenario, func(t *testing.T) {
 			dir := t.TempDir()
 			certs := acme.NewManager(acme.Options{CertsDir: filepath.Join(dir, "certs"), CrtListPath: filepath.Join(dir, "crt-list.txt")})
@@ -100,6 +100,48 @@ func TestHAProxy351(t *testing.T) {
 				dyn.TCP.Routers["pg"] = &config.TCPRouter{EntryPoints: []string{"pg"}, Rule: "HostSNI(\"*\")", Service: "pg"}
 			case "ipv6-host":
 				dyn.HTTP.Routers["v6"] = &config.HTTPRouter{Rule: "Host(\"[2001:db8::1]\")", Service: "ping@internal", EntryPoints: []string{"web"}}
+			case "batch1-hardening":
+				staticCfg = &config.StaticConfig{
+					EntryPoints: map[string]*config.EntryPoint{
+						"web": {Address: ":80"},
+						"websecure": {
+							Address:       ":443",
+							HTTP3:         &config.EntryPointHTTP3{AdvertisedPort: 443},
+							ProxyProtocol: &config.ProxyProtocolCfg{TrustedIPs: []string{"198.51.100.1"}},
+						},
+						"pg": {
+							Address:       ":5432",
+							ProxyProtocol: &config.ProxyProtocolCfg{TrustedIPs: []string{"198.51.100.1"}},
+						},
+					},
+				}
+				passHost := false
+				cidrs := make([]string, 60)
+				for i := range cidrs {
+					cidrs[i] = fmt.Sprintf("10.1.%d.0/24", i)
+				}
+				dyn.HTTP.Middlewares["strip-api-v2"] = &config.HTTPMiddleware{StripPrefix: &config.StripPrefixMW{Prefixes: []string{"/api", "/v2"}}}
+				dyn.HTTP.Middlewares["allow60"] = &config.HTTPMiddleware{IPAllowList: &config.IPAllowListMW{SourceRange: cidrs}}
+				dyn.HTTP.Middlewares["redir8443"] = &config.HTTPMiddleware{RedirectScheme: &config.RedirectSchemeMW{Scheme: "https", Port: "8443", Permanent: true}}
+				dyn.HTTP.Services["multi"] = &config.HTTPService{
+					LoadBalancer: &config.HTTPLoadBalancer{
+						PassHostHeader: &passHost,
+						Servers: []config.HTTPServer{
+							{URL: "http://127.0.0.1:9991"},
+							{URL: "http://127.0.0.2:9991"},
+						},
+					},
+				}
+				dyn.HTTP.Routers["multi-web"] = &config.HTTPRouter{
+					Rule: "Host(\"multi.test\")", EntryPoints: []string{"web"}, Middlewares: []string{"strip-api-v2", "allow60"}, Service: "multi",
+				}
+				dyn.HTTP.Routers["multi-tls"] = &config.HTTPRouter{
+					Rule: "Host(\"multi.test\")", EntryPoints: []string{"websecure"}, Middlewares: []string{"redir8443"}, Service: "multi", TLS: &config.RouterTLS{},
+				}
+				dyn.TCP.Services["sni"] = &config.TCPService{LoadBalancer: &config.TCPLoadBalancer{Servers: []config.TCPServer{{Address: "127.0.0.1:8443"}}}}
+				dyn.TCP.Routers["sni"] = &config.TCPRouter{EntryPoints: []string{"websecure"}, Rule: "HostSNI(\"sni.test\")", Service: "sni", TLS: &config.TCPRouterTLS{Passthrough: true}}
+				dyn.TCP.Services["pg"] = &config.TCPService{LoadBalancer: &config.TCPLoadBalancer{Servers: []config.TCPServer{{Address: "127.0.0.1:5432"}}}}
+				dyn.TCP.Routers["pg"] = &config.TCPRouter{EntryPoints: []string{"pg"}, Rule: "HostSNI(\"*\")", Service: "pg"}
 			}
 			res, err := compiler.Compile(staticCfg, dyn, tune, opts)
 			if err != nil {

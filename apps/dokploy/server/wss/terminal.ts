@@ -14,6 +14,7 @@ import {
 	auditWssConnection,
 	parseResizeMessage,
 	parseTerminalSize,
+	parseWssRequestUrl,
 	setupLocalServerSSHKey,
 } from "./utils";
 
@@ -79,7 +80,12 @@ export const setupTerminalWebSocketServer = (
 	});
 
 	server.on("upgrade", (req, socket, head) => {
-		const { pathname } = new URL(req.url || "", `http://${req.headers.host}`);
+		const url = parseWssRequestUrl(req);
+		if (!url) {
+			socket.destroy();
+			return;
+		}
+		const { pathname } = url;
 		if (pathname === "/_next/webpack-hmr") {
 			return;
 		}
@@ -91,7 +97,11 @@ export const setupTerminalWebSocketServer = (
 	});
 
 	wssTerm.on("connection", async (ws, req) => {
-		const url = new URL(req.url || "", `http://${req.headers.host}`);
+		const url = parseWssRequestUrl(req);
+		if (!url) {
+			ws.close(1008, "Invalid request URL");
+			return;
+		}
 		const serverId = url.searchParams.get("serverId");
 		const { cols, rows } = parseTerminalSize(
 			url.searchParams.get("cols"),

@@ -137,3 +137,75 @@ func TestDNSChallengeProviderOffline(t *testing.T) {
 		t.Fatal("missing or out-of-order DNS-01 callback")
 	}
 }
+
+func TestAppendCrtListEntryDetectsSNIChange(t *testing.T) {
+	dir := t.TempDir()
+	mgr := NewManager(Options{
+		CertsDir:    filepath.Join(dir, "certs"),
+		CrtListPath: filepath.Join(dir, "crt-list.txt"),
+	})
+	if err := os.MkdirAll(mgr.certsDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	certPath := filepath.Join(mgr.certsDir, "acme-app.pem")
+	if err := os.WriteFile(mgr.crtListPath, []byte(mgr.defaultCert+" default.invalid\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	changed, err := mgr.appendCrtListEntry(certPath, []string{"app.example.org"})
+	if err != nil || changed {
+		t.Fatalf("new entry should report existingSNIChanged=false, got changed=%v err=%v", changed, err)
+	}
+	// Identical renewal keeps existingSNIChanged=false (zero-reload eligible)
+	changed, err = mgr.appendCrtListEntry(certPath, []string{"app.example.org"})
+	if err != nil || changed {
+		t.Fatalf("unchanged SNI list should report existingSNIChanged=false, got changed=%v err=%v", changed, err)
+	}
+	// Adding a SAN to an existing cert MUST report existingSNIChanged=true so HAProxy reloads crt-list
+	changed, err = mgr.appendCrtListEntry(certPath, []string{"app.example.org", "www.example.org"})
+	if err != nil || !changed {
+		t.Fatalf("modified SNI list must report existingSNIChanged=true, got changed=%v err=%v", changed, err)
+	}
+}
+
+func TestSyncRetainsLastGoodStoreOnUnexpectedTruncation(t *testing.T) {
+	dir := t.TempDir()
+	storePath := filepath.Join(dir, "acme.json")
+	mgr := NewManager(Options{
+		CertsDir:    filepath.Join(dir, "certs"),
+		CrtListPath: filepath.Join(dir, "crt-list.txt"),
+	})
+	static := &config.StaticConfig{
+		CertificatesResolvers: map[string]*config.CertificateResolver{
+			"letsencrypt": {ACME: &config.ACMEConfig{Email: "ops@example.org", Storage: storePath}},
+		},
+	}
+	// Seed valid store with a real self-signed cert
+	if err := os.MkdirAll(mgr.certsDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := mgr.ensureDefaultCertLocked(); err != nil {
+		t.Fatal(err)
+	}
+	pemBytes, err := os.ReadFile(mgr.defaultCert)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b64 := strings.TrimSpace(string(pemBytes))
+	_ = b64
+	// Seed lastGoodStores directly with a valid cert entry and verify 0-byte truncation is treated as degraded.
+	mgr.lastGoodStores[storePath] = traefikAcmeStore{
+		"letsencrypt": {
+			Certificates: []*traefikStoredCert{{Domain: traefikDomain{Main: "keep.example.org"}}},
+		},
+	}
+	if err := os.WriteFile(storePath, []byte{}, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mgr.SyncStaticAndCustom(static, config.NewDynamicConfig()); err == nil {
+		t.Fatalf("expected degraded error when previously populated acme.json is unexpectedly truncated to 0 bytes")
+	}
+	if _, ok := mgr.lastGoodStores[storePath]; !ok || len(mgr.lastGoodStores[storePath]["letsencrypt"].Certificates) != 1 {
+		t.Fatalf("expected lastGoodStores snapshot to be preserved after unexpected truncation")
+	}
+}

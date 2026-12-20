@@ -13,7 +13,7 @@ import { type RawData, type WebSocket, WebSocketServer } from "ws";
 import { z } from "zod";
 import { apiExecSandbox, SANDBOX_DEFAULTS } from "@/server/db/schema";
 import { hasPlanOverWss, isSignInBlockedOverWss } from "./plan";
-import { auditWssConnection } from "./utils";
+import { auditWssConnection, parseWssRequestUrl } from "./utils";
 
 const execMessage = apiExecSandbox.omit({ sandboxId: true }).extend({
 	type: z.literal("exec"),
@@ -36,8 +36,12 @@ export const setupSandboxExecWebSocketServer = (
 	const wss = new WebSocketServer({ noServer: true, path: "/sandbox-exec" });
 
 	server.on("upgrade", (req, socket, head) => {
-		const { pathname } = new URL(req.url || "", `http://${req.headers.host}`);
-		if (pathname === "/sandbox-exec") {
+		const url = parseWssRequestUrl(req);
+		if (!url) {
+			socket.destroy();
+			return;
+		}
+		if (url.pathname === "/sandbox-exec") {
 			wss.handleUpgrade(req, socket, head, (ws) => {
 				wss.emit("connection", ws, req);
 			});
@@ -45,7 +49,11 @@ export const setupSandboxExecWebSocketServer = (
 	});
 
 	wss.on("connection", async (ws, req) => {
-		const url = new URL(req.url || "", `http://${req.headers.host}`);
+		const url = parseWssRequestUrl(req);
+		if (!url) {
+			ws.close(1008, "Invalid request URL");
+			return;
+		}
 		const sandboxId = url.searchParams.get("sandboxId");
 		if (!sandboxId) {
 			ws.close(4000, "sandboxId not provided");

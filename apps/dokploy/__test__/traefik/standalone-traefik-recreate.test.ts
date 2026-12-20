@@ -518,6 +518,27 @@ describe("initializeStandaloneTraefik", () => {
 			"remove new",
 		]);
 	});
+
+	it("retries without elevated ulimits/sysctls when the host rejects kernel limits on start", async () => {
+		const fake = fakeDocker({
+			startError: new Error(
+				"OCI runtime create failed: error setting rlimits for ready process: operation not permitted",
+			),
+		});
+
+		const error = await recreate(fake);
+
+		expect(error).toBeNull();
+		expect(fake.containers).toEqual([
+			{ id: "new2", name: "dokploy-haproxy", running: true },
+		]);
+		expect(fake.createdWith()).toMatchObject({
+			HostConfig: {
+				Ulimits: undefined,
+				Sysctls: undefined,
+			},
+		});
+	});
 });
 
 describe("lastLogLine", () => {

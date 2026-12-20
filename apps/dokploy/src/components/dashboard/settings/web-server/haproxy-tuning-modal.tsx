@@ -15,7 +15,7 @@ import {
 	RefreshCcw,
 	ShieldCheck,
 } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useState } from "react";
 import { Controller, useForm } from "react-hook-form";
 import { toast } from "sonner";
 import { AlertBlock } from "~/components/shared/alert-block";
@@ -75,8 +75,11 @@ type TuningFormValues = typeof defaultFormValues;
 export const HaproxyTuningModal = ({ children, serverId }: Props) => {
 	const [isOpen, setIsOpen] = useState(false);
 	const [activeTab, setActiveTab] = useState("status");
-	// Track whether we have hydrated the form from a fresh read for the current modal open.
-	const hydratedOpenRef = useRef(false);
+	// Track which server's tuning config has been hydrated into the form for the current open cycle.
+	const currentKey = serverId ?? "local";
+	const [hydratedKey, setHydratedKey] = useState<string | null>(null);
+	const isHydrated = hydratedKey === currentKey;
+	const utils = api.useUtils();
 
 	const {
 		data: status,
@@ -138,15 +141,24 @@ export const HaproxyTuningModal = ({ children, serverId }: Props) => {
 
 	useEffect(() => {
 		if (!isOpen) {
-			hydratedOpenRef.current = false;
+			setHydratedKey(null);
 			return;
 		}
-		if (!tuning || tuningFetching) return;
-		if (hydratedOpenRef.current && isDirty) return;
+		if (!tuning || tuningFetching || tuningError) return;
+		if (hydratedKey === currentKey && isDirty) return;
 		const parsed = haproxyCoreTuningSchema.parse(tuning);
 		reset({ ...parsed, trustedProxies: parsed.trustedProxies.join("\n") });
-		hydratedOpenRef.current = true;
-	}, [isOpen, tuning, tuningFetching, isDirty, reset]);
+		setHydratedKey(currentKey);
+	}, [
+		isOpen,
+		currentKey,
+		hydratedKey,
+		tuning,
+		tuningFetching,
+		tuningError,
+		isDirty,
+		reset,
+	]);
 
 	// A disabled field cannot receive focus. Keep valid unsaved edits, but
 	// restore invalid entries to their last saved value before disabling.
@@ -170,7 +182,7 @@ export const HaproxyTuningModal = ({ children, serverId }: Props) => {
 	};
 
 	const handleSave = handleSubmit(async ({ trustedProxies, ...values }) => {
-		if (!tuning || tuningFetching || tuningError) return;
+		if (!tuning || tuningFetching || tuningError || !isHydrated) return;
 		try {
 			const saved = await saveTuning({
 				serverId,
@@ -181,7 +193,9 @@ export const HaproxyTuningModal = ({ children, serverId }: Props) => {
 				},
 			});
 			const parsed = haproxyCoreTuningSchema.parse(saved);
+			utils.settings.readHaproxyTuning.setData({ serverId }, saved);
 			reset({ ...parsed, trustedProxies: parsed.trustedProxies.join("\n") });
+			setHydratedKey(currentKey);
 			toast.success(
 				"HAProxy tuning saved. The controller will validate it before applying.",
 			);
@@ -341,7 +355,7 @@ export const HaproxyTuningModal = ({ children, serverId }: Props) => {
 					</TabsContent>
 
 					<TabsContent value="tuning" className="pt-4">
-						{tuningFetching && !hydratedOpenRef.current ? (
+						{tuningFetching && !isHydrated ? (
 							<div
 								role="status"
 								className="flex items-center justify-center py-8 text-muted-foreground"
@@ -356,14 +370,14 @@ export const HaproxyTuningModal = ({ children, serverId }: Props) => {
 									variant="link"
 									disabled={tuningFetching}
 									onClick={() => {
-										hydratedOpenRef.current = false;
+										setHydratedKey(null);
 										void refetchTuning();
 									}}
 								>
 									Retry
 								</Button>
 							</AlertBlock>
-						) : !tuning ? (
+						) : !tuning || !isHydrated ? (
 							<div
 								role="status"
 								className="flex items-center justify-center py-8 text-muted-foreground"

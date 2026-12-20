@@ -24,12 +24,39 @@ env:
   HAPROXY_VERSION: "3.5.1"
 
 jobs:
-  proxy:
-    name: Build & Push HAProxy 3.5 Proxy (amd64 + arm64)
+  verify-haproxy:
+    name: Verify HAProxy Control Plane & Strict -dW
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
         uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Verify installer and network profile scripts
+        run: |
+          sh -n install.sh
+          sh apps/haproxy/scripts/network_test.sh
+
+      - name: Run Go vet, unit tests, and HAProxy 3.5.1 -dW validation
+        run: |
+          docker run --rm -v "$PWD/apps/haproxy:/src" -w /src golang:1.27.5-alpine \
+            sh -c 'go vet ./... && go test -count=1 ./... && CGO_ENABLED=0 go test -c -o /tmp/ctrl.test ./cmd/dokploy-haproxy-ctrl && cp /tmp/ctrl.test /src/.ctrl.test.tmp'
+          trap 'rm -f "$PWD/apps/haproxy/.ctrl.test.tmp"' EXIT
+          docker run --rm --entrypoint /ctrl.test \
+            -v "$PWD/apps/haproxy/.ctrl.test.tmp:/ctrl.test:ro" \
+            "haproxy:${HAPROXY_VERSION}-alpine" \
+            -test.v -test.run TestHAProxy351
+
+  proxy:
+    name: Build & Push HAProxy 3.5 Proxy (amd64 + arm64)
+    needs: [verify-haproxy]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
 
       - name: Set up QEMU
         uses: docker/setup-qemu-action@v4
@@ -44,6 +71,19 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
+      - name: Compute proxy tags
+        id: tags
+        run: |
+          {
+            echo "tags<<EOF"
+            echo "${PROXY_IMAGE}:sha-${GITHUB_SHA}"
+            if [ "${GITHUB_REF}" = "refs/heads/main" ]; then
+              echo "${PROXY_IMAGE}:${HAPROXY_VERSION}"
+              echo "${PROXY_IMAGE}:latest"
+            fi
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+
       - name: Build and push multi-arch proxy image
         uses: docker/build-push-action@v7
         with:
@@ -51,19 +91,19 @@ jobs:
           file: ./Dockerfile.haproxy
           platforms: linux/amd64,linux/arm64
           push: true
-          tags: |
-            ${{ env.PROXY_IMAGE }}:${{ env.HAPROXY_VERSION }}
-            ${{ env.PROXY_IMAGE }}:sha-${{ github.sha }}
-            ${{ env.PROXY_IMAGE }}:latest
+          tags: ${{ steps.tags.outputs.tags }}
           cache-from: type=gha,scope=proxy
           cache-to: type=gha,mode=max,scope=proxy
 
   panel-amd64:
     name: Build & Push Dokploy Panel (linux/amd64)
+    needs: [verify-haproxy]
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
         uses: actions/checkout@v7
+        with:
+          persist-credentials: false
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v4
@@ -74,6 +114,18 @@ jobs:
           registry: ${{ env.REGISTRY }}
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Compute panel amd64 tags
+        id: tags
+        run: |
+          {
+            echo "tags<<EOF"
+            echo "${PANEL_IMAGE}:sha-${GITHUB_SHA}-amd64"
+            if [ "${GITHUB_REF}" = "refs/heads/main" ]; then
+              echo "${PANEL_IMAGE}:latest-amd64"
+            fi
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
 
       - name: Build and push panel (amd64)
         uses: docker/build-push-action@v7
@@ -82,18 +134,19 @@ jobs:
           file: ./Dockerfile
           platforms: linux/amd64
           push: true
-          tags: |
-            ${{ env.PANEL_IMAGE }}:sha-${{ github.sha }}-amd64
-            ${{ env.PANEL_IMAGE }}:latest-amd64
+          tags: ${{ steps.tags.outputs.tags }}
           cache-from: type=gha,scope=panel-amd64
           cache-to: type=gha,mode=max,scope=panel-amd64
 
   panel-arm64:
     name: Build & Push Dokploy Panel (linux/arm64)
+    needs: [verify-haproxy]
     runs-on: ubuntu-24.04-arm
     steps:
       - name: Checkout
         uses: actions/checkout@v7
+        with:
+          persist-credentials: false
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v4
@@ -105,6 +158,18 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
+      - name: Compute panel arm64 tags
+        id: tags
+        run: |
+          {
+            echo "tags<<EOF"
+            echo "${PANEL_IMAGE}:sha-${GITHUB_SHA}-arm64"
+            if [ "${GITHUB_REF}" = "refs/heads/main" ]; then
+              echo "${PANEL_IMAGE}:latest-arm64"
+            fi
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+
       - name: Build and push panel (arm64)
         uses: docker/build-push-action@v7
         with:
@@ -112,9 +177,7 @@ jobs:
           file: ./Dockerfile
           platforms: linux/arm64
           push: true
-          tags: |
-            ${{ env.PANEL_IMAGE }}:sha-${{ github.sha }}-arm64
-            ${{ env.PANEL_IMAGE }}:latest-arm64
+          tags: ${{ steps.tags.outputs.tags }}
           cache-from: type=gha,scope=panel-arm64
           cache-to: type=gha,mode=max,scope=panel-arm64
 
@@ -125,6 +188,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v7
+        with:
+          persist-credentials: false
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v4
@@ -141,12 +206,14 @@ jobs:
           VERSION=$(node -p "require('./apps/dokploy/package.json').version")
           SHA_AMD64="${PANEL_IMAGE}:sha-${GITHUB_SHA}-amd64"
           SHA_ARM64="${PANEL_IMAGE}:sha-${GITHUB_SHA}-arm64"
-          docker buildx imagetools create -t "${PANEL_IMAGE}:latest" \
-            "${SHA_AMD64}" \
-            "${SHA_ARM64}"
           docker buildx imagetools create -t "${PANEL_IMAGE}:sha-${GITHUB_SHA}" \
             "${SHA_AMD64}" \
             "${SHA_ARM64}"
-          docker buildx imagetools create -t "${PANEL_IMAGE}:${VERSION}" \
-            "${SHA_AMD64}" \
-            "${SHA_ARM64}"
+          if [ "${GITHUB_REF}" = "refs/heads/main" ]; then
+            docker buildx imagetools create -t "${PANEL_IMAGE}:latest" \
+              "${SHA_AMD64}" \
+              "${SHA_ARM64}"
+            docker buildx imagetools create -t "${PANEL_IMAGE}:${VERSION}" \
+              "${SHA_AMD64}" \
+              "${SHA_ARM64}"
+          fi

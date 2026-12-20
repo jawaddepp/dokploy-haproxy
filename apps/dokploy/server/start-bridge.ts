@@ -29,7 +29,8 @@ export const createStartBridge = (handler: FetchHandler) => {
 				abortController.abort();
 			}
 		};
-		req.once("close", onClientClose);
+		// Listen only on res.close: req emits "close" once its request body finishes reading,
+		// which would prematurely abort POST/PUT/PATCH/DELETE handlers before a response is sent.
 		res.once("close", onClientClose);
 
 		const method = req.method ?? "GET";

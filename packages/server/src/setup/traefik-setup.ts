@@ -112,6 +112,43 @@ const withForwardedProxyEnv = (
 	return list;
 };
 
+const isHostKernelLimitError = (error: unknown): boolean => {
+	const msg = error instanceof Error ? error.message : String(error);
+	return /rlimit|ulimit|sysctl|operation not permitted|not allowed/i.test(msg);
+};
+
+const stripKernelLimitsFromContainerOptions = (
+	settings: ContainerCreateOptions,
+): ContainerCreateOptions => ({
+	...settings,
+	HostConfig: settings.HostConfig
+		? {
+				...settings.HostConfig,
+				Ulimits: undefined,
+				Sysctls: undefined,
+			}
+		: undefined,
+});
+
+const stripKernelLimitsFromServiceOptions = (
+	settings: CreateServiceOptions,
+): CreateServiceOptions => ({
+	...settings,
+	TaskTemplate:
+		settings.TaskTemplate &&
+		"ContainerSpec" in settings.TaskTemplate &&
+		settings.TaskTemplate.ContainerSpec
+			? {
+					...settings.TaskTemplate,
+					ContainerSpec: {
+						...settings.TaskTemplate.ContainerSpec,
+						Ulimits: undefined,
+						Sysctls: undefined,
+					},
+				}
+			: settings.TaskTemplate,
+});
+
 const recreateStandaloneTraefik = async ({
 	env,
 	serverId,
@@ -209,14 +246,34 @@ const recreateStandaloneTraefik = async ({
 
 	let created: Container | undefined;
 	let movedAside = false;
-	try {
-		// Created first so an interrupted update can be detected.
-		created = await docker.createContainer(settings);
+	let activeSettings = settings;
+	const createAndConnect = async (opts: ContainerCreateOptions) => {
+		const container = await docker.createContainer(opts);
+		created = container;
 		for (const [, endpoint] of otherNetworks) {
 			await docker.getNetwork(endpoint.NetworkID).connect({
-				Container: created.id,
+				Container: container.id,
 				EndpointConfig: { Aliases: endpoint.Aliases },
 			});
+		}
+		return container;
+	};
+	try {
+		// Created first so an interrupted update can be detected.
+		// Fall back gracefully without elevated ulimits/sysctls on restricted hosts (LXC/rootless/low fs.nr_open).
+		try {
+			created = await createAndConnect(activeSettings);
+		} catch (createErr) {
+			if (
+				(activeSettings.HostConfig?.Ulimits ||
+					activeSettings.HostConfig?.Sysctls) &&
+				isHostKernelLimitError(createErr)
+			) {
+				activeSettings = stripKernelLimitsFromContainerOptions(activeSettings);
+				created = await createAndConnect(activeSettings);
+			} else {
+				throw createErr;
+			}
 		}
 		if (current) {
 			await docker
@@ -229,7 +286,23 @@ const recreateStandaloneTraefik = async ({
 			await sleep(5000);
 		}
 		await created.rename({ name: containerName });
-		await created.start();
+		try {
+			await created.start();
+		} catch (startErr) {
+			if (
+				(activeSettings.HostConfig?.Ulimits ||
+					activeSettings.HostConfig?.Sysctls) &&
+				isHostKernelLimitError(startErr)
+			) {
+				await created.remove({ force: true }).catch(() => {});
+				activeSettings = stripKernelLimitsFromContainerOptions(activeSettings);
+				created = await createAndConnect(activeSettings);
+				await created.rename({ name: containerName });
+				await created.start();
+			} else {
+				throw startErr;
+			}
+		}
 		await waitUntilStable(created, proxyLabel);
 	} catch (error) {
 		if (!current) {
@@ -497,14 +570,31 @@ export const initializeTraefikService = async ({
 	}
 
 	if (existing) {
-		await service.update({
+		const updateOpts = {
 			version: Number.parseInt(existing.Version.Index, 10),
 			...settings,
 			TaskTemplate: {
 				...settings.TaskTemplate,
 				ForceUpdate: (existing.Spec?.TaskTemplate?.ForceUpdate ?? 0) + 1,
 			},
-		});
+		};
+		try {
+			await service.update(updateOpts);
+		} catch (err) {
+			if ((proxyUlimits || proxySysctls) && isHostKernelLimitError(err)) {
+				const fallback = stripKernelLimitsFromServiceOptions(settings);
+				await service.update({
+					version: Number.parseInt(existing.Version.Index, 10),
+					...fallback,
+					TaskTemplate: {
+						...fallback.TaskTemplate,
+						ForceUpdate: (existing.Spec?.TaskTemplate?.ForceUpdate ?? 0) + 1,
+					},
+				});
+			} else {
+				throw err;
+			}
+		}
 		console.log(`${proxyLabel} Updated ✅`);
 		return;
 	}
@@ -522,7 +612,15 @@ export const initializeTraefikService = async ({
 		}
 	}
 
-	await docker.createService(settings);
+	try {
+		await docker.createService(settings);
+	} catch (err) {
+		if ((proxyUlimits || proxySysctls) && isHostKernelLimitError(err)) {
+			await docker.createService(stripKernelLimitsFromServiceOptions(settings));
+		} else {
+			throw err;
+		}
+	}
 	console.log(`${proxyLabel} Started ✅`);
 };
 

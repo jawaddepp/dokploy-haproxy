@@ -89,9 +89,14 @@ func TestReadyEndpointReflectsProxyReadiness(t *testing.T) {
 func TestRedactGeneratedConfigKeepsGateSecretsPrivate(t *testing.T) {
 	const cfg = "    acl __stealth_magic_path path -m str -- /privateEntry /privateEntry/\n" +
 		"    acl __stealth_valid_cookie req.cook(__dokploy_gate) -m str -- privateToken\n" +
+		"    http-request set-header Authorization \"Bearer privateBearer\"\n" +
+		"    http-response set-header X-Api-Key \"privateKey\"\n" +
+		"    http-request set-header X-Forwarded-Proto https\n" +
 		"    http-request silent-drop unless __stealth_valid_cookie\n"
 	got := redactGeneratedConfig(cfg)
-	if strings.Contains(got, "private") || strings.Count(got, "<REDACTED>") != 2 || !strings.Contains(got, "silent-drop unless __stealth_valid_cookie") {
-		t.Fatal("configuration must redact both secrets while retaining gate conditions")
+	if strings.Contains(got, "private") || strings.Count(got, "<REDACTED>") != 4 ||
+		!strings.Contains(got, "http-request set-header X-Forwarded-Proto https") ||
+		!strings.Contains(got, "silent-drop unless __stealth_valid_cookie") {
+		t.Fatalf("configuration must redact stealth + sensitive headers while retaining safe lines, got:\n%s", got)
 	}
 }

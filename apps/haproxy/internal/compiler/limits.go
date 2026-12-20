@@ -84,7 +84,7 @@ func writeSourceACL(sb *strings.Builder, name, sample string, peers []string) {
 	}
 }
 
-func (l edgeLimits) writeTCP(sb *strings.Builder, ep *config.EntryPoint, multiplex bool) {
+func (l edgeLimits) writeTCP(sb *strings.Builder, ep *config.EntryPoint, multiplex, usesAcceptProxy bool) {
 	if l.connection == "" {
 		return
 	}
@@ -95,10 +95,14 @@ func (l edgeLimits) writeTCP(sb *strings.Builder, ep *config.EntryPoint, multipl
 		fmt.Fprintf(sb, "    stick-table type ipv6 size %d expire 30s store conn_cur,conn_rate(10s)\n", l.tableSize)
 		table = ""
 	}
-	l.writeExemptions(sb, ep, true)
+	stage := "connection"
+	if usesAcceptProxy {
+		stage = "session"
+	}
+	l.writeExemptions(sb, ep, !usesAcceptProxy)
 	// Mask IPv4 per-host and IPv6 per-/64 subnet so IPv6 suffix rotation cannot bypass limits or churn the table.
-	fmt.Fprintf(sb, "    tcp-request connection track-sc1 src,ipmask(32,64)%s unless edge_exempt\n", table)
-	fmt.Fprintf(sb, "    tcp-request connection silent-drop if %s\n", l.connection)
+	fmt.Fprintf(sb, "    tcp-request %s track-sc1 src,ipmask(32,64)%s unless edge_exempt\n", stage, table)
+	fmt.Fprintf(sb, "    tcp-request %s silent-drop if %s\n", stage, l.connection)
 }
 
 func (l edgeLimits) writeHTTP(sb *strings.Builder, ep *config.EntryPoint, usesAcceptProxy, hasQUIC, stealth bool) {

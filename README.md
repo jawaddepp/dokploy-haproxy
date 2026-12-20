@@ -54,14 +54,14 @@ Dokploy includes multiple features to make your life easier.
 - **Docker Compose**: Native support for Docker Compose and Docker Swarm stacks to manage complex applications.
 - **Templates**: Deploy open-source templates (Plausible, Pocketbase, Calcom, etc.) with a single click +700 Templates.
 - **AI Assistant**: Describe what you want to run and get a ready-to-deploy setup, or let AI analyze your logs, using your own AI provider.
-- **Domains & HTTPS**: Route traffic with Traefik, with automatic Let's Encrypt certificates, custom certificates, redirects, basic auth, and middlewares.
+- **Domains & HTTPS**: Route traffic with HAProxy 3.5 (100% Traefik YAML & label compatible), with automatic Let's Encrypt certificates, HTTP/2 & HTTP/3 QUIC, custom certificates, redirects, basic auth, and middlewares.
 - **DNS Providers**: Manage DNS records in Cloudflare, Route 53, OVH, Porkbun, and Infomaniak from the dashboard.
 - **Projects & Environments**: Organize services into projects with separate environments (production, staging, etc.), and duplicate, export, or import them.
 - **Environment Variables & Secrets**: Shared project and environment variables encrypted at rest, with secrets pulled from HashiCorp Vault, Infisical, AWS Secrets Manager, AWS Parameter Store, Doppler, Azure Key Vault, Scaleway, or Phase.
 - **Volumes, Ports & Networks**: Manage mounts, published ports, and custom Docker networks for every service.
 - **Patches**: Modify files in your repository at build time without touching the source.
 - **Schedules**: Run cron jobs inside your applications, compose services, or directly on your servers.
-- **Real-time Monitoring**: Monitor CPU, memory, storage, and network usage for every resource, plus Traefik request logs.
+- **Real-time Monitoring**: Monitor CPU, memory, storage, and network usage for every resource, plus HAProxy request logs and native Prometheus metrics.
 - **Logs & Metrics**: Ship container logs and host/container metrics to Grafana (Loki, Prometheus/Mimir), Datadog, New Relic, InfluxDB, VictoriaMetrics, Better Stack, Elasticsearch/OpenSearch, Splunk, or AWS CloudWatch, tagged by project/environment/application.
 - **Docker Management**: Manage containers, images, and volumes, browse their files, and open a web terminal into any container.
 - **Notifications**: Get notified about deployments, backups, and server events via Slack, Discord, Telegram, Email, Resend, Gotify, Ntfy, Pushover, Mattermost, Microsoft Teams, Lark, or a custom webhook.
@@ -77,15 +77,13 @@ Dokploy includes multiple features to make your life easier.
 
 ## 🚀 Getting Started
 
-To get started, run the following command on a VPS:
-
-Want to skip the installation process? [Try the Dokploy Cloud](https://app.dokploy.com).
+To install **Dokploy + HAProxy 3.5** on a Linux VPS, run:
 
 ```bash
-curl -sSL https://dokploy.com/install.sh | bash
+curl -sSL https://raw.githubusercontent.com/jawaddepp/dokploy-haproxy/main/install.sh | sudo sh
 ```
 
-For detailed documentation, visit [docs.dokploy.com](https://docs.dokploy.com).
+For full fork architecture, security hardening, and HAProxy tuning guides, see [HAPROXY_FORK.md](./HAPROXY_FORK.md) and upstream [docs.dokploy.com](https://docs.dokploy.com).
 
 
 [Github Sponsors](https://github.com/sponsors/Siumauricio)

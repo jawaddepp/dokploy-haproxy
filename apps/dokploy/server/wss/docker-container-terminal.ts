@@ -12,6 +12,7 @@ import {
 	isValidShell,
 	parseResizeMessage,
 	parseTerminalSize,
+	parseWssRequestUrl,
 } from "./utils";
 
 export const setupDockerContainerTerminalWebSocketServer = (
@@ -23,15 +24,12 @@ export const setupDockerContainerTerminalWebSocketServer = (
 	});
 
 	server.on("upgrade", (req, socket, head) => {
-		let pathname: string;
-		try {
-			pathname = new URL(
-				req.url || "",
-				`http://${req.headers.host || "localhost"}`,
-			).pathname;
-		} catch {
+		const url = parseWssRequestUrl(req);
+		if (!url) {
+			socket.destroy();
 			return;
 		}
+		const { pathname } = url;
 
 		if (pathname === "/_next/webpack-hmr") {
 			return;
@@ -45,7 +43,11 @@ export const setupDockerContainerTerminalWebSocketServer = (
 
 	// eslint-disable-next-line @typescript-eslint/no-misused-promises
 	wssTerm.on("connection", async (ws, req) => {
-		const url = new URL(req.url || "", `http://${req.headers.host}`);
+		const url = parseWssRequestUrl(req);
+		if (!url) {
+			ws.close(1008, "Invalid request URL");
+			return;
+		}
 		const containerId = url.searchParams.get("containerId");
 		const activeWay = url.searchParams.get("activeWay");
 		const serverId = url.searchParams.get("serverId");
@@ -196,6 +198,9 @@ export const setupDockerContainerTerminalWebSocketServer = (
 				if (IS_CLOUD) {
 					ws.send("This feature is not available in the cloud version.");
 					ws.close();
+					return;
+				}
+				if (ws.readyState !== ws.OPEN) {
 					return;
 				}
 				const ptyProcess = spawnPty(

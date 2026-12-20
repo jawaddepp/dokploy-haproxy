@@ -4,6 +4,7 @@ import { applyWSSHandler } from "@trpc/server/adapters/ws";
 import { WebSocketServer } from "ws";
 import { appRouter } from "../api/root";
 import { createTRPCContext } from "../api/trpc";
+import { parseWssRequestUrl } from "./utils";
 
 export const setupDrawerLogsWebSocketServer = (
 	server: http.Server<typeof http.IncomingMessage, typeof http.ServerResponse>,
@@ -21,7 +22,12 @@ export const setupDrawerLogsWebSocketServer = (
 	});
 
 	server.on("upgrade", (req, socket, head) => {
-		const { pathname } = new URL(req.url || "", `http://${req.headers.host}`);
+		const url = parseWssRequestUrl(req);
+		if (!url) {
+			socket.destroy();
+			return;
+		}
+		const { pathname } = url;
 
 		if (pathname === "/_next/webpack-hmr") {
 			return;
@@ -34,7 +40,11 @@ export const setupDrawerLogsWebSocketServer = (
 	});
 
 	wssTerm.on("connection", async (ws, req) => {
-		const _url = new URL(req.url || "", `http://${req.headers.host}`);
+		const _url = parseWssRequestUrl(req);
+		if (!_url) {
+			ws.close(1008, "Invalid request URL");
+			return;
+		}
 		const { user, session } = await validateRequest(req);
 
 		if (!user || !session) {

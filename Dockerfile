@@ -45,16 +45,20 @@ RUN install -m 0755 -d /etc/apt/keyrings \
     && apt-get update \
     && apt-get install -y --no-install-recommends docker-ce-cli docker-buildx-plugin docker-compose-plugin \
     && rm -rf /var/lib/apt/lists/* \
-    && curl -fsSL https://rclone.org/install.sh | bash
+    && curl -fsSL https://rclone.org/install.sh -o /tmp/rclone-install.sh \
+    && bash /tmp/rclone-install.sh \
+    && rm -f /tmp/rclone-install.sh
 
 ARG NIXPACKS_VERSION=1.41.0
-RUN curl -sSL https://nixpacks.com/install.sh -o install.sh \
-    && chmod +x install.sh \
-    && ./install.sh \
-    && rm install.sh
+RUN curl -fsSL https://nixpacks.com/install.sh -o /tmp/nixpacks-install.sh \
+    && chmod +x /tmp/nixpacks-install.sh \
+    && /tmp/nixpacks-install.sh \
+    && rm -f /tmp/nixpacks-install.sh
 
 ARG RAILPACK_VERSION=0.46.1
-RUN curl -sSL https://railpack.com/install.sh | bash
+RUN curl -fsSL https://railpack.com/install.sh -o /tmp/railpack-install.sh \
+    && bash /tmp/railpack-install.sh \
+    && rm -f /tmp/railpack-install.sh
 
 COPY --from=buildpacksio/pack:0.41.0 /usr/local/bin/pack /usr/local/bin/pack
 

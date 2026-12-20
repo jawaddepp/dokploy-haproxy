@@ -67,13 +67,9 @@ func TestStrictNetworkIsolationAndExposedByDefault(t *testing.T) {
 
 	makeContainer := func(nets map[string]string) dockerContainer {
 		var c dockerContainer
-		c.NetworkSettings.Networks = make(map[string]struct {
-			IPAddress string `json:"IPAddress"`
-		})
+		c.NetworkSettings.Networks = make(map[string]dockerContainerNetwork)
 		for k, ip := range nets {
-			c.NetworkSettings.Networks[k] = struct {
-				IPAddress string `json:"IPAddress"`
-			}{IPAddress: ip}
+			c.NetworkSettings.Networks[k] = dockerContainerNetwork{IPAddress: ip}
 		}
 		return c
 	}

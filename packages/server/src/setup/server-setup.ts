@@ -850,37 +850,10 @@ export const createTraefikInstance = () => {
 				echo "${proxyLabel} already exists ✅"
 			fi
 		else
-			# Preflight nofile ulimit and container network sysctls before launch so restricted hosts fall back safely.
-			PROXY_LIMIT_ARGS=""
-			${
-				PROXY_ENGINE === "haproxy" && HAPROXY_NOFILE > 0
-					? `for cand in ${HAPROXY_NOFILE} 524288 262144 65536; do
-				if $SUDO_CMD docker run --rm --entrypoint /bin/true --ulimit "nofile=\${cand}:\${cand}" "${proxyImage}" >/dev/null 2>&1; then
-					PROXY_LIMIT_ARGS="--ulimit nofile=\${cand}:\${cand}"
-					break
-				fi
-			done`
-					: ""
-			}
-			PROXY_SYSCTL_ARGS=""
-			${
-				PROXY_ENGINE === "haproxy" &&
-				Object.keys(HAPROXY_CONTAINER_SYSCTLS).length > 0
-					? `if [ "\${DOKPLOY_SKIP_SYSCTL:-0}" != "1" ]; then
-				${Object.entries(HAPROXY_CONTAINER_SYSCTLS)
-					.map(
-						([k, v]) =>
-							`if $SUDO_CMD docker run --rm --entrypoint /bin/true --sysctl "${k}=${v}" "${proxyImage}" >/dev/null 2>&1; then PROXY_SYSCTL_ARGS="$PROXY_SYSCTL_ARGS --sysctl '${k}=${v}'"; fi`,
-					)
-					.join("\n\t\t\t\t")}
-			fi`
-					: ""
-			}
-			# Create the ${proxyName} container directly on dokploy-network with both proxy aliases
-			eval "$SUDO_CMD docker run -d \\
+			# Create the ${proxyName} container directly on dokploy-network with both proxy aliases.
+			# Build arguments via POSIX positional parameters (no eval) so sysctl values with spaces stay intact.
+			set -- -d \\
 				--name ${proxyName} \\
-				$PROXY_LIMIT_ARGS \\
-				$PROXY_SYSCTL_ARGS \\
 				--restart always \\
 				--network dokploy-network \\
 				--network-alias ${HAPROXY_CONTAINER_NAME} \\
@@ -890,8 +863,31 @@ export const createTraefikInstance = () => {
 				-v /var/run/docker.sock:/var/run/docker.sock \\
 				-p ${TRAEFIK_SSL_PORT}:${TRAEFIK_SSL_PORT} \\
 				-p ${TRAEFIK_PORT}:${TRAEFIK_PORT} \\
-				-p ${TRAEFIK_HTTP3_PORT}:${TRAEFIK_HTTP3_PORT}/udp \\
-				\"${proxyImage}\""
+				-p ${TRAEFIK_HTTP3_PORT}:${TRAEFIK_HTTP3_PORT}/udp
+			${
+				PROXY_ENGINE === "haproxy" && HAPROXY_NOFILE > 0
+					? `for cand in ${HAPROXY_NOFILE} 524288 262144 65536; do
+				if $SUDO_CMD docker run --rm --entrypoint /bin/true --ulimit "nofile=\${cand}:\${cand}" "${proxyImage}" >/dev/null 2>&1; then
+					set -- --ulimit "nofile=\${cand}:\${cand}" "$@"
+					break
+				fi
+			done`
+					: ""
+			}
+			${
+				PROXY_ENGINE === "haproxy" &&
+				Object.keys(HAPROXY_CONTAINER_SYSCTLS).length > 0
+					? `if [ "\${DOKPLOY_SKIP_SYSCTL:-0}" != "1" ]; then
+				${Object.entries(HAPROXY_CONTAINER_SYSCTLS)
+					.map(
+						([k, v]) =>
+							`if $SUDO_CMD docker run --rm --entrypoint /bin/true --sysctl "${k}=${v}" "${proxyImage}" >/dev/null 2>&1; then set -- --sysctl "${k}=${v}" "$@"; fi`,
+					)
+					.join("\n\t\t\t\t")}
+			fi`
+					: ""
+			}
+			$SUDO_CMD docker run "$@" "${proxyImage}"
 
 			echo "${proxyLabel} version ${proxyVersion} installed ✅"
 		fi

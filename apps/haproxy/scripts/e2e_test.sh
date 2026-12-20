@@ -576,7 +576,7 @@ STATUS_NOW=$(curl -fsS http://127.0.0.1:28080/api/haproxy/status)
 echo "$CFG_NOW" | grep -q "maxconn 25000" \
   && ! echo "$CFG_NOW" | grep -Eq '^[[:space:]]+user root$' \
   && ! echo "$CFG_NOW" | grep -Eq '^[[:space:]]*frontend evil' \
-  && echo "$STATUS_NOW" | grep -q 'not permitted in custom tuning' \
+  && echo "$STATUS_NOW" | grep -Eq 'not permitted in (global |defaults )?custom tuning' \
   && pass "haproxy-tuning.yml hot-reload applied + forbidden customGlobal directives blocked" || fail "Tuning reload/block check failed"
 
 # Enable TCP SNI passthrough alongside HTTPS on :443 and verify HTTPS still works seamlessly!

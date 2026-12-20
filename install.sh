@@ -250,10 +250,26 @@ enable_tcp_bbr() (
     fi
 )
 
+format_host_literal() {
+    case "$1" in
+        *:*) printf '[%s]' "$1" ;;
+        *)   printf '%s' "$1" ;;
+    esac
+}
+
+strip_image_ref() {
+    ref="${1%%@*}"
+    last_slash="${ref##*/}"
+    case "$last_slash" in
+        *:*) printf '%s' "${ref%:*}" ;;
+        *)   printf '%s' "$ref" ;;
+    esac
+}
+
 check_port_conflict() {
     port="$1"
-    # Skip if dokploy-haproxy or dokploy-traefik is already running (idempotent re-install)
-    if docker ps --format '{{.Names}}' 2>/dev/null | grep -Eq '^(dokploy-haproxy|dokploy-traefik)$'; then
+    # Skip if dokploy-haproxy or dokploy-traefik (standalone or Swarm task) is already running (idempotent re-install)
+    if docker ps --format '{{.Names}}' 2>/dev/null | grep -Eq '^(dokploy-haproxy|dokploy-traefik)(\.|$)'; then
         return 0
     fi
     if command_exists ss; then
@@ -298,22 +314,23 @@ pull_or_build_images() {
         if ! command_exists git; then
             fail "git is required to fall back to building from source. Install git or verify registry access."
         fi
-        build_dir="$(mktemp -d /tmp/dokploy-haproxy-build.XXXXXX)"
-        trap 'rm -rf "$build_dir"' EXIT
-        log "Cloning ${REPO_URL} for local fallback build..."
-        git clone --depth 1 "$REPO_URL" "$build_dir"
-        if [ "$need_build_proxy" -eq 1 ]; then
-            log "Building ${HAPROXY_IMAGE_FULL} locally (requires Docker BuildKit)..."
-            DOCKER_BUILDKIT=1 docker build -f "${build_dir}/Dockerfile.haproxy" -t "$HAPROXY_IMAGE_FULL" "$build_dir" || \
-                fail "Local HAProxy build failed. Ensure Docker 23+ or BuildKit is enabled (DOCKER_BUILDKIT=1)."
-        fi
-        if [ "$need_build_panel" -eq 1 ]; then
-            log "Building ${DOKPLOY_IMAGE} locally (this may take a few minutes, requires Docker BuildKit)..."
-            DOCKER_BUILDKIT=1 docker build -f "${build_dir}/Dockerfile" -t "$DOKPLOY_IMAGE" "$build_dir" || \
-                fail "Local panel build failed. Ensure Docker 23+ or BuildKit is enabled (DOCKER_BUILDKIT=1)."
-        fi
-        rm -rf "$build_dir"
-        trap - EXIT
+        (
+            build_dir="$(mktemp -d /tmp/dokploy-haproxy-build.XXXXXX)"
+            trap 'rm -rf "$build_dir"' EXIT
+            trap 'exit 1' HUP INT TERM
+            log "Cloning ${REPO_URL} for local fallback build..."
+            git clone --depth 1 "$REPO_URL" "$build_dir"
+            if [ "$need_build_proxy" -eq 1 ]; then
+                log "Building ${HAPROXY_IMAGE_FULL} locally (requires Docker BuildKit)..."
+                DOCKER_BUILDKIT=1 docker build -f "${build_dir}/Dockerfile.haproxy" -t "$HAPROXY_IMAGE_FULL" "$build_dir" || \
+                    fail "Local HAProxy build failed. Ensure Docker 23+ or BuildKit is enabled (DOCKER_BUILDKIT=1)."
+            fi
+            if [ "$need_build_panel" -eq 1 ]; then
+                log "Building ${DOKPLOY_IMAGE} locally (this may take a few minutes, requires Docker BuildKit)..."
+                DOCKER_BUILDKIT=1 docker build -f "${build_dir}/Dockerfile" -t "$DOKPLOY_IMAGE" "$build_dir" || \
+                    fail "Local panel build failed. Ensure Docker 23+ or BuildKit is enabled (DOCKER_BUILDKIT=1)."
+            fi
+        )
     fi
 }
 
@@ -337,7 +354,13 @@ main() {
 
     if ! command_exists docker; then
         log "Docker not found — installing Docker Engine..."
-        curl -sSL https://get.docker.com | sh
+        (
+            docker_install_tmp="$(mktemp /tmp/get-docker.XXXXXX.sh)"
+            trap 'rm -f "$docker_install_tmp"' EXIT
+            trap 'exit 1' HUP INT TERM
+            curl -fsSL -o "$docker_install_tmp" https://get.docker.com
+            sh "$docker_install_tmp"
+        )
         if command_exists systemctl; then
             systemctl enable --now docker >/dev/null 2>&1 || true
         fi
@@ -429,17 +452,16 @@ with open(p, "w") as f:
     chmod 600 "${DYNAMIC_DIR}/acme.json"
 
     if [ ! -s "$PG_PASS_FILE" ]; then
-        umask 077
-        rand_hex 24 > "$PG_PASS_FILE"
+        (umask 077 && rand_hex 24 > "$PG_PASS_FILE")
         chmod 600 "$PG_PASS_FILE"
     fi
     if [ ! -s "$AUTH_SECRET_FILE" ]; then
-        umask 077
-        rand_hex 32 > "$AUTH_SECRET_FILE"
+        (umask 077 && rand_hex 32 > "$AUTH_SECRET_FILE")
         chmod 600 "$AUTH_SECRET_FILE"
     fi
 
     ENTRY_PATH_CHANGED=0
+    ENTRY_STAGE_FILE=""
     if [ -n "${DOKPLOY_ENTRY_PATH:-}" ]; then
         MAGIC_PATH="$(normalize_and_validate_entry_path "$DOKPLOY_ENTRY_PATH")"
         if [ -s "$ENTRY_PATH_FILE" ]; then
@@ -448,17 +470,19 @@ with open(p, "w") as f:
                 ENTRY_PATH_CHANGED=1
             fi
         fi
-        umask 077
-        printf '%s\n' "$MAGIC_PATH" > "$ENTRY_PATH_FILE"
-        chmod 600 "$ENTRY_PATH_FILE"
+        # Stage to a temporary 0600 file and only commit to ENTRY_PATH_FILE after Swarm secret rotation succeeds,
+        # so an interrupted rotation leaves ENTRY_PATH_FILE and dokploy_entry_path in sync and safely retryable.
+        ENTRY_STAGE_FILE="$(umask 077 && mktemp "${ENTRY_PATH_FILE}.XXXXXX")"
+        (umask 077 && printf '%s\n' "$MAGIC_PATH" > "$ENTRY_STAGE_FILE")
+        chmod 600 "$ENTRY_STAGE_FILE"
     elif [ -s "$ENTRY_PATH_FILE" ]; then
         MAGIC_PATH="$(normalize_and_validate_entry_path "$(tr -d '\r\n' < "$ENTRY_PATH_FILE")")"
         ok "Reusing existing fixed secret entry path from ${ENTRY_PATH_FILE}."
     else
         MAGIC_PATH="$(rand_magic_path)"
-        umask 077
-        printf '%s\n' "$MAGIC_PATH" > "$ENTRY_PATH_FILE"
-        chmod 600 "$ENTRY_PATH_FILE"
+        ENTRY_STAGE_FILE="$(umask 077 && mktemp "${ENTRY_PATH_FILE}.XXXXXX")"
+        (umask 077 && printf '%s\n' "$MAGIC_PATH" > "$ENTRY_STAGE_FILE")
+        chmod 600 "$ENTRY_STAGE_FILE"
         ok "Generated new fixed secret entry path (saved in ${ENTRY_PATH_FILE})."
     fi
 
@@ -481,10 +505,20 @@ with open(p, "w") as f:
             sleep 1
         done
         if [ "$rm_ok" -ne 1 ]; then
+            rm -f "$ENTRY_STAGE_FILE"
             fail "Could not rotate Docker secret dokploy_entry_path (still in use). Wait a few seconds and re-run."
         fi
     fi
-    ensure_docker_secret "dokploy_entry_path" "$ENTRY_PATH_FILE"
+    if [ -n "$ENTRY_STAGE_FILE" ]; then
+        if ! ensure_docker_secret "dokploy_entry_path" "$ENTRY_STAGE_FILE"; then
+            rm -f "$ENTRY_STAGE_FILE"
+            fail "Failed to create Docker secret dokploy_entry_path."
+        fi
+        mv -f "$ENTRY_STAGE_FILE" "$ENTRY_PATH_FILE"
+        chmod 600 "$ENTRY_PATH_FILE"
+    else
+        ensure_docker_secret "dokploy_entry_path" "$ENTRY_PATH_FILE"
+    fi
 
     # 3. Write default HAProxy/Traefik config + IP stealth entry router
     if [ ! -f "${TRAEFIK_DIR}/traefik.yml" ]; then
@@ -535,9 +569,9 @@ EOF
 
     # Route direct server IP traffic on port 80 to Dokploy, where the Stealth Entry Gate
     # returns 404 for every path except /<MAGIC_PATH>. Hosted project domains are unaffected.
-    ENTRY_RULE="Host(\`${PUBLIC_IP}\`)"
+    ENTRY_RULE="Host(\`$(format_host_literal "$PUBLIC_IP")\`)"
     if [ -n "$PRIVATE_IP" ] && [ "$PRIVATE_IP" != "$PUBLIC_IP" ]; then
-        ENTRY_RULE="${ENTRY_RULE} || Host(\`${PRIVATE_IP}\`)"
+        ENTRY_RULE="${ENTRY_RULE} || Host(\`$(format_host_literal "$PRIVATE_IP")\`)"
     fi
 
     cat > "${DYNAMIC_DIR}/dokploy-entry.yml" <<EOF
@@ -663,17 +697,24 @@ EOF
         docker service rm dokploy-traefik >/dev/null 2>&1 || true
         sleep 2
     fi
+    if docker service inspect dokploy-haproxy >/dev/null 2>&1; then
+        log "Removing existing dokploy-haproxy Swarm service..."
+        docker service rm dokploy-haproxy >/dev/null 2>&1 || true
+        sleep 2
+    fi
+    EXTRA_PROXY_NETS=""
     if docker ps -a --format '{{.Names}}' | grep -qx 'dokploy-traefik'; then
+        EXTRA_PROXY_NETS="${EXTRA_PROXY_NETS} $(docker inspect --format '{{range $k, $v := .NetworkSettings.Networks}}{{if ne $k "dokploy-network"}}{{$k}} {{end}}{{end}}' dokploy-traefik 2>/dev/null || true)"
         log "Removing legacy dokploy-traefik container..."
         docker rm -f dokploy-traefik >/dev/null 2>&1 || true
     fi
-    EXTRA_PROXY_NETS=""
     if docker ps -a --format '{{.Names}}' | grep -qx 'dokploy-haproxy'; then
         # Preserve any additional user project networks attached to the standalone proxy before recreating it.
-        EXTRA_PROXY_NETS="$(docker inspect --format '{{range $k, $v := .NetworkSettings.Networks}}{{if ne $k "dokploy-network"}}{{$k}} {{end}}{{end}}' dokploy-haproxy 2>/dev/null || true)"
+        EXTRA_PROXY_NETS="${EXTRA_PROXY_NETS} $(docker inspect --format '{{range $k, $v := .NetworkSettings.Networks}}{{if ne $k "dokploy-network"}}{{$k}} {{end}}{{end}}' dokploy-haproxy 2>/dev/null || true)"
         log "Recreating dokploy-haproxy container with ${HAPROXY_IMAGE_FULL}..."
         docker rm -f dokploy-haproxy >/dev/null 2>&1 || true
     fi
+    EXTRA_PROXY_NETS="$(printf '%s\n' $EXTRA_PROXY_NETS | awk 'NF && !seen[$0]++')"
 
     log "Starting dokploy-haproxy (HAProxy 3.5 with Edge Ghost Mode)..."
     docker run -d "$@" "$HAPROXY_IMAGE_FULL" >/dev/null
@@ -692,6 +733,7 @@ EOF
         sleep 2
     fi
 
+    DOKPLOY_IMAGE_EFFECTIVE_REPO="$(strip_image_ref "$DOKPLOY_IMAGE")"
     log "Starting dokploy service (internal-only, guarded by Stealth Entry Gate)..."
     docker service create \
         --name dokploy \
@@ -711,7 +753,9 @@ EOF
         --env DOKPLOY_PRIVATE_IP="${PRIVATE_IP}" \
         --env DOKPLOY_PROXY_ENGINE=haproxy \
         --env HAPROXY_IMAGE_FULL="${HAPROXY_IMAGE_FULL}" \
-        --env DOKPLOY_IMAGE="${DOKPLOY_IMAGE_REPO}" \
+        --env HAPROXY_NOFILE="${PROBE_NOFILE:-0}" \
+        --env DOKPLOY_SKIP_SYSCTL="${DOKPLOY_SKIP_SYSCTL:-0}" \
+        --env DOKPLOY_IMAGE="${DOKPLOY_IMAGE_EFFECTIVE_REPO}" \
         --env POSTGRES_PASSWORD_FILE=/run/secrets/dokploy_postgres_password \
         --env BETTER_AUTH_SECRET_FILE=/run/secrets/dokploy_better_auth_secret \
         --env DOKPLOY_ENTRY_PATH_FILE=/run/secrets/dokploy_entry_path \

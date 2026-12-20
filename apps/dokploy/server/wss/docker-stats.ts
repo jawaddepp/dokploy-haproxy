@@ -12,6 +12,7 @@ import { WebSocketServer } from "ws";
 import { canAccessDockerOverWss, isServiceContainerName } from "./authorize";
 import { findServiceAppName } from "./container-ownership";
 import { hasPlanOverWss, isSignInBlockedOverWss } from "./plan";
+import { parseWssRequestUrl } from "./utils";
 
 type AppType = "application" | "stack" | "docker-compose";
 
@@ -70,7 +71,12 @@ export const setupDockerStatsMonitoringSocketServer = (
 	});
 
 	server.on("upgrade", (req, socket, head) => {
-		const { pathname } = new URL(req.url || "", `http://${req.headers.host}`);
+		const url = parseWssRequestUrl(req);
+		if (!url) {
+			socket.destroy();
+			return;
+		}
+		const { pathname } = url;
 
 		if (pathname === "/_next/webpack-hmr") {
 			return;
@@ -83,7 +89,11 @@ export const setupDockerStatsMonitoringSocketServer = (
 	});
 
 	wssTerm.on("connection", async (ws, req) => {
-		const url = new URL(req.url || "", `http://${req.headers.host}`);
+		const url = parseWssRequestUrl(req);
+		if (!url) {
+			ws.close(1008, "Invalid request URL");
+			return;
+		}
 
 		if (IS_CLOUD) {
 			ws.send("This feature is not available in the cloud version.");

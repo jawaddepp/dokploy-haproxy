@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"net/http"
 	"net/url"
@@ -103,6 +104,11 @@ func NewWatcher(opts Options) *Watcher {
 	}
 }
 
+type dockerContainerNetwork struct {
+	IPAddress         string `json:"IPAddress"`
+	GlobalIPv6Address string `json:"GlobalIPv6Address"`
+}
+
 type dockerContainer struct {
 	ID              string            `json:"Id"`
 	Names           []string          `json:"Names"`
@@ -111,9 +117,7 @@ type dockerContainer struct {
 	Labels          map[string]string `json:"Labels"`
 	Ports           []dockerPort      `json:"Ports"`
 	NetworkSettings struct {
-		Networks map[string]struct {
-			IPAddress string `json:"IPAddress"`
-		} `json:"Networks"`
+		Networks map[string]dockerContainerNetwork `json:"Networks"`
 	} `json:"NetworkSettings"`
 }
 
@@ -502,17 +506,31 @@ func pickContainerIP(c dockerContainer, preferredNetwork string, explicitNetwork
 		return true
 	}
 
-	if preferredNetwork != "" {
-		if n, ok := c.NetworkSettings.Networks[preferredNetwork]; ok && n.IPAddress != "" && isAllowedNet(preferredNetwork) {
+	netAddr := func(name string) string {
+		if !isAllowedNet(name) {
+			return ""
+		}
+		n, ok := c.NetworkSettings.Networks[name]
+		if !ok {
+			return ""
+		}
+		if n.IPAddress != "" {
 			return n.IPAddress
+		}
+		return n.GlobalIPv6Address
+	}
+
+	if preferredNetwork != "" {
+		if ip := netAddr(preferredNetwork); ip != "" {
+			return ip
 		}
 		// If the container explicitly pinned a network, never fall back to a different network.
 		if explicitNetwork {
 			return ""
 		}
 	}
-	if n, ok := c.NetworkSettings.Networks["dokploy-network"]; ok && n.IPAddress != "" && isAllowedNet("dokploy-network") {
-		return n.IPAddress
+	if ip := netAddr("dokploy-network"); ip != "" {
+		return ip
 	}
 
 	keys := make([]string, 0, len(c.NetworkSettings.Networks))
@@ -521,10 +539,7 @@ func pickContainerIP(c dockerContainer, preferredNetwork string, explicitNetwork
 	}
 	sort.Strings(keys)
 	for _, k := range keys {
-		if !isAllowedNet(k) {
-			continue
-		}
-		if ip := c.NetworkSettings.Networks[k].IPAddress; ip != "" {
+		if ip := netAddr(k); ip != "" {
 			return ip
 		}
 	}
@@ -675,7 +690,13 @@ func ParseLabels(resourceName, targetHost string, defaultPort int, labels map[st
 						svcPorts[name] = p
 					}
 				case "loadbalancer.server.scheme":
-					svcSchemes[name] = val
+					lowScheme := strings.ToLower(strings.TrimSpace(val))
+					if lowScheme == "http" || lowScheme == "https" || lowScheme == "h2c" {
+						svcSchemes[name] = lowScheme
+					} else if lowScheme != "" {
+						// Reject invalid/injected schemes so container labels can never rewrite URL authority/SSRF.
+						svcSchemes[name] = "__INVALID__:" + lowScheme
+					}
 				case "loadbalancer.passhostheader":
 					svcPassHost[name] = strings.EqualFold(val, "true")
 					svcSetPassHost[name] = true
@@ -787,12 +808,18 @@ func ParseLabels(resourceName, targetHost string, defaultPort int, labels map[st
 			port = p
 		}
 		scheme := "http"
+		invalidScheme := false
 		if s, ok := svcSchemes[svcName]; ok && s != "" {
-			scheme = s
+			if strings.HasPrefix(s, "__INVALID__:") {
+				log.Printf("[docker] ignoring unsupported loadbalancer.server.scheme %q on %s/%s", strings.TrimPrefix(s, "__INVALID__:"), resourceName, svcName)
+				invalidScheme = true
+			} else {
+				scheme = s
+			}
 		}
-		if len(svc.LoadBalancer.Servers) == 0 {
+		if len(svc.LoadBalancer.Servers) == 0 && !invalidScheme {
 			svc.LoadBalancer.Servers = []config.HTTPServer{{
-				URL: fmt.Sprintf("%s://%s:%d", scheme, targetHost, port),
+				URL: fmt.Sprintf("%s://%s", scheme, net.JoinHostPort(targetHost, strconv.Itoa(port))),
 			}}
 		}
 		if svcSetPassHost[svcName] {

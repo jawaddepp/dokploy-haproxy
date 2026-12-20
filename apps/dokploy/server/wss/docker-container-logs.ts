@@ -13,6 +13,7 @@ import {
 	isValidSearch,
 	isValidSince,
 	isValidTail,
+	parseWssRequestUrl,
 } from "./utils";
 
 export const setupDockerContainerLogsWebSocketServer = (
@@ -24,15 +25,12 @@ export const setupDockerContainerLogsWebSocketServer = (
 	});
 
 	server.on("upgrade", (req, socket, head) => {
-		let pathname: string;
-		try {
-			pathname = new URL(
-				req.url || "",
-				`http://${req.headers.host || "localhost"}`,
-			).pathname;
-		} catch {
+		const url = parseWssRequestUrl(req);
+		if (!url) {
+			socket.destroy();
 			return;
 		}
+		const { pathname } = url;
 
 		if (pathname === "/_next/webpack-hmr") {
 			return;
@@ -46,7 +44,11 @@ export const setupDockerContainerLogsWebSocketServer = (
 
 	// eslint-disable-next-line @typescript-eslint/no-misused-promises
 	wssTerm.on("connection", async (ws, req) => {
-		const url = new URL(req.url || "", `http://${req.headers.host}`);
+		const url = parseWssRequestUrl(req);
+		if (!url) {
+			ws.close(1008, "Invalid request URL");
+			return;
+		}
 		const containerId = url.searchParams.get("containerId");
 		const tail = url.searchParams.get("tail") ?? "100";
 		const search = url.searchParams.get("search") ?? "";

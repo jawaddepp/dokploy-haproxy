@@ -418,15 +418,16 @@ const readRegularFileStrict = async (
 		const qFile = quote([file]);
 		const qDir = quote([dir]);
 		// Reject symlinks, non-regular files, and inaccessible parent directories instead of masking them as ENOENT.
+		// Use `exec cat` so EACCES propagates cat's non-zero exit code instead of being masked by `exit 0`.
 		const cmd = `
 if [ -L ${qFile} ]; then echo "__SYMLINK__" >&2; exit 2; fi
-if [ -f ${qFile} ]; then cat ${qFile}; exit 0; fi
+if [ -f ${qFile} ]; then exec cat ${qFile}; fi
 if [ -e ${qFile} ]; then echo "__NOT_REGULAR__" >&2; exit 2; fi
 if [ -d ${qDir} ]; then
 	if [ -r ${qDir} ] && [ -x ${qDir} ]; then exit 0; fi
 	echo "__EACCES__" >&2; exit 13
 fi
-if ls -ld -- ${qFile} 2>&1 | grep -qi "permission denied"; then echo "__EACCES__" >&2; exit 13; fi
+if LC_ALL=C ls -ld -- ${qFile} 2>&1 | grep -qi "permission denied"; then echo "__EACCES__" >&2; exit 13; fi
 exit 0`;
 		const { stdout } = await execAsyncRemote(serverId, cmd);
 		if (!stdout) {
@@ -476,7 +477,24 @@ const readStaticHaproxyLayer = async (
 			typeof decoded.haproxy === "object" &&
 			!Array.isArray(decoded.haproxy)
 		) {
-			return normalizeDecodedTuning(decoded.haproxy);
+			const normalized = normalizeDecodedTuning(decoded.haproxy);
+			const parsed = haproxyTuningSchema.partial().safeParse(normalized);
+			if (parsed.success) {
+				return parsed.data;
+			}
+			// Keep individually valid static keys so a single invalid static entry never crashes writes
+			// or falsely blames haproxy-tuning.yml.
+			const safeLayer: Record<string, unknown> = {};
+			for (const [key, value] of Object.entries(normalized)) {
+				const fieldSchema =
+					haproxyTuningSchema.shape[key as keyof typeof haproxyTuningSchema.shape];
+				if (!fieldSchema) continue;
+				const checked = fieldSchema.safeParse(value);
+				if (checked.success) {
+					safeLayer[key] = checked.data;
+				}
+			}
+			return safeLayer;
 		}
 	} catch {
 		// Static traefik.yml errors should not block editing haproxy-tuning.yml.
@@ -531,15 +549,11 @@ export const writeHaproxyTuning = async (
 	serverId?: string | null,
 ): Promise<HaproxyTuningConfig> => {
 	const validated = haproxyTuningSchema.parse(input);
-	const staticLayer = await readStaticHaproxyLayer(serverId);
-	let existingFileKeys = new Set<string>();
-	try {
-		const existing = await readFileOverrideLayer(serverId);
-		existingFileKeys = new Set(Object.keys(existing.raw));
-	} catch {
-		// Allow overwriting if explicitly requested after fixing externally; keep full validated write if unreadable.
-		existingFileKeys = new Set(Object.keys(validated));
-	}
+	const [staticLayer, existing] = await Promise.all([
+		readStaticHaproxyLayer(serverId),
+		readFileOverrideLayer(serverId),
+	]);
+	const existingFileKeys = new Set<string>(Object.keys(existing.raw));
 
 	const staticEffective = haproxyTuningSchema.parse(staticLayer);
 	const sparse: Record<string, unknown> = {};
@@ -555,6 +569,10 @@ export const writeHaproxyTuning = async (
 		}
 	}
 
+	const effective = haproxyTuningSchema.parse({
+		...staticLayer,
+		...sparse,
+	});
 	const yamlStr =
 		Object.keys(sparse).length > 0 ? stringify(sparse) : "{}\n";
 	const file = haproxyTuningFilePath(serverId);
@@ -568,7 +586,7 @@ export const writeHaproxyTuning = async (
 			undefined,
 			yamlStr,
 		);
-		return validated;
+		return effective;
 	}
 
 	await fsp.mkdir(path.dirname(file), { recursive: true });
@@ -579,7 +597,7 @@ export const writeHaproxyTuning = async (
 		await fsp.unlink(tmp).catch(() => {});
 		throw error;
 	}
-	return validated;
+	return effective;
 };
 
 export const resolveActiveProxyContainerName = async (
@@ -649,16 +667,44 @@ docker exec "$cid" sh -c ${quote([innerCmd])}`;
 	}
 };
 
-const redactStealthTokensInConfig = (cfg: string): string =>
-	cfg.replace(
-		/^([ \t]*acl[ \t]+(?:__stealth_magic_path|__stealth_valid_cookie)\b.*)$/gm,
-		(line) => {
-			const match = line.match(
-				/^([ \t]*acl[ \t]+(?:__stealth_magic_path|__stealth_valid_cookie)[ \t]+[^\s]+(?:[ \t]+-[a-zA-Z]+)*)[ \t]+.+$/,
-			);
-			return match ? `${match[1]} [REDACTED]` : line;
-		},
+const isSensitiveHeaderName = (name: string): boolean => {
+	const lower = name.trim().toLowerCase();
+	if (
+		lower === "authorization" ||
+		lower === "proxy-authorization" ||
+		lower === "cookie" ||
+		lower === "set-cookie" ||
+		lower === "x-api-key"
+	) {
+		return true;
+	}
+	return (
+		lower.includes("token") ||
+		lower.includes("secret") ||
+		lower.includes("key") ||
+		lower.includes("password") ||
+		lower.includes("auth")
 	);
+};
+
+const redactStealthTokensInConfig = (cfg: string): string =>
+	cfg
+		.replace(
+			/^([ \t]*acl[ \t]+(?:__stealth_magic_path|__stealth_valid_cookie)\b.*)$/gm,
+			(line) => {
+				const match = line.match(
+					/^([ \t]*acl[ \t]+(?:__stealth_magic_path|__stealth_valid_cookie)[ \t]+[^\s]+(?:[ \t]+-[a-zA-Z]+)*)[ \t]+.+$/,
+				);
+				return match ? `${match[1]} [REDACTED]` : line;
+			},
+		)
+		.replace(
+			/^([ \t]*http-(?:request|response)[ \t]+set-header[ \t]+)([^\s]+)([ \t]+.+)$/gm,
+			(line, prefix: string, headerName: string) =>
+				isSensitiveHeaderName(headerName)
+					? `${prefix}${headerName} [REDACTED]`
+					: line,
+		);
 
 export const getHaproxyRuntimeStatus = async (
 	serverId?: string,

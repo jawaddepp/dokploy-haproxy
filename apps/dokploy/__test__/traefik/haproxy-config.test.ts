@@ -351,10 +351,13 @@ describe("edge traffic limits", () => {
 		expect(compat.customGlobal).toEqual(["\t# legacy note", "tune.maxrewrite 4096"]);
 	});
 
-	it("redacts the exact path and cookie from generated configuration in the dashboard", async () => {
+	it("redacts the exact path, cookie, and sensitive set-header values from generated configuration in the dashboard", async () => {
 		const stdout = [
 			"    acl __stealth_magic_path path -m str -- /testSecret123 /testSecret123/",
 			"    acl __stealth_valid_cookie req.cook(__dokploy_gate) -m str -- localCookie123",
+			'    http-request set-header Authorization "Bearer secretJwtToken"',
+			'    http-response set-header X-Api-Key "superSecretApiKey"',
+			"    http-request set-header X-Forwarded-Proto https",
 			"    http-request silent-drop unless __stealth_valid_cookie",
 		].join("\n");
 		vi.spyOn(processUtils, "execAsync").mockResolvedValueOnce({
@@ -363,7 +366,59 @@ describe("edge traffic limits", () => {
 		});
 		const redacted = await readGeneratedHaproxyConfig();
 		expect(redacted).toContain("silent-drop unless __stealth_valid_cookie");
-		expect(redacted?.match(/\[REDACTED\]/g)).toHaveLength(2);
-		expect(redacted).not.toMatch(/testSecret123|localCookie123/);
+		expect(redacted).toContain("http-request set-header X-Forwarded-Proto https");
+		expect(redacted?.match(/\[REDACTED\]/g)).toHaveLength(4);
+		expect(redacted).not.toMatch(
+			/testSecret123|localCookie123|secretJwtToken|superSecretApiKey/,
+		);
+	});
+
+	it("ignores invalid static traefik.yml tuning keys without blocking writes, refuses overwriting malformed haproxy-tuning.yml, and returns effective merged config", async () => {
+		const dir = mkdtempSync(path.join(tmpdir(), "dokploy-hp-test-"));
+		tempDirs.push(dir);
+
+		writeFileSync(
+			path.join(dir, "traefik.yml"),
+			[
+				"haproxy:",
+				"  maxconn: 5555",
+				"  tlsMinVersion: TLSv1.0",
+				"  customGlobal:",
+				"    - tune.maxrewrite 4096",
+			].join("\n"),
+		);
+
+		const read = await readHaproxyTuning();
+		expect(read.maxconn).toBe(5555);
+		expect(read.tlsMinVersion).toBe("TLSv1.2");
+		expect(read.customGlobal).toEqual(["tune.maxrewrite 4096"]);
+
+		// Omitting customGlobal when writing must still return the effective inherited customGlobal.
+		const saved = await writeHaproxyTuning({
+			...DEFAULT_HAPROXY_TUNING,
+			maxconn: 5555,
+			http3: false,
+		});
+		expect(saved.http3).toBe(false);
+		expect(saved.customGlobal).toEqual(["tune.maxrewrite 4096"]);
+
+		// Malformed haproxy-tuning.yml MUST fail writes instead of silently overwriting all keys.
+		const tuningFile = path.join(dir, "dynamic", "haproxy-tuning.yml");
+		writeFileSync(tuningFile, "trustedProxies: [");
+		await expect(writeHaproxyTuning(DEFAULT_HAPROXY_TUNING)).rejects.toThrow(
+			/^Invalid haproxy-tuning.yml\. Correct the file before editing it here\.$/,
+		);
+		expect(readFileSync(tuningFile, "utf8")).toBe("trustedProxies: [");
+	});
+
+	it("propagates remote cat exit status via exec cat and uses LC_ALL=C for permission checks", async () => {
+		const spy = vi
+			.spyOn(processUtils, "execAsyncRemote")
+			.mockResolvedValue({ stdout: "maxconn: 9000\n", stderr: "" });
+		const cfg = await readHaproxyTuning("srv-remote-1");
+		expect(cfg.maxconn).toBe(9000);
+		const commands = spy.mock.calls.map((c) => c[1]);
+		expect(commands.some((cmd) => cmd.includes("then exec cat "))).toBe(true);
+		expect(commands.some((cmd) => cmd.includes("LC_ALL=C ls -ld"))).toBe(true);
 	});
 });

@@ -310,6 +310,10 @@ func Compile(static *config.StaticConfig, dynamic *config.DynamicConfig, tuning 
 	var backendBlocks strings.Builder
 	compiledBackends := make(map[string]bool)
 
+	// Collect trusted @file Dokploy panel hosts globally across ALL entrypoints regardless of
+	// StealthEntryPath so untrusted docker/swarm routers can never hijack panel hosts on :80 or :443.
+	reservedPanelHosts := collectReservedPanelHosts(dynamic)
+
 	// ── Emit Frontends per EntryPoint ─────────────────────────────────
 	http3Enabled := tuning.HTTP3Enabled()
 	for _, epName := range epNames {
@@ -339,9 +343,10 @@ func Compile(static *config.StaticConfig, dynamic *config.DynamicConfig, tuning 
 		// Multiplexed TLS SNI passthrough + HTTPS HTTP frontend on same port (e.g. :443)
 		httpBindAddr := bindAddr
 		isSNIMultiplex := false
+		extProxyEnabled, trustedProxyProtocolIPs := extractExternalProxyProtocol(ep)
 		if isHTTPS && hasTCPPassthrough {
 			sniSock := fmt.Sprintf("abns@%s_%s", opts.SNISocketPrefix, SafeID("sni", epName))
-			writeSNIMultiplexFrontend(&sb, &backendBlocks, compiledBackends, epName, bindAddr, sniSock, epTCP, dynamic, ep, limits, opts, res)
+			writeSNIMultiplexFrontend(&sb, &backendBlocks, compiledBackends, epName, bindAddr, sniSock, epTCP, dynamic, ep, limits, reservedPanelHosts, opts, res)
 			httpBindAddr = sniSock
 			isSNIMultiplex = true
 		}
@@ -350,20 +355,8 @@ func Compile(static *config.StaticConfig, dynamic *config.DynamicConfig, tuning 
 		fmt.Fprintf(&sb, "frontend %s\n", feID)
 		sb.WriteString("    option tcp-smart-accept\n")
 		proxyOpt := ""
-		var trustedProxyProtocolIPs []string
-		if isSNIMultiplex {
+		if isSNIMultiplex || extProxyEnabled {
 			proxyOpt = " accept-proxy"
-		} else if ep.ProxyProtocol != nil && ep.ProxyProtocol.Insecure {
-			proxyOpt = " accept-proxy"
-		} else if ep.ProxyProtocol != nil && len(ep.ProxyProtocol.TrustedIPs) > 0 {
-			for _, cidr := range ep.ProxyProtocol.TrustedIPs {
-				if ValidateIPOrCIDR(cidr) {
-					trustedProxyProtocolIPs = append(trustedProxyProtocolIPs, strings.TrimSpace(cidr))
-				}
-			}
-			if len(trustedProxyProtocolIPs) > 0 {
-				proxyOpt = " accept-proxy"
-			}
 		}
 		usesAcceptProxy := proxyOpt != ""
 
@@ -378,9 +371,12 @@ func Compile(static *config.StaticConfig, dynamic *config.DynamicConfig, tuning 
 		}
 
 		hasQUIC := false
+		// Suppress direct UDP QUIC when the entrypoint enforces external TCP PROXY protocol TrustedIPs,
+		// because UDP QUIC does not carry PROXY headers and would be rejected by trusted_proxy_protocol.
+		allowQUIC := http3Enabled && ep.HTTP3 != nil && len(trustedProxyProtocolIPs) == 0
 		if isHTTPS {
 			fmt.Fprintf(&sb, "    bind %s%s%s ssl crt-list %s%s alpn h2,http/1.1 http-hardening dokploy\n", httpBindAddr, tfoOpt, proxyOpt, opts.CrtListPath, strictSNIOpt)
-			if http3Enabled && ep.HTTP3 != nil {
+			if allowQUIC {
 				hasQUIC = true
 				// QUIC runs over UDP and never conflicts with TCP SNI passthrough on the same port.
 				advPort := ep.HTTP3.AdvertisedPort
@@ -400,7 +396,7 @@ func Compile(static *config.StaticConfig, dynamic *config.DynamicConfig, tuning 
 			fmt.Fprintf(&sb, "    bind %s%s%s http-hardening dokploy\n", httpBindAddr, tfoOpt, proxyOpt)
 		}
 
-		if len(trustedProxyProtocolIPs) > 0 {
+		if !isSNIMultiplex && len(trustedProxyProtocolIPs) > 0 {
 			writeSourceACL(&sb, "trusted_proxy_protocol", "fc_src", trustedProxyProtocolIPs)
 			sb.WriteString("    tcp-request connection reject unless trusted_proxy_protocol\n")
 		}
@@ -534,7 +530,7 @@ func Compile(static *config.StaticConfig, dynamic *config.DynamicConfig, tuning 
 					}
 					if emitRedirect {
 						if targetPort != "" {
-							fmt.Fprintf(&sb, "    http-request redirect location %s://%%[req.hdr(Host),field(1,:)]:%s%%[pathq] code %d if %s\n", targetScheme, targetPort, code, cond)
+							fmt.Fprintf(&sb, "    http-request redirect location %s://%%[req.hdr(Host),host_only]:%s%%[pathq] code %d if %s\n", targetScheme, targetPort, code, cond)
 						} else {
 							fmt.Fprintf(&sb, "    http-request redirect scheme %s code %d if %s\n", targetScheme, code, cond)
 						}
@@ -553,30 +549,22 @@ func Compile(static *config.StaticConfig, dynamic *config.DynamicConfig, tuning 
 
 		plan := newRoutePlan()
 
-		// Collect panel hosts owned by trusted @file Dokploy routers so untrusted docker/swarm routers
-		// can never preempt or hijack Dokploy panel entrypoints.
-		reservedPanelHosts := make(map[string]bool)
-		if opts.StealthEntryPath != "" {
-			panelRouters := make(map[string]bool)
-			for _, sr := range epHTTP {
-				if sr.router.Provider != "" && sr.router.Provider != "file" {
-					continue
-				}
-				svcKey, svc, _ := config.ResolveServiceRef(dynamic.HTTP.Services, sr.router.Service, sr.router.Provider)
-				if svcKey == "" {
-					svcKey = sr.router.Service
-				}
-				if isDokployPanelBackend(svcKey, svc) {
-					panelRouters[sr.name] = true
-					for _, h := range rule.ExtractHosts(sr.router.Rule) {
-						if norm := NormalizeHostASCII(h); norm != "" {
-							reservedPanelHosts[norm] = true
-						}
-					}
-				}
+		// Always sort trusted @file panel routers ahead of untrusted docker/swarm routers so
+		// catch-all PathPrefix("/") from a container can never shadow the Dokploy panel.
+		panelRouters := make(map[string]bool)
+		for _, sr := range epHTTP {
+			if sr.router.Provider != "" && sr.router.Provider != "file" {
+				continue
 			}
-			// Sort trusted @file panel routers ahead of untrusted docker/swarm routers so catch-all
-			// PathPrefix("/") from an untrusted container can never shadow the panel.
+			svcKey, svc, _ := config.ResolveServiceRef(dynamic.HTTP.Services, sr.router.Service, sr.router.Provider)
+			if svcKey == "" {
+				svcKey = sr.router.Service
+			}
+			if isDokployPanelBackend(svcKey, svc) {
+				panelRouters[sr.name] = true
+			}
+		}
+		if len(panelRouters) > 0 {
 			sort.SliceStable(epHTTP, func(i, j int) bool {
 				return panelRouters[epHTTP[i].name] && !panelRouters[epHTTP[j].name]
 			})
@@ -594,21 +582,7 @@ func Compile(static *config.StaticConfig, dynamic *config.DynamicConfig, tuning 
 				continue
 			}
 
-			// Block untrusted docker/swarm routers from claiming reserved Dokploy panel hosts.
-			if len(reservedPanelHosts) > 0 && (sr.router.Provider == "docker" || sr.router.Provider == "swarm") {
-				hijacksPanel := false
-				for _, h := range rule.ExtractHosts(sr.router.Rule) {
-					if reservedPanelHosts[NormalizeHostASCII(h)] {
-						hijacksPanel = true
-						break
-					}
-				}
-				if hijacksPanel {
-					res.Warnings = append(res.Warnings, fmt.Sprintf("router %s (%s) skipped: cannot claim reserved Dokploy panel host", sr.name, sr.router.Provider))
-					continue
-				}
-			}
-
+			isUntrustedProvider := sr.router.Provider == "docker" || sr.router.Provider == "swarm"
 			var routes []mapRoute
 			if hosts, ok := extractPureHosts(node); ok {
 				for _, h := range hosts {
@@ -618,10 +592,19 @@ func Compile(static *config.StaticConfig, dynamic *config.DynamicConfig, tuning 
 			var clauses []rule.Clause
 			var cond string
 			var aclLines []string
-			if len(routes) == 0 {
+			if len(routes) > 0 {
+				if isUntrustedProvider && routesClaimReservedHost(routes, reservedPanelHosts) {
+					res.Warnings = append(res.Warnings, fmt.Sprintf("router %s (%s) skipped: cannot claim reserved Dokploy panel host", sr.name, sr.router.Provider))
+					continue
+				}
+			} else {
 				clauses, err = rule.ToDNF(node)
 				if err != nil {
 					res.Warnings = append(res.Warnings, fmt.Sprintf("router %s DNF error: %v", sr.name, err))
+					continue
+				}
+				if isUntrustedProvider && clausesClaimReservedHost(clauses, reservedPanelHosts) {
+					res.Warnings = append(res.Warnings, fmt.Sprintf("router %s (%s) skipped: cannot claim reserved Dokploy panel host", sr.name, sr.router.Provider))
 					continue
 				}
 				if routes = literalRoutes(clauses); len(routes) == 0 {
@@ -912,6 +895,10 @@ func compileHTTPBackend(
 			if ps := ParseDurationSeconds(ratePeriod); ps*2 > expireSec {
 				expireSec = ps * 2
 			}
+			// HAProxy timers cap at signed 32-bit milliseconds (~24.85d = 2147483s).
+			if expireSec > 2147483 {
+				expireSec = 2147483
+			}
 		}
 		if inFlightMax > 0 {
 			stores = append(stores, "conn_cur")
@@ -1056,18 +1043,28 @@ func compileHTTPBackend(
 			}
 		} else {
 			n := len(servers)
-			rrVar := "proc.rr_" + beID
+			// HAProxy variable names only permit [A-Za-z0-9_.]; replace hyphens from SafeID.
+			rrVar := "proc." + strings.ReplaceAll(SafeID("rr", beID), "-", "_")
+			// Initialize proc.rr once so var(...),add(1),mod(n) evaluates cleanly on the first request,
+			// then resolve a concrete healthy target index into txn.srv so Host and use-server always match.
+			fmt.Fprintf(sb, "    http-request set-var(%s) int(0) unless { var(%s) -m found }\n", rrVar, rrVar)
 			fmt.Fprintf(sb, "    http-request set-var(txn.rr) var(%s),add(1),mod(%d)\n", rrVar, n)
 			fmt.Fprintf(sb, "    http-request set-var(%s) var(txn.rr)\n", rrVar)
-			// Fallback Host in case the selected server is down and HAProxy falls back to balance.
+			for i := range servers {
+				fmt.Fprintf(sb, "    http-request set-var(txn.srv) int(%d) if { var(txn.rr) -m int eq %d } { srv_is_up(s%d) }\n", i, i, i)
+			}
+			for i := range servers {
+				fmt.Fprintf(sb, "    http-request set-var(txn.srv) int(%d) if !{ var(txn.srv) -m found } { srv_is_up(s%d) }\n", i, i)
+			}
+			// Fallback Host if all backend servers are currently down.
 			if hostTok, err := EscapeLogFormatToken(servers[0].hostHeader); err == nil && hostTok != "" {
 				fmt.Fprintf(sb, "    http-request set-header Host %s\n", hostTok)
 			}
 			for i, srv := range servers {
 				srvName := fmt.Sprintf("s%d", i)
 				if hostTok, err := EscapeLogFormatToken(srv.hostHeader); err == nil && hostTok != "" {
-					fmt.Fprintf(sb, "    http-request set-header Host %s if { var(txn.rr) -m int eq %d } { srv_is_up(%s) }\n", hostTok, i, srvName)
-					passHostUseServers = append(passHostUseServers, fmt.Sprintf("    use-server %s if { var(txn.rr) -m int eq %d } { srv_is_up(%s) }\n", srvName, i, srvName))
+					fmt.Fprintf(sb, "    http-request set-header Host %s if { var(txn.srv) -m int eq %d }\n", hostTok, i)
+					passHostUseServers = append(passHostUseServers, fmt.Sprintf("    use-server %s if { var(txn.srv) -m int eq %d }\n", srvName, i))
 				}
 			}
 		}
@@ -1200,6 +1197,9 @@ func compileHTTPBackend(
 		if svc.HAProxy != nil && svc.HAProxy.MaxConn > 0 {
 			maxConn = svc.HAProxy.MaxConn
 		}
+		if maxConn > 1_000_000 {
+			maxConn = 1_000_000
+		}
 		if maxConn > 0 {
 			line += fmt.Sprintf(" maxconn %d", maxConn)
 		}
@@ -1275,7 +1275,7 @@ func emitMiddlewareDirectives(
 				cond = "if { ssl_fc }"
 			}
 			if ValidatePortString(rs.Port) {
-				fmt.Fprintf(sb, "    http-request redirect location %s://%%[req.hdr(Host),field(1,:)]:%s%%[pathq] code %d %s\n", scheme, strings.TrimSpace(rs.Port), code, cond)
+				fmt.Fprintf(sb, "    http-request redirect location %s://%%[req.hdr(Host),host_only]:%s%%[pathq] code %d %s\n", scheme, strings.TrimSpace(rs.Port), code, cond)
 			} else {
 				fmt.Fprintf(sb, "    http-request redirect scheme %s code %d %s\n", scheme, code, cond)
 			}
@@ -1322,7 +1322,10 @@ func emitMiddlewareDirectives(
 			}
 		}
 		if len(valid) > 0 {
-			fmt.Fprintf(sb, "    http-request deny deny_status 403 unless { src %s }\n", strings.Join(valid, " "))
+			// Chunk into 32-CIDR ACL lines so >56 CIDRs never exceed HAProxy's 64-arg line limit.
+			aclName := SafeID("ipallow", mwName)
+			writeSourceACL(sb, aclName, "src", valid)
+			fmt.Fprintf(sb, "    http-request deny deny_status 403 unless %s\n", aclName)
 		} else {
 			// Fail-closed: an ipAllowList with empty/invalid sourceRange denies all traffic instead of failing open.
 			res.Warnings = append(res.Warnings, fmt.Sprintf("middleware %s ipAllowList has no valid sourceRange; failing closed (403)", mwName))
@@ -1362,22 +1365,37 @@ func emitMiddlewareDirectives(
 			}
 		}
 		multi := len(validPrefixes) > 1
-		spVar := SafeID("sp", mwName)
-		for _, pfx := range validPrefixes {
+		// HAProxy variable names only permit [A-Za-z0-9_.]; replace hyphens from SafeID.
+		spVar := strings.ReplaceAll(SafeID("sp", mwName), "-", "_")
+		if multi {
+			// Select matching prefix index exclusively from the original path before rewriting headers/path,
+			// so incoming client X-Forwarded-Prefix headers can never bypass prefix stripping.
+			for pIdx, pfx := range validPrefixes {
+				pfxTok, err2 := EscapeToken(pfx)
+				pfxSlashTok, err4 := EscapeToken(pfx + "/")
+				if err2 == nil && err4 == nil {
+					fmt.Fprintf(sb, "    http-request set-var(txn.%s) int(%d) if !{ var(txn.%s) -m found } { path -- %s } || !{ var(txn.%s) -m found } { path_beg -- %s }\n", spVar, pIdx+1, spVar, pfxTok, spVar, pfxSlashTok)
+				}
+			}
+			for pIdx, pfx := range validPrefixes {
+				escPfx := regexpEscapePath(pfx)
+				rxTok, err1 := EscapeToken("^" + escPfx + "(?:/(.*))?$")
+				pfxFmtTok, err3 := EscapeLogFormatToken(pfx)
+				if err1 == nil && err3 == nil {
+					fmt.Fprintf(sb, "    http-request set-header X-Forwarded-Prefix %s if { var(txn.%s) -m int eq %d }\n", pfxFmtTok, spVar, pIdx+1)
+					fmt.Fprintf(sb, "    http-request replace-path %s /\\1 if { var(txn.%s) -m int eq %d }\n", rxTok, spVar, pIdx+1)
+				}
+			}
+		} else if len(validPrefixes) == 1 {
+			pfx := validPrefixes[0]
 			escPfx := regexpEscapePath(pfx)
 			rxTok, err1 := EscapeToken("^" + escPfx + "(?:/(.*))?$")
 			pfxTok, err2 := EscapeToken(pfx)
 			pfxFmtTok, err3 := EscapeLogFormatToken(pfx)
 			pfxSlashTok, err4 := EscapeToken(pfx + "/")
 			if err1 == nil && err2 == nil && err3 == nil && err4 == nil {
-				if multi {
-					fmt.Fprintf(sb, "    http-request set-header X-Forwarded-Prefix %s if !{ var(txn.%s) -m found } { path -- %s } || !{ var(txn.%s) -m found } { path_beg -- %s }\n", pfxFmtTok, spVar, pfxTok, spVar, pfxSlashTok)
-					fmt.Fprintf(sb, "    http-request replace-path %s /\\1 if !{ var(txn.%s) -m found } { path -- %s } || !{ var(txn.%s) -m found } { path_beg -- %s }\n", rxTok, spVar, pfxTok, spVar, pfxSlashTok)
-					fmt.Fprintf(sb, "    http-request set-var(txn.%s) int(1) if !{ var(txn.%s) -m found } { req.hdr(X-Forwarded-Prefix) -m str -- %s }\n", spVar, spVar, pfxTok)
-				} else {
-					fmt.Fprintf(sb, "    http-request set-header X-Forwarded-Prefix %s if { path -- %s } || { path_beg -- %s }\n", pfxFmtTok, pfxTok, pfxSlashTok)
-					fmt.Fprintf(sb, "    http-request replace-path %s /\\1 if { path -- %s } || { path_beg -- %s }\n", rxTok, pfxTok, pfxSlashTok)
-				}
+				fmt.Fprintf(sb, "    http-request set-header X-Forwarded-Prefix %s if { path -- %s } || { path_beg -- %s }\n", pfxFmtTok, pfxTok, pfxSlashTok)
+				fmt.Fprintf(sb, "    http-request replace-path %s /\\1 if { path -- %s } || { path_beg -- %s }\n", rxTok, pfxTok, pfxSlashTok)
 			}
 		}
 	}
@@ -1457,6 +1475,9 @@ func emitMiddlewareDirectives(
 		if minBytes <= 0 {
 			minBytes = 1024
 		}
+		if minBytes > 10_485_760 {
+			minBytes = 10_485_760
+		}
 		sb.WriteString("    compression algo gzip\n")
 		fmt.Fprintf(sb, "    compression minsize-res %d\n", minBytes)
 		if len(allowedTypes) > 0 {
@@ -1465,7 +1486,11 @@ func emitMiddlewareDirectives(
 	}
 
 	if mw.Retry != nil && mw.Retry.Attempts > 0 {
-		fmt.Fprintf(sb, "    retries %d\n", mw.Retry.Attempts)
+		attempts := mw.Retry.Attempts
+		if attempts > 20 {
+			attempts = 20
+		}
+		fmt.Fprintf(sb, "    retries %d\n", attempts)
 	}
 
 	if mw.Headers != nil {
@@ -1708,19 +1733,28 @@ func writeTCPFrontend(
 	fmt.Fprintf(sb, "frontend %s\n", feID)
 	sb.WriteString("    mode tcp\n")
 	sb.WriteString("    no log\n")
-	limits.writeTCP(sb, ep, false)
+	extProxyEnabled, trustedProxyProtocolIPs := extractExternalProxyProtocol(ep)
+	proxyOpt := ""
+	if extProxyEnabled {
+		proxyOpt = " accept-proxy"
+	}
 	if terminatesTLS {
 		strictSNIOpt := ""
 		if opts.StealthDropUnmatched && !hasExplicitDefaultCert(dynamic) {
 			strictSNIOpt = " strict-sni"
 		}
-		fmt.Fprintf(sb, "    bind %s ssl crt-list %s%s\n", bindAddr, opts.CrtListPath, strictSNIOpt)
+		fmt.Fprintf(sb, "    bind %s%s ssl crt-list %s%s\n", bindAddr, proxyOpt, opts.CrtListPath, strictSNIOpt)
 	} else {
-		fmt.Fprintf(sb, "    bind %s\n", bindAddr)
-		if needsSNIInspect {
-			sb.WriteString("    tcp-request inspect-delay 5s\n")
-			sb.WriteString("    tcp-request content accept if { req_ssl_hello_type 1 }\n")
-		}
+		fmt.Fprintf(sb, "    bind %s%s\n", bindAddr, proxyOpt)
+	}
+	if len(trustedProxyProtocolIPs) > 0 {
+		writeSourceACL(sb, "trusted_proxy_protocol", "fc_src", trustedProxyProtocolIPs)
+		sb.WriteString("    tcp-request connection reject unless trusted_proxy_protocol\n")
+	}
+	limits.writeTCP(sb, ep, false, extProxyEnabled)
+	if !terminatesTLS && needsSNIInspect {
+		sb.WriteString("    tcp-request inspect-delay 5s\n")
+		sb.WriteString("    tcp-request content accept if { req_ssl_hello_type 1 }\n")
 	}
 
 	hasDefault := false
@@ -1773,6 +1807,7 @@ func writeSNIMultiplexFrontend(
 	dynamic *config.DynamicConfig,
 	ep *config.EntryPoint,
 	limits edgeLimits,
+	reservedPanelHosts map[string]bool,
 	opts Options,
 	res *CompileResult,
 ) {
@@ -1780,19 +1815,43 @@ func writeSNIMultiplexFrontend(
 	fmt.Fprintf(sb, "frontend %s\n", feID)
 	sb.WriteString("    mode tcp\n")
 	sb.WriteString("    no log\n")
-	fmt.Fprintf(sb, "    bind %s\n", bindAddr)
-	limits.writeTCP(sb, ep, true)
+	extProxyEnabled, trustedProxyProtocolIPs := extractExternalProxyProtocol(ep)
+	proxyOpt := ""
+	if extProxyEnabled {
+		proxyOpt = " accept-proxy"
+	}
+	fmt.Fprintf(sb, "    bind %s%s\n", bindAddr, proxyOpt)
+	if len(trustedProxyProtocolIPs) > 0 {
+		writeSourceACL(sb, "trusted_proxy_protocol", "fc_src", trustedProxyProtocolIPs)
+		sb.WriteString("    tcp-request connection reject unless trusted_proxy_protocol\n")
+	}
+	limits.writeTCP(sb, ep, true, extProxyEnabled)
 	sb.WriteString("    tcp-request inspect-delay 5s\n")
 	sb.WriteString("    tcp-request content accept if { req_ssl_hello_type 1 }\n")
 
-	// Collect all @file hostnames so untrusted docker/swarm TCP passthrough routers cannot hijack them.
-	fileHosts := make(map[string]bool)
+	// Collect all trusted @file HTTP/TCP hosts and panel hosts so untrusted docker/swarm passthrough
+	// routers can never hijack :443 TLS traffic belonging to @file applications or Dokploy.
+	reservedFileSNIs := make(map[string]bool, len(reservedPanelHosts))
+	for h := range reservedPanelHosts {
+		reservedFileSNIs[h] = true
+	}
 	if dynamic != nil && dynamic.HTTP != nil {
 		for _, rt := range dynamic.HTTP.Routers {
 			if rt != nil && (rt.Provider == "" || rt.Provider == "file") {
 				for _, h := range rule.ExtractHosts(rt.Rule) {
 					if norm := NormalizeHostASCII(h); norm != "" {
-						fileHosts[norm] = true
+						reservedFileSNIs[norm] = true
+					}
+				}
+			}
+		}
+	}
+	if dynamic != nil && dynamic.TCP != nil {
+		for _, rt := range dynamic.TCP.Routers {
+			if rt != nil && (rt.Provider == "" || rt.Provider == "file") {
+				for _, h := range rule.ExtractHosts(rt.Rule) {
+					if norm := NormalizeHostASCII(h); norm != "" && norm != "*" {
+						reservedFileSNIs[norm] = true
 					}
 				}
 			}
@@ -1803,24 +1862,6 @@ func writeSNIMultiplexFrontend(
 		if tr.router.TLS == nil || !tr.router.TLS.Passthrough {
 			continue
 		}
-		// Prevent untrusted docker/swarm containers from hijacking :443 via HostSNIRegexp or @file host SNIs.
-		if tr.router.Provider == "docker" || tr.router.Provider == "swarm" {
-			if strings.Contains(strings.ToLower(tr.router.Rule), "hostsniregexp") {
-				res.Warnings = append(res.Warnings, fmt.Sprintf("tcp passthrough %s skipped: HostSNIRegexp not permitted from %s provider", tr.name, tr.router.Provider))
-				continue
-			}
-			hijacksFile := false
-			for _, h := range rule.ExtractHosts(tr.router.Rule) {
-				if fileHosts[NormalizeHostASCII(h)] {
-					hijacksFile = true
-					break
-				}
-			}
-			if hijacksFile {
-				res.Warnings = append(res.Warnings, fmt.Sprintf("tcp passthrough %s skipped: cannot claim @file host SNI", tr.name))
-				continue
-			}
-		}
 		node, err := rule.Parse(tr.router.Rule)
 		if err != nil {
 			continue
@@ -1828,6 +1869,16 @@ func writeSNIMultiplexFrontend(
 		clauses, err := rule.ToDNF(node)
 		if err != nil {
 			continue
+		}
+		// Enforce normalized DNF ownership on untrusted docker/swarm passthrough routers:
+		// every clause must carry at least one non-negated literal HostSNI(...) that does not collide
+		// with @file HTTP/TCP hosts or Dokploy panel hosts (blocks !HostSNI, !!HostSNI, HostSNI(*),
+		// HostSNIRegexp, and non-SNI catch-alls like ClientIP("0.0.0.0/0")).
+		if tr.router.Provider == "docker" || tr.router.Provider == "swarm" {
+			if reason := validateUntrustedSNIPassthrough(clauses, reservedFileSNIs); reason != "" {
+				res.Warnings = append(res.Warnings, fmt.Sprintf("tcp passthrough %s (%s) skipped: %s", tr.name, tr.router.Provider, reason))
+				continue
+			}
 		}
 		beID := SafeID("be_tcp", tr.name+"_"+epName)
 		if !compiled[beID] {
@@ -2679,8 +2730,132 @@ func writeChunkedHostACL(sb *strings.Builder, aclName string, hosts []string, ch
 		if end > len(hosts) {
 			end = len(hosts)
 		}
-		fmt.Fprintf(sb, "    acl %s req.hdr(host),field(1,:),lower -m str -- %s\n", aclName, strings.Join(hosts[i:end], " "))
+		fmt.Fprintf(sb, "    acl %s req.hdr(host),host_only,lower -m str -- %s\n", aclName, strings.Join(hosts[i:end], " "))
 	}
+}
+
+func extractExternalProxyProtocol(ep *config.EntryPoint) (enabled bool, trustedIPs []string) {
+	if ep == nil || ep.ProxyProtocol == nil {
+		return false, nil
+	}
+	if ep.ProxyProtocol.Insecure {
+		return true, nil
+	}
+	for _, cidr := range ep.ProxyProtocol.TrustedIPs {
+		if ValidateIPOrCIDR(cidr) {
+			trustedIPs = append(trustedIPs, strings.TrimSpace(cidr))
+		}
+	}
+	return len(trustedIPs) > 0, trustedIPs
+}
+
+func collectReservedPanelHosts(dynamic *config.DynamicConfig) map[string]bool {
+	reserved := make(map[string]bool)
+	if dynamic == nil || dynamic.HTTP == nil {
+		return reserved
+	}
+	for _, rt := range dynamic.HTTP.Routers {
+		if rt == nil || (rt.Provider != "" && rt.Provider != "file") {
+			continue
+		}
+		svcKey, svc, _ := config.ResolveServiceRef(dynamic.HTTP.Services, rt.Service, rt.Provider)
+		if svcKey == "" {
+			svcKey = rt.Service
+		}
+		if !isDokployPanelBackend(svcKey, svc) {
+			continue
+		}
+		for _, h := range rule.ExtractHosts(rt.Rule) {
+			if norm := NormalizeHostASCII(h); norm != "" {
+				reserved[norm] = true
+			}
+		}
+	}
+	return reserved
+}
+
+func routesClaimReservedHost(routes []mapRoute, reserved map[string]bool) bool {
+	if len(reserved) == 0 {
+		return false
+	}
+	for _, r := range routes {
+		if reserved[NormalizeHostASCII(r.host)] {
+			return true
+		}
+	}
+	return false
+}
+
+func clausesClaimReservedHost(clauses []rule.Clause, reserved map[string]bool) bool {
+	if len(reserved) == 0 {
+		return false
+	}
+	for _, clause := range clauses {
+		for _, lit := range clause {
+			if lit.Negated || lit.Matcher == nil {
+				continue
+			}
+			switch strings.ToLower(lit.Matcher.Name) {
+			case "host":
+				for _, arg := range lit.Matcher.Args {
+					if reserved[NormalizeHostASCII(arg)] {
+						return true
+					}
+				}
+			case "hostregexp":
+				for _, arg := range lit.Matcher.Args {
+					conv := rule.ConvertTraefikRegexp(strings.TrimSpace(arg))
+					rx, err := regexp.Compile("(?i)" + conv)
+					if err != nil {
+						return true
+					}
+					for host := range reserved {
+						if rx.MatchString(host) {
+							return true
+						}
+					}
+				}
+			}
+		}
+	}
+	return false
+}
+
+func validateUntrustedSNIPassthrough(clauses []rule.Clause, reservedSNIs map[string]bool) string {
+	if len(clauses) == 0 {
+		return "empty TCP passthrough rule"
+	}
+	for _, clause := range clauses {
+		hasPositiveHostSNI := false
+		for _, lit := range clause {
+			if lit.Matcher == nil {
+				continue
+			}
+			name := strings.ToLower(lit.Matcher.Name)
+			if name == "hostsniregexp" {
+				return "HostSNIRegexp is not permitted from docker/swarm provider"
+			}
+			if name == "hostsni" && !lit.Negated {
+				if len(lit.Matcher.Args) == 0 {
+					return "empty HostSNI matcher"
+				}
+				for _, raw := range lit.Matcher.Args {
+					norm := NormalizeHostASCII(raw)
+					if norm == "" || norm == "*" {
+						return "wildcard HostSNI(*) is not permitted from docker/swarm provider"
+					}
+					if reservedSNIs[norm] {
+						return fmt.Sprintf("cannot claim reserved @file or panel SNI %q", norm)
+					}
+				}
+				hasPositiveHostSNI = true
+			}
+		}
+		if !hasPositiveHostSNI {
+			return "every clause must specify an explicit positive HostSNI(...) matcher"
+		}
+	}
+	return ""
 }
 
 func collectConfiguredDomainHosts(static *config.StaticConfig, dynamic *config.DynamicConfig) []string {

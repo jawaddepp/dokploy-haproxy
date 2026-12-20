@@ -296,6 +296,29 @@ func (m *Manager) SyncStaticAndCustom(static *config.StaticConfig, dynamic *conf
 	for _, storePath := range sortedStorages {
 		m.storeMu.Lock()
 		store, err := loadAcmeStoreStrict(storePath)
+		// Guard against a transient 0-byte/whitespace read on a previously populated acme.json
+		// (e.g. non-atomic external rewrite) while preserving normal empty-file bootstrap.
+		if err == nil && len(store) == 0 {
+			if prev, hadPrev := m.lastGoodStores[storePath]; hadPrev && len(prev) > 0 {
+				for attempt := 0; attempt < 3; attempt++ {
+					m.storeMu.Unlock()
+					time.Sleep(50 * time.Millisecond)
+					m.storeMu.Lock()
+					retryStore, retryErr := loadAcmeStoreStrict(storePath)
+					if retryErr != nil {
+						err = retryErr
+						break
+					}
+					if len(retryStore) > 0 {
+						store = retryStore
+						break
+					}
+				}
+				if err == nil && len(store) == 0 {
+					err = fmt.Errorf("unexpected empty/truncated acme store (previously held %d resolver entries)", len(prev))
+				}
+			}
+		}
 		m.storeMu.Unlock()
 		if err != nil {
 			// Retain previous valid store snapshot on transient read/JSON parse error so live customer TLS certs are NEVER evicted.
@@ -732,12 +755,20 @@ func (m *Manager) obtainAndInstallCert(ctx context.Context, resolverName string,
 	}
 
 	sniNames := filterValidSNINames(collectStoredDomainNames(stored.Domain, res.Certificate))
-	if err := m.appendCrtListEntry(outPath, sniNames); err != nil {
+	sniListChanged, err := m.appendCrtListEntry(outPath, sniNames)
+	if err != nil {
 		return fmt.Errorf("update crt-list: %w", err)
 	}
 
 	if m.pusher != nil {
-		if pushErr := m.pusher.PushCertZeroReload(outPath, m.crtListPath, combined, sniNames); pushErr != nil {
+		if sniListChanged {
+			// When an existing cert's SNI filter list changed (e.g. newly added SAN on renewal),
+			// HAProxy's runtime `set ssl cert` updates PEM bytes but keeps the old in-memory crt-list
+			// SNI filter. Perform a hitless reload so the new SANs take effect immediately.
+			if reloadErr := m.pusher.ForceReload(); reloadErr != nil {
+				return fmt.Errorf("reload for updated SANs failed: %w", reloadErr)
+			}
+		} else if pushErr := m.pusher.PushCertZeroReload(outPath, m.crtListPath, combined, sniNames); pushErr != nil {
 			log.Printf("[acme] runtime socket push failed (%v); falling back to hitless reload", pushErr)
 			if reloadErr := m.pusher.ForceReload(); reloadErr != nil {
 				return fmt.Errorf("push cert failed (%v) and fallback reload failed: %w", pushErr, reloadErr)
@@ -747,7 +778,7 @@ func (m *Manager) obtainAndInstallCert(ctx context.Context, resolverName string,
 	return nil
 }
 
-func (m *Manager) appendCrtListEntry(certPath string, sniNames []string) error {
+func (m *Manager) appendCrtListEntry(certPath string, sniNames []string) (existingSNIChanged bool, err error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	raw, _ := os.ReadFile(m.crtListPath)
@@ -765,6 +796,9 @@ func (m *Manager) appendCrtListEntry(certPath string, sniNames []string) error {
 	replaced := false
 	for i, l := range lines {
 		if strings.HasPrefix(l, certPath+" ") || l == certPath {
+			if l != newLine {
+				existingSNIChanged = true
+			}
 			lines[i] = newLine
 			replaced = true
 			break
@@ -779,7 +813,7 @@ func (m *Manager) appendCrtListEntry(certPath string, sniNames []string) error {
 	}
 	content := strings.Join(lines, "\n") + "\n"
 	if err := writeFileAtomic(m.crtListPath, []byte(content), 0o644); err != nil {
-		return err
+		return false, err
 	}
 	sum := sha256.Sum256([]byte(content))
 	m.lastCrtHash = hex.EncodeToString(sum[:])
@@ -799,7 +833,7 @@ func (m *Manager) appendCrtListEntry(certPath string, sniNames []string) error {
 		m.summary.ACME++
 	}
 	m.summary.Total = m.summary.Custom + m.summary.ACME
-	return nil
+	return existingSNIChanged, nil
 }
 
 func (m *Manager) acmeCertFilePath(resolver, mainDomain string) string {

@@ -347,8 +347,10 @@ func TestAntiSpoofingForwardHeadersAndFailClosedIPAllowList(t *testing.T) {
 		"    http-request del-header Forwarded\n    http-request set-header X-Forwarded-For %[src]\n    http-request set-header X-Real-IP %[src]\n    http-request set-header X-Forwarded-Proto http\n",
 		// Trusted proxy frontend strips forwarding headers from untrusted peers only
 		"    acl trusted_fwd_proxy src 173.245.48.0/20\n    http-request del-header X-Forwarded-For if !trusted_fwd_proxy\n",
-		// VPN IPv4 + IPv6 allowlist
-		"    http-request deny deny_status 403 unless { src 100.64.0.0/10 fd7a:115c:a1e0::/48 }\n",
+		// VPN IPv4 + IPv6 allowlist (chunked named ACL)
+		"    acl ipallow_vpn-only_file_",
+		" src 100.64.0.0/10 fd7a:115c:a1e0::/48\n",
+		"    http-request deny deny_status 403 unless ipallow_vpn-only_file_",
 		// Invalid/empty ipAllowList MUST fail closed (403), never fail open
 		"    http-request deny deny_status 403\n",
 	}
@@ -665,5 +667,193 @@ func TestGhostModeScale100HostsRedirectsAndACME(t *testing.T) {
 	// M7: Strict webhook path regex at edge
 	if !strings.Contains(res.Config, "acl __stealth_wh_deploy path_reg ^/api/deploy/(compose/)?[A-Za-z0-9._~-]+$") {
 		t.Errorf("expected strict webhook path_reg ACL")
+	}
+}
+
+func TestUntrustedDockerRoutersCannotHijackPanelHostsOrSNIPassthrough(t *testing.T) {
+	static := &config.StaticConfig{
+		EntryPoints: map[string]*config.EntryPoint{
+			"web":       {Address: ":80"},
+			"websecure": {Address: ":443"},
+		},
+	}
+	dyn := config.NewDynamicConfig()
+	dyn.HTTP.Services["dokploy-service-app@file"] = &config.HTTPService{
+		Provider:     "file",
+		LoadBalancer: &config.HTTPLoadBalancer{Servers: []config.HTTPServer{{URL: "http://dokploy:3000"}}},
+	}
+	dyn.HTTP.Services["evil-svc@docker"] = &config.HTTPService{
+		Provider:     "docker",
+		LoadBalancer: &config.HTTPLoadBalancer{Servers: []config.HTTPServer{{URL: "http://10.0.9.9:8080"}}},
+	}
+	dyn.HTTP.Services["app-svc@file"] = &config.HTTPService{
+		Provider:     "file",
+		LoadBalancer: &config.HTTPLoadBalancer{Servers: []config.HTTPServer{{URL: "http://10.0.1.2:8080"}}},
+	}
+	// Panel router defined ONLY on websecure, with NO StealthEntryPath set.
+	dyn.HTTP.Routers["dokploy-router-app@file"] = &config.HTTPRouter{
+		Provider:    "file",
+		EntryPoints: []string{"websecure"},
+		Rule:        "Host(`panel.prod.example`)",
+		Service:     "dokploy-service-app@file",
+		TLS:         &config.RouterTLS{},
+	}
+	dyn.HTTP.Routers["app-file@file"] = &config.HTTPRouter{
+		Provider:    "file",
+		EntryPoints: []string{"websecure"},
+		Rule:        "Host(`pay.prod.example`)",
+		Service:     "app-svc@file",
+		TLS:         &config.RouterTLS{},
+	}
+	// Untrusted docker HTTP attempts: exact Host on :80, double-negated !!Host, HostRegexp, and pure-host fast path
+	dyn.HTTP.Routers["hijack-web@docker"] = &config.HTTPRouter{
+		Provider:    "docker",
+		EntryPoints: []string{"web"},
+		Rule:        "Host(`panel.prod.example`)",
+		Service:     "evil-svc@docker",
+		Priority:    999999,
+	}
+	dyn.HTTP.Routers["hijack-dneg@docker"] = &config.HTTPRouter{
+		Provider:    "docker",
+		EntryPoints: []string{"websecure"},
+		Rule:        "!!Host(`panel.prod.example`)",
+		Service:     "evil-svc@docker",
+		Priority:    999999,
+		TLS:         &config.RouterTLS{},
+	}
+	dyn.HTTP.Routers["hijack-re@docker"] = &config.HTTPRouter{
+		Provider:    "docker",
+		EntryPoints: []string{"websecure"},
+		Rule:        "HostRegexp(`.*panel.*`)",
+		Service:     "evil-svc@docker",
+		Priority:    999999,
+		TLS:         &config.RouterTLS{},
+	}
+	// Legitimate docker HTTP router on unrelated host must still compile.
+	dyn.HTTP.Routers["tenant-ok@docker"] = &config.HTTPRouter{
+		Provider:    "docker",
+		EntryPoints: []string{"web", "websecure"},
+		Rule:        "Host(`tenant.prod.example`)",
+		Service:     "evil-svc@docker",
+		TLS:         &config.RouterTLS{},
+	}
+
+	// Untrusted docker TCP passthrough attempts on :443
+	dyn.TCP.Services["evil-tcp@docker"] = &config.TCPService{
+		Provider:     "docker",
+		LoadBalancer: &config.TCPLoadBalancer{Servers: []config.TCPServer{{Address: "10.0.9.9:8443"}}},
+	}
+	dyn.TCP.Routers["tcp-neg@docker"] = &config.TCPRouter{
+		Provider: "docker", EntryPoints: []string{"websecure"}, Service: "evil-tcp@docker",
+		Rule: "!HostSNI(`never.example`)", TLS: &config.TCPRouterTLS{Passthrough: true},
+	}
+	dyn.TCP.Routers["tcp-clientip@docker"] = &config.TCPRouter{
+		Provider: "docker", EntryPoints: []string{"websecure"}, Service: "evil-tcp@docker",
+		Rule: "ClientIP(`0.0.0.0/0`)", TLS: &config.TCPRouterTLS{Passthrough: true},
+	}
+	dyn.TCP.Routers["tcp-wild@docker"] = &config.TCPRouter{
+		Provider: "docker", EntryPoints: []string{"websecure"}, Service: "evil-tcp@docker",
+		Rule: "HostSNI(`*`)", TLS: &config.TCPRouterTLS{Passthrough: true},
+	}
+	dyn.TCP.Routers["tcp-collide-file@docker"] = &config.TCPRouter{
+		Provider: "docker", EntryPoints: []string{"websecure"}, Service: "evil-tcp@docker",
+		Rule: "HostSNI(`pay.prod.example`)", TLS: &config.TCPRouterTLS{Passthrough: true},
+	}
+	dyn.TCP.Routers["tcp-tenant-ok@docker"] = &config.TCPRouter{
+		Provider: "docker", EntryPoints: []string{"websecure"}, Service: "evil-tcp@docker",
+		Rule: "HostSNI(`mtls.tenant.example`)", TLS: &config.TCPRouterTLS{Passthrough: true},
+	}
+
+	res, err := Compile(static, dyn, config.DefaultTuning(), Options{MapsDir: t.TempDir()})
+	if err != nil {
+		t.Fatalf("Compile failed: %v", err)
+	}
+	for _, blocked := range []string{
+		"be_hijack-web_docker",
+		"be_hijack-dneg_docker",
+		"be_hijack-re_docker",
+		"be_tcp_tcp-neg_docker",
+		"be_tcp_tcp-clientip_docker",
+		"be_tcp_tcp-wild_docker",
+		"be_tcp_tcp-collide-file_docker",
+	} {
+		if strings.Contains(res.Config, blocked) {
+			t.Errorf("blocked untrusted router %q leaked into config:\n%s", blocked, res.Config)
+		}
+	}
+	allOutput := res.Config
+	for _, content := range res.Maps {
+		allOutput += "\n" + content
+	}
+	if !strings.Contains(allOutput, "tenant.prod.example") {
+		t.Errorf("legitimate docker HTTP router missing from config and maps:\n%s", allOutput)
+	}
+	if strings.Contains(allOutput, "be_hijack-web_docker") {
+		t.Errorf("hijack-web leaked into maps:\n%s", allOutput)
+	}
+	if !strings.Contains(res.Config, "mtls.tenant.example") {
+		t.Errorf("legitimate docker TCP passthrough router missing")
+	}
+}
+
+func TestExternalProxyProtocolOnMultiplexedTLSAndTCP(t *testing.T) {
+	static := &config.StaticConfig{
+		EntryPoints: map[string]*config.EntryPoint{
+			"websecure": {
+				Address:       ":443",
+				HTTP3:         &config.EntryPointHTTP3{AdvertisedPort: 443},
+				ProxyProtocol: &config.ProxyProtocolCfg{TrustedIPs: []string{"198.51.100.10"}},
+			},
+			"pg": {
+				Address:       ":5432",
+				ProxyProtocol: &config.ProxyProtocolCfg{TrustedIPs: []string{"198.51.100.10"}},
+			},
+		},
+	}
+	dyn := config.NewDynamicConfig()
+	dyn.HTTP.Services["app@file"] = &config.HTTPService{
+		Provider:     "file",
+		LoadBalancer: &config.HTTPLoadBalancer{Servers: []config.HTTPServer{{URL: "http://127.0.0.1:8080"}}},
+	}
+	dyn.HTTP.Routers["app@file"] = &config.HTTPRouter{
+		Provider: "file", EntryPoints: []string{"websecure"}, Rule: "Host(`app.test`)", Service: "app@file", TLS: &config.RouterTLS{},
+	}
+	dyn.TCP.Services["sni@file"] = &config.TCPService{
+		Provider:     "file",
+		LoadBalancer: &config.TCPLoadBalancer{Servers: []config.TCPServer{{Address: "127.0.0.1:8443"}}},
+	}
+	dyn.TCP.Routers["sni@file"] = &config.TCPRouter{
+		Provider: "file", EntryPoints: []string{"websecure"}, Rule: "HostSNI(`sni.test`)", Service: "sni@file", TLS: &config.TCPRouterTLS{Passthrough: true},
+	}
+	dyn.TCP.Services["pg@file"] = &config.TCPService{
+		Provider:     "file",
+		LoadBalancer: &config.TCPLoadBalancer{Servers: []config.TCPServer{{Address: "127.0.0.1:5432"}}},
+	}
+	dyn.TCP.Routers["pg@file"] = &config.TCPRouter{
+		Provider: "file", EntryPoints: []string{"pg"}, Rule: "HostSNI(`*`)", Service: "pg@file",
+	}
+
+	res, err := Compile(static, dyn, config.DefaultTuning(), Options{})
+	if err != nil {
+		t.Fatalf("Compile failed: %v", err)
+	}
+	for _, needle := range []string{
+		"bind *:443 accept-proxy",
+		"bind *:5432 accept-proxy",
+		"acl trusted_proxy_protocol fc_src 198.51.100.10",
+		"tcp-request connection reject unless trusted_proxy_protocol",
+		"tcp-request session track-sc1 src,ipmask(32,64) table be_edge_limits unless edge_exempt",
+	} {
+		if !strings.Contains(res.Config, needle) {
+			t.Errorf("expected %q in config:\n%s", needle, res.Config)
+		}
+	}
+	if strings.Contains(res.Config, "quic4@") || strings.Contains(res.Config, "alt-svc") {
+		t.Errorf("HTTP/3 direct UDP must be suppressed when external PROXY protocol is active:\n%s", res.Config)
+	}
+	for _, line := range strings.Split(res.Config, "\n") {
+		if strings.Contains(line, "acl edge_exempt ") && strings.Contains(line, "198.51.100.10") {
+			t.Errorf("external ProxyProtocol peer must NOT be exempted in edge_exempt: %s", line)
+		}
 	}
 }
