@@ -12,6 +12,8 @@ set -eu
 #   DOKPLOY_ENTRY_PATH   Custom fixed secret path segment (8-128 chars, e.g. mySecretPortal2026)
 #                        If omitted, a cryptographically random 24-char string is generated once
 #                        and persisted in /etc/dokploy/entry-path across restarts and upgrades.
+#   DOKPLOY_SKIP_SYSCTL  Set to 1 to leave Linux network settings untouched.
+#   DOKPLOY_FORCE_SYSCTL Set to 1 to reapply an unchanged network profile.
 #   ADVERTISE_ADDR       Override Docker Swarm / server IP address.
 #   DOKPLOY_IMAGE        Override panel image (default: ghcr.io/jawaddepp/dokploy-haproxy/panel:latest)
 #   HAPROXY_IMAGE_FULL   Override HAProxy image (default: ghcr.io/jawaddepp/dokploy-haproxy/proxy:3.5.1)
@@ -174,25 +176,78 @@ detect_public_ip() {
     printf '%s' ""
 }
 
-enable_tcp_bbr() {
+enable_tcp_bbr() (
     if [ "${DOKPLOY_SKIP_SYSCTL:-0}" = "1" ]; then
         log "Skipping host sysctl tuning (DOKPLOY_SKIP_SYSCTL=1)."
         return 0
     fi
-    if ! command_exists sysctl; then
+    command_exists sysctl || return 0
+
+    # Probe actual kernel support, including minimal kernels without BBR.
+    has_bbr() {
+        sysctl -n net.ipv4.tcp_available_congestion_control 2>/dev/null | grep -qw bbr
+    }
+    if ! has_bbr && command_exists modprobe; then
+        modprobe tcp_bbr 2>/dev/null || true
+    fi
+    network_setting() {
+        current="$(sysctl -n "$1" 2>/dev/null)" || return 0
+        value="$2"
+        if [ "${3:-}" = "minimum" ] && [ "$current" -gt "$value" ] 2>/dev/null; then
+            value="$current"
+        fi
+        printf '%s = %s\n' "$1" "$value"
+    }
+
+    cfg=/etc/sysctl.d/99-dokploy-haproxy.conf
+    if ! mkdir -p /etc/sysctl.d || ! tmp="$(mktemp "$cfg.XXXXXX")"; then
+        warn "Cannot write the Linux network profile. Keeping current settings."
         return 0
     fi
-    if sysctl -n net.ipv4.tcp_available_congestion_control 2>/dev/null | grep -qw bbr || modprobe tcp_bbr 2>/dev/null; then
-        cat > /etc/sysctl.d/99-dokploy-haproxy.conf <<'EOF'
-net.core.default_qdisc = fq
-net.ipv4.tcp_congestion_control = bbr
-net.core.somaxconn = 65535
-net.ipv4.tcp_fastopen = 3
-EOF
-        sysctl --system >/dev/null 2>&1 || true
-        ok "Enabled Linux TCP BBR + fq qdisc + TCP Fast Open."
+    trap 'rm -f "$tmp"' EXIT
+    trap 'exit 1' HUP INT TERM
+    {
+        if has_bbr; then
+            network_setting net.core.default_qdisc fq
+            network_setting net.ipv4.tcp_congestion_control bbr
+        fi
+        network_setting net.ipv4.tcp_syncookies 1
+        network_setting net.core.somaxconn 65535 minimum
+        network_setting net.core.netdev_max_backlog 32768 minimum
+        network_setting net.ipv4.tcp_max_syn_backlog 65535 minimum
+        # Raise socket buffer ceilings for QUIC without reserving memory per socket.
+        network_setting net.core.rmem_max 16777216 minimum
+        network_setting net.core.wmem_max 16777216 minimum
+        network_setting net.ipv4.tcp_fastopen 3
+        network_setting net.ipv4.tcp_slow_start_after_idle 0
+        if [ "$(sysctl -n net.ipv4.tcp_timestamps 2>/dev/null || true)" = 1 ]; then
+            network_setting net.ipv4.tcp_tw_reuse 1
+        fi
+        # Respect any custom ephemeral range, including a wider operator-set range.
+        case "$(sysctl -n net.ipv4.ip_local_port_range 2>/dev/null || true)" in
+            32768[[:space:]]*60999|16384[[:space:]]*65535)
+                network_setting net.ipv4.ip_local_port_range "16384 65535" ;;
+        esac
+    } > "$tmp" || { warn "Cannot prepare the Linux network profile."; return 0; }
+
+    if [ ! -s "$tmp" ]; then
+        warn "No supported Linux network settings found."
+        return 0
+    elif cmp -s "$tmp" "$cfg"; then
+        if [ "${DOKPLOY_FORCE_SYSCTL:-0}" != 1 ]; then
+            log "Linux network profile unchanged."
+            return 0
+        fi
+    elif ! chmod 0644 "$tmp" || ! mv -f "$tmp" "$cfg"; then
+        warn "Cannot install the Linux network profile."
+        return 0
     fi
-}
+    if sysctl --system >/dev/null 2>&1; then
+        ok "Applied Linux TCP and QUIC network settings."
+    else
+        warn "Some sysctl settings failed. Check sysctl --system and $cfg."
+    fi
+)
 
 check_port_conflict() {
     port="$1"
@@ -541,6 +596,7 @@ EOF
     log "Starting dokploy-haproxy (HAProxy 3.5 with Edge Ghost Mode)..."
     docker run -d \
         --name dokploy-haproxy \
+        --ulimit nofile=1048576:1048576 \
         --restart unless-stopped \
         --network dokploy-network \
         --network-alias dokploy-haproxy \

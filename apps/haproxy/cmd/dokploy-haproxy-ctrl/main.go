@@ -35,29 +35,29 @@ import (
 )
 
 type controller struct {
-	mu              sync.RWMutex
-	staticPath      string
-	dynamicDir      string
-	tuningPath      string
-	luaAuthPath     string
-	sniSockPrefix   string
-	accessLogPath   string
-	haproxyMgr      *haproxy.Manager
-	acmeMgr         *acme.Manager
-	authSrv         *auth.Server
-	apiSrv          *api.Server
-	logSink         *accesslog.Sink
-	dockerWatch     *docker.Watcher
-	dockerCancel    context.CancelFunc
-	dockerOpts      docker.Options
-	lastGoodStatic  *config.StaticConfig
-	currentDyn      *config.DynamicConfig
-	currentTune     config.TuningConfig
-	warnings        []string
-	reconcileCh     chan struct{}
-	retryTimerMu    sync.Mutex
-	retryTimer      *time.Timer
-	retryBackoff    time.Duration
+	mu             sync.RWMutex
+	staticPath     string
+	dynamicDir     string
+	tuningPath     string
+	luaAuthPath    string
+	sniSockPrefix  string
+	accessLogPath  string
+	haproxyMgr     *haproxy.Manager
+	acmeMgr        *acme.Manager
+	authSrv        *auth.Server
+	apiSrv         *api.Server
+	logSink        *accesslog.Sink
+	dockerWatch    *docker.Watcher
+	dockerCancel   context.CancelFunc
+	dockerOpts     docker.Options
+	lastGoodStatic *config.StaticConfig
+	currentDyn     *config.DynamicConfig
+	currentTune    config.TuningConfig
+	warnings       []string
+	reconcileCh    chan struct{}
+	retryTimerMu   sync.Mutex
+	retryTimer     *time.Timer
+	retryBackoff   time.Duration
 }
 
 func (c *controller) HAProxyStatus() haproxy.StatusSnapshot { return c.haproxyMgr.Status() }
@@ -177,6 +177,10 @@ func (c *controller) reconcile(ctx context.Context) {
 	tuning := config.DefaultTuning().Merge(staticCfg.HAProxy)
 	if fileTuning, tErr := config.LoadTuningConfig(c.tuningPath); tErr != nil {
 		warnings = append(warnings, tErr.Error())
+		// A malformed edit must not drop the previously applied limits or exemptions.
+		if previous := c.CurrentTuning(); previous.MaxConn > 0 {
+			tuning = previous
+		}
 	} else {
 		tuning = tuning.Merge(fileTuning)
 	}
@@ -240,7 +244,12 @@ func (c *controller) reconcile(ctx context.Context) {
 
 	// Compile HAProxy configuration (workers drop privileges to haproxy + chroot auto when running as root)
 	runAsRoot := os.Geteuid() == 0
+	var nofile syscall.Rlimit
+	if err := syscall.Getrlimit(syscall.RLIMIT_NOFILE, &nofile); err != nil {
+		warnings = append(warnings, "read RLIMIT_NOFILE: "+err.Error())
+	}
 	compiled, err := compiler.Compile(staticCfg, merged, tuning, compiler.Options{
+		NoFileLimit:          nofile.Max,
 		AdminSocketPath:      "/var/run/haproxy/admin.sock",
 		CrtListPath:          c.acmeMgr.CrtListPath(),
 		MapsDir:              "/var/lib/dokploy-haproxy/maps",

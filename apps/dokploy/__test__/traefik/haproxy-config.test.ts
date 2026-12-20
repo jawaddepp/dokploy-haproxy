@@ -1,9 +1,16 @@
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import {
+	existsSync,
+	mkdtempSync,
+	readFileSync,
+	rmSync,
+	writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import {
 	DEFAULT_HAPROXY_TUNING,
 	haproxyTuningSchema,
+	readGeneratedHaproxyConfig,
 	readHaproxyTuning,
 	writeHaproxyTuning,
 } from "@dokploy/server/services/haproxy";
@@ -17,6 +24,7 @@ import {
 	PROXY_CONTAINER_NAME,
 	PROXY_ENGINE,
 } from "@dokploy/server/setup/proxy-config";
+import * as processUtils from "@dokploy/server/utils/process/execAsync";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 const tempDirs: string[] = [];
@@ -40,6 +48,7 @@ vi.mock("@dokploy/server/constants", async (importOriginal) => {
 });
 
 afterEach(() => {
+	vi.restoreAllMocks();
 	for (const d of tempDirs.splice(0)) {
 		rmSync(d, { recursive: true, force: true });
 	}
@@ -129,6 +138,13 @@ describe("haproxyTuningSchema & persistence", () => {
 		const updated = await writeHaproxyTuning({
 			...DEFAULT_HAPROXY_TUNING,
 			maxconn: 25000,
+			enableFloodProtection: false,
+			maxServerConn: 0,
+			connRatePerIP: 0,
+			httpErrRatePerIP: 12,
+			trustedProxies: ["192.0.2.1", "2001:db8::/32"],
+			customGlobal: ["tune.quic.fe.tx.udp-gso off"],
+			customDefaults: ["timeout queue 6s"],
 			tlsMinVersion: "TLSv1.3",
 			enableCompression: true,
 			hstsMaxAge: 31536000,
@@ -140,9 +156,131 @@ describe("haproxyTuningSchema & persistence", () => {
 		expect(readFileSync(file, "utf8")).toContain("maxconn: 25000");
 
 		const reloaded = await readHaproxyTuning();
+		expect(reloaded).toEqual(updated);
 		expect(reloaded.maxconn).toBe(25000);
 		expect(reloaded.tlsMinVersion).toBe("TLSv1.3");
 		expect(reloaded.enableCompression).toBe(true);
 		expect(reloaded.hstsMaxAge).toBe(31536000);
+	});
+});
+
+describe("edge traffic limits", () => {
+	it("merges old files with native defaults and preserves individual opt-outs", () => {
+		expect(haproxyTuningSchema.parse({ maxconn: 12345 })).toMatchObject({
+			maxServerConn: 8192,
+			enableFloodProtection: true,
+			floodTableSize: 100_000,
+			maxConnPerIP: 1024,
+			connRatePerIP: 3000,
+			httpReqRatePerIP: 20_000,
+			httpErrRatePerIP: 2000,
+			trustedProxies: [],
+		});
+		const overrides = {
+			maxServerConn: 0,
+			maxConnPerIP: 0,
+			connRatePerIP: 0,
+			httpReqRatePerIP: 0,
+			httpErrRatePerIP: 0,
+			trustedProxies: [
+				"192.0.2.1",
+				"2001:db8::1",
+				"10.0.0.0/8",
+				"2001:db8::/32",
+			],
+		};
+		expect(haproxyTuningSchema.parse(overrides)).toMatchObject(overrides);
+	});
+
+	it("rejects invalid table sizes, ceilings, directives and address lists", () => {
+		for (const invalid of [
+			{ maxServerConn: -1 },
+			{ floodTableSize: 1023 },
+			{ floodTableSize: 1_000_001 },
+			{ maxConnPerIP: 1_000_001 },
+			{ connRatePerIP: 0.5 },
+			{ httpReqRatePerIP: 10_000_001 },
+			{ httpErrRatePerIP: -1 },
+			{ enableFloodProtection: "false" },
+			{ trustedProxies: Array(257).fill("192.0.2.1") },
+			...[
+				"test.local",
+				"192.0.2.1/33",
+				"2001:db8::/129",
+				"fe80::1%eth0",
+				"127.0.0.1\nbind :80",
+			].map((peer) => ({ trustedProxies: [peer] })),
+			...[
+				"tune.stick-counters 1",
+				"tune.quic.fe.tx.udp-gso 1",
+				"tune.h2.fe.max-rst-at-once 0",
+				"tune.quic.fe.sec.retry-threshold -1",
+				"tune.quic.fe.max-idle-timeout invalid",
+				"tune.quic.fe.max-idle-timeout 31d",
+			].map((line) => ({ customGlobal: [line] })),
+			{ customDefaults: ["tune.h2.fe.max-rst-at-once 8"] },
+		]) {
+			expect(
+				haproxyTuningSchema.safeParse(invalid).success,
+				JSON.stringify(invalid),
+			).toBe(false);
+		}
+	});
+
+	it("accepts H2 and QUIC tuning including saved legacy aliases", () => {
+		const customGlobal = [
+			"tune.h2.fe.max-rst-at-once 24",
+			"tune.h2.fe.glitches-threshold 64",
+			"tune.h2.be.glitches-threshold 64",
+			"tune.h2.be.max-frames-at-once 128",
+			"tune.quic.sec.stateless-reset-rate 100",
+			"tune.h2.fe.max-frames-at-once 256",
+			"tune.h2.fe.max-total-streams 100000",
+			"tune.quic.fe.cc.max-frame-loss 12",
+			"tune.quic.fe.max-idle-timeout 90s",
+			"tune.quic.fe.sec.retry-threshold 200",
+			"tune.quic.fe.sec.glitches-threshold 80",
+			"tune.quic.fe.stream.max-concurrent 120",
+			"tune.quic.fe.tx.udp-gso off",
+			"tune.quic.frontend.max-idle-timeout 60s",
+			"tune.quic.max-frame-loss 8",
+			"tune.stick-counters 2",
+		];
+		expect(haproxyTuningSchema.parse({ customGlobal }).customGlobal).toEqual(
+			customGlobal,
+		);
+	});
+
+	it("does not replace an invalid policy with editable defaults or echo its content", async () => {
+		const dir = mkdtempSync(path.join(tmpdir(), "dokploy-hp-test-"));
+		tempDirs.push(dir);
+		await writeHaproxyTuning(DEFAULT_HAPROXY_TUNING);
+		const file = path.join(dir, "dynamic", "haproxy-tuning.yml");
+		for (const raw of [
+			"trustedProxies: [private.invalid]",
+			"trustedProxies: [",
+		]) {
+			writeFileSync(file, raw);
+			await expect(readHaproxyTuning()).rejects.toThrow(
+				/^Invalid haproxy-tuning.yml\. Correct the file before editing it here\.$/,
+			);
+			expect(readFileSync(file, "utf8")).toBe(raw);
+		}
+	});
+
+	it("redacts the exact path and cookie from generated configuration in the dashboard", async () => {
+		const stdout = [
+			"    acl __stealth_magic_path path -m str -- /testSecret123 /testSecret123/",
+			"    acl __stealth_valid_cookie req.cook(__dokploy_gate) -m str -- localCookie123",
+			"    http-request silent-drop unless __stealth_valid_cookie",
+		].join("\n");
+		vi.spyOn(processUtils, "execAsync").mockResolvedValueOnce({
+			stdout,
+			stderr: "",
+		});
+		const redacted = await readGeneratedHaproxyConfig();
+		expect(redacted).toContain("silent-drop unless __stealth_valid_cookie");
+		expect(redacted?.match(/\[REDACTED\]/g)).toHaveLength(2);
+		expect(redacted).not.toMatch(/testSecret123|localCookie123/);
 	});
 });

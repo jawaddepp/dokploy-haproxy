@@ -85,3 +85,13 @@ func TestReadyEndpointReflectsProxyReadiness(t *testing.T) {
 		t.Fatalf("expected 200 when ready, got %d", rec2.Code)
 	}
 }
+
+func TestRedactGeneratedConfigKeepsGateSecretsPrivate(t *testing.T) {
+	const cfg = "    acl __stealth_magic_path path -m str -- /privateEntry /privateEntry/\n" +
+		"    acl __stealth_valid_cookie req.cook(__dokploy_gate) -m str -- privateToken\n" +
+		"    http-request silent-drop unless __stealth_valid_cookie\n"
+	got := redactGeneratedConfig(cfg)
+	if strings.Contains(got, "private") || strings.Count(got, "<REDACTED>") != 2 || !strings.Contains(got, "silent-drop unless __stealth_valid_cookie") {
+		t.Fatal("configuration must redact both secrets while retaining gate conditions")
+	}
+}

@@ -1,4 +1,3 @@
-# syntax=docker/dockerfile:1
 FROM --platform=$BUILDPLATFORM golang:1.27.5-alpine AS builder
 ARG TARGETOS=linux
 ARG TARGETARCH
@@ -6,6 +5,9 @@ WORKDIR /src
 
 COPY apps/haproxy/go.mod apps/haproxy/go.sum* ./
 RUN --mount=type=cache,target=/go/pkg/mod go mod download
+# Use the builder's pinned IANA database for both Go and native local time.
+RUN mkdir -p /out/zoneinfo \
+    && unzip -q /usr/local/go/lib/time/zoneinfo.zip -d /out/zoneinfo
 
 COPY apps/haproxy/ ./
 RUN --mount=type=cache,target=/go/pkg/mod \
@@ -15,7 +17,10 @@ RUN --mount=type=cache,target=/go/pkg/mod \
 FROM haproxy:3.5.1-alpine AS runtime
 USER root
 
-RUN apk add --no-cache ca-certificates tzdata \
+# The pinned HAProxy image already includes Alpine's system trust store.
+COPY --from=builder /out/zoneinfo /usr/share/zoneinfo
+RUN test -s /etc/ssl/certs/ca-certificates.crt \
+    && test -s /usr/share/zoneinfo/UTC \
     && mkdir -p /var/lib/dokploy-haproxy/certs /var/lib/dokploy-haproxy/maps /var/run/haproxy /usr/local/share/dokploy-haproxy /etc/traefik /etc/dokploy/traefik/dynamic \
     && chmod 700 /var/lib/dokploy-haproxy/certs
 
@@ -25,7 +30,10 @@ ENV GOMEMLIMIT=64MiB \
 COPY --from=builder /out/dokploy-haproxy-ctrl /usr/local/bin/dokploy-haproxy-ctrl
 COPY apps/haproxy/lua/dokploy_auth.lua /usr/local/share/dokploy-haproxy/dokploy_auth.lua
 
-LABEL org.opencontainers.image.title="dokploy-haproxy" \
+# RLIMIT_NOFILE is a container launch setting. The installer and Docker/Swarm
+# provisioning paths apply this value at runtime.
+LABEL org.dokploy.proxy.nofile="1048576" \
+      org.opencontainers.image.title="dokploy-haproxy" \
       org.opencontainers.image.description="Ultra-lightweight HAProxy 3.5 engine with 100% Dokploy compatibility" \
       org.opencontainers.image.source="https://github.com/jawaddepp/dokploy-haproxy" \
       org.opencontainers.image.licenses="Apache-2.0" \

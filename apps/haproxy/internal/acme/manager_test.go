@@ -1,6 +1,9 @@
 package acme
 
 import (
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -45,7 +48,7 @@ func TestSyncDefaultCertAndDesiredDomains(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read crt-list: %v", err)
 	}
-	if !strings.Contains(string(raw), "default.pem") {
+	if !strings.Contains(string(raw), "default.pem default.invalid") {
 		t.Fatalf("expected default.pem in crt-list, got %q", string(raw))
 	}
 
@@ -98,5 +101,39 @@ func TestSyncDefaultCertAndDesiredDomains(t *testing.T) {
 	}
 	if _, ok := desired["letsencrypt|sub.wildcard.org"]; ok {
 		t.Fatalf("domain covered by wildcard custom cert should not trigger inherited ACME")
+	}
+}
+
+func TestDNSChallengeProviderOffline(t *testing.T) {
+	// RAW mode hands challenge values directly to a local provider. It needs
+	// neither public DNS resolution nor an ACME account.
+	events := make(chan string, 2)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var challenge struct{ Domain, Token, KeyAuth string }
+		if err := json.NewDecoder(r.Body).Decode(&challenge); err != nil || r.Method != "POST" || challenge.Domain != "app.example.org" || challenge.Token != "local-test" || challenge.KeyAuth != "local-auth" {
+			t.Errorf("invalid challenge request: %v", err)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		events <- r.URL.Path
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+	t.Setenv("HTTPREQ_ENDPOINT", srv.URL)
+	t.Setenv("HTTPREQ_MODE", "RAW")
+	t.Setenv("HTTPREQ_USERNAME", "test")
+	t.Setenv("HTTPREQ_PASSWORD", "test")
+	provider, err := buildDNSProvider("httpreq")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := provider.Present("app.example.org", "local-test", "local-auth"); err != nil {
+		t.Fatal(err)
+	}
+	if err := provider.CleanUp("app.example.org", "local-test", "local-auth"); err != nil {
+		t.Fatal(err)
+	}
+	if len(events) != 2 || <-events != "/present" || <-events != "/cleanup" {
+		t.Fatal("missing or out-of-order DNS-01 callback")
 	}
 }

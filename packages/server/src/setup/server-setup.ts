@@ -15,6 +15,7 @@ import {
 	getDefaultServerTraefikConfig,
 	getProxyImageName,
 	HAPROXY_CONTAINER_NAME,
+	HAPROXY_NOFILE,
 	HAPROXY_VERSION,
 	LEGACY_TRAEFIK_CONTAINER_NAME,
 	PROXY_CONTAINER_NAME,
@@ -851,6 +852,7 @@ export const createTraefikInstance = () => {
 			# Create the ${proxyName} container directly on dokploy-network with both proxy aliases
 			$SUDO_CMD docker run -d \
 				--name ${proxyName} \
+				${PROXY_ENGINE === "haproxy" ? `--ulimit nofile=${HAPROXY_NOFILE}:${HAPROXY_NOFILE}` : ""} \
 				--restart always \
 				--network dokploy-network \
 				--network-alias ${HAPROXY_CONTAINER_NAME} \

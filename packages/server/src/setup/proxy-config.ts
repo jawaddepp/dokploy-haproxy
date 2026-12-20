@@ -7,6 +7,7 @@ export const PROXY_ENGINE: ProxyEngine =
 
 export const HAPROXY_IMAGE =
 	process.env.HAPROXY_IMAGE || "ghcr.io/jawaddepp/dokploy-haproxy/proxy";
+export const HAPROXY_NOFILE = 1_048_576;
 export const HAPROXY_VERSION = process.env.HAPROXY_VERSION || "3.5.1";
 export const TRAEFIK_VERSION = process.env.TRAEFIK_VERSION || "3.8.0";
 

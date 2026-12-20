@@ -23,6 +23,7 @@ import type { MainTraefikConfig } from "../utils/traefik/types";
 import {
 	getProxyImageName,
 	HAPROXY_CONTAINER_NAME,
+	HAPROXY_NOFILE,
 	HAPROXY_VERSION,
 	LEGACY_TRAEFIK_CONTAINER_NAME,
 	NEXT_PROXY_CONTAINER_NAME,
@@ -35,12 +36,18 @@ import {
 export {
 	getProxyImageName,
 	HAPROXY_CONTAINER_NAME,
+	HAPROXY_NOFILE,
 	HAPROXY_VERSION,
 	LEGACY_TRAEFIK_CONTAINER_NAME,
 	PROXY_CONTAINER_NAME,
 	PROXY_ENGINE,
 	TRAEFIK_VERSION,
 };
+
+const proxyUlimits =
+	PROXY_ENGINE === "haproxy"
+		? [{ Name: "nofile", Soft: HAPROXY_NOFILE, Hard: HAPROXY_NOFILE }]
+		: undefined;
 
 export const TRAEFIK_SSL_PORT =
 	Number.parseInt(process.env.TRAEFIK_SSL_PORT!, 10) || 443;
@@ -148,6 +155,7 @@ const recreateStandaloneTraefik = async ({
 		},
 		ExposedPorts: exposedPorts,
 		HostConfig: {
+			Ulimits: proxyUlimits,
 			RestartPolicy: {
 				Name: "always",
 			},
@@ -381,6 +389,7 @@ export const initializeTraefikService = async ({
 		Name: appName,
 		TaskTemplate: {
 			ContainerSpec: {
+				Ulimits: proxyUlimits,
 				Image: imageName,
 				Env: withForwardedProxyEnv(env, serverId),
 				Mounts: [

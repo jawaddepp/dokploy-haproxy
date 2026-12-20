@@ -109,6 +109,11 @@ func LoadStaticConfig(path string) (*StaticConfig, error) {
 		return nil, fmt.Errorf("parse static config %s: %w", path, err)
 	}
 
+	if parsed.HAProxy != nil {
+		if err := parsed.HAProxy.ValidateLimits(); err != nil {
+			return nil, fmt.Errorf("invalid haproxy tuning in %s: %w", path, err)
+		}
+	}
 	if len(parsed.EntryPoints) == 0 {
 		parsed.EntryPoints = cfg.EntryPoints
 	}
@@ -129,6 +134,9 @@ func LoadTuningConfig(path string) (*TuningConfig, error) {
 	var tuning TuningConfig
 	if err := yaml.Unmarshal(raw, &tuning); err != nil {
 		return nil, fmt.Errorf("parse tuning config %s: %w", path, err)
+	}
+	if err := tuning.ValidateLimits(); err != nil {
+		return nil, fmt.Errorf("invalid tuning config %s: %w", path, err)
 	}
 	return &tuning, nil
 }

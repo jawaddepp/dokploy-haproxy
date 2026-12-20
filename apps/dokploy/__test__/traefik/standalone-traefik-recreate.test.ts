@@ -257,7 +257,10 @@ describe("initializeStandaloneTraefik", () => {
 		expect(fake.createdWith()).toMatchObject({
 			name: "dokploy-haproxy-next",
 			Image: getProxyImageName(),
-			HostConfig: { PortBindings: { "8080/tcp": [{ HostPort: "8080" }] } },
+			HostConfig: {
+				PortBindings: { "8080/tcp": [{ HostPort: "8080" }] },
+				Ulimits: [{ Name: "nofile", Soft: 1_048_576, Hard: 1_048_576 }],
+			},
 		});
 	});
 

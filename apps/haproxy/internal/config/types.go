@@ -1,6 +1,12 @@
 package config
 
-import "gopkg.in/yaml.v3"
+import (
+	"fmt"
+	"net/netip"
+	"strings"
+
+	"gopkg.in/yaml.v3"
+)
 
 type StaticConfig struct {
 	EntryPoints           map[string]*EntryPoint          `yaml:"entryPoints" json:"entryPoints"`
@@ -14,12 +20,12 @@ type StaticConfig struct {
 }
 
 type EntryPoint struct {
-	Address          string                `yaml:"address" json:"address"`
-	HTTP             *EntryPointHTTP       `yaml:"http" json:"http"`
-	HTTP3            *EntryPointHTTP3      `yaml:"http3" json:"http3"`
-	ForwardedHeaders *ForwardedHeadersCfg  `yaml:"forwardedHeaders" json:"forwardedHeaders"`
-	ProxyProtocol    *ProxyProtocolCfg     `yaml:"proxyProtocol" json:"proxyProtocol"`
-	Transport        *EntryPointTransport  `yaml:"transport" json:"transport"`
+	Address          string               `yaml:"address" json:"address"`
+	HTTP             *EntryPointHTTP      `yaml:"http" json:"http"`
+	HTTP3            *EntryPointHTTP3     `yaml:"http3" json:"http3"`
+	ForwardedHeaders *ForwardedHeadersCfg `yaml:"forwardedHeaders" json:"forwardedHeaders"`
+	ProxyProtocol    *ProxyProtocolCfg    `yaml:"proxyProtocol" json:"proxyProtocol"`
+	Transport        *EntryPointTransport `yaml:"transport" json:"transport"`
 }
 
 type EntryPointHTTP struct {
@@ -156,6 +162,14 @@ type LogConfig struct {
 // TuningConfig lets admins tune native HAProxy engine performance and security.
 type TuningConfig struct {
 	MaxConn               int      `yaml:"maxconn" json:"maxconn"`
+	MaxServerConn         *int     `yaml:"maxServerConn" json:"maxServerConn"`
+	EnableFloodProtection *bool    `yaml:"enableFloodProtection" json:"enableFloodProtection"`
+	FloodTableSize        *int     `yaml:"floodTableSize" json:"floodTableSize"`
+	MaxConnPerIP          *int     `yaml:"maxConnPerIP" json:"maxConnPerIP"`
+	ConnRatePerIP         *int     `yaml:"connRatePerIP" json:"connRatePerIP"`
+	HTTPReqRatePerIP      *int     `yaml:"httpReqRatePerIP" json:"httpReqRatePerIP"`
+	HTTPErrRatePerIP      *int     `yaml:"httpErrRatePerIP" json:"httpErrRatePerIP"`
+	TrustedProxies        []string `yaml:"trustedProxies" json:"trustedProxies"`
 	NbThread              *int     `yaml:"nbthread" json:"nbthread"`
 	HTTP3                 *bool    `yaml:"http3" json:"http3"`
 	DefaultBalance        string   `yaml:"defaultBalance" json:"defaultBalance"`
@@ -205,6 +219,14 @@ func (t TuningConfig) EffectiveHSTSMaxAge() int {
 func DefaultTuning() TuningConfig {
 	return TuningConfig{
 		MaxConn:               20000,
+		MaxServerConn:         IntPtr(8192),
+		EnableFloodProtection: BoolPtr(true),
+		FloodTableSize:        IntPtr(100000),
+		MaxConnPerIP:          IntPtr(1024),
+		ConnRatePerIP:         IntPtr(3000),
+		HTTPReqRatePerIP:      IntPtr(20000),
+		HTTPErrRatePerIP:      IntPtr(2000),
+		TrustedProxies:        []string{},
 		NbThread:              IntPtr(0),
 		HTTP3:                 BoolPtr(true),
 		DefaultBalance:        "leastconn",
@@ -213,12 +235,19 @@ func DefaultTuning() TuningConfig {
 		TimeoutServer:         "60s",
 		TimeoutTunnel:         "1h",
 		TimeoutHTTPRequest:    "10s",
-		TimeoutHTTPKeepAlive:  "15s",
+		TimeoutHTTPKeepAlive:  "10s",
 		TLSMinVersion:         "TLSv1.2",
 		EnableCompression:     BoolPtr(true),
 		EnableSecurityHeaders: BoolPtr(true),
 		HSTSMaxAge:            IntPtr(0),
 	}
+}
+
+func mergeInt(base, override *int) *int {
+	if override != nil {
+		return IntPtr(*override)
+	}
+	return base
 }
 
 func (t TuningConfig) Merge(override *TuningConfig) TuningConfig {
@@ -227,6 +256,19 @@ func (t TuningConfig) Merge(override *TuningConfig) TuningConfig {
 	}
 	if override.MaxConn > 0 {
 		t.MaxConn = override.MaxConn
+	}
+	if override.EnableFloodProtection != nil {
+		t.EnableFloodProtection = BoolPtr(*override.EnableFloodProtection)
+	}
+	// A zero ceiling disables just that check. Omission inherits the previous layer.
+	t.MaxServerConn = mergeInt(t.MaxServerConn, override.MaxServerConn)
+	t.FloodTableSize = mergeInt(t.FloodTableSize, override.FloodTableSize)
+	t.MaxConnPerIP = mergeInt(t.MaxConnPerIP, override.MaxConnPerIP)
+	t.ConnRatePerIP = mergeInt(t.ConnRatePerIP, override.ConnRatePerIP)
+	t.HTTPReqRatePerIP = mergeInt(t.HTTPReqRatePerIP, override.HTTPReqRatePerIP)
+	t.HTTPErrRatePerIP = mergeInt(t.HTTPErrRatePerIP, override.HTTPErrRatePerIP)
+	if override.TrustedProxies != nil {
+		t.TrustedProxies = append([]string{}, override.TrustedProxies...)
 	}
 	if override.NbThread != nil && *override.NbThread >= 0 {
 		t.NbThread = IntPtr(*override.NbThread)
@@ -274,6 +316,41 @@ func (t TuningConfig) Merge(override *TuningConfig) TuningConfig {
 		t.CustomDefaults = append([]string(nil), override.CustomDefaults...)
 	}
 	return t
+}
+
+func (t TuningConfig) ValidateLimits() error {
+	if t.MaxConn < 0 || t.MaxConn > 1_000_000 {
+		return fmt.Errorf("maxconn must be between 0 and 1000000")
+	}
+	for _, field := range []struct {
+		name     string
+		value    *int
+		min, max int
+	}{
+		{"maxServerConn", t.MaxServerConn, 0, 1_000_000},
+		{"floodTableSize", t.FloodTableSize, 1024, 1_000_000},
+		{"maxConnPerIP", t.MaxConnPerIP, 0, 1_000_000},
+		{"connRatePerIP", t.ConnRatePerIP, 0, 10_000_000},
+		{"httpReqRatePerIP", t.HTTPReqRatePerIP, 0, 10_000_000},
+		{"httpErrRatePerIP", t.HTTPErrRatePerIP, 0, 10_000_000},
+	} {
+		if field.value != nil && (*field.value < field.min || *field.value > field.max) {
+			return fmt.Errorf("%s must be between %d and %d", field.name, field.min, field.max)
+		}
+	}
+	if len(t.TrustedProxies) > 256 {
+		return fmt.Errorf("trustedProxies accepts at most 256 addresses or networks")
+	}
+	for i, peer := range t.TrustedProxies {
+		peer = strings.TrimSpace(peer)
+		if ip, err := netip.ParseAddr(peer); err == nil && ip.Zone() == "" {
+			continue
+		}
+		if _, err := netip.ParsePrefix(peer); err != nil {
+			return fmt.Errorf("trustedProxies[%d] must be an IPv4 or IPv6 address or CIDR", i)
+		}
+	}
+	return nil
 }
 
 type DynamicConfig struct {
@@ -484,29 +561,29 @@ type ErrorsMW struct {
 }
 
 type HeadersMW struct {
-	CustomRequestHeaders          map[string]string `yaml:"customRequestHeaders" json:"customRequestHeaders"`
-	CustomResponseHeaders         map[string]string `yaml:"customResponseHeaders" json:"customResponseHeaders"`
-	AccessControlAllowCredentials bool              `yaml:"accessControlAllowCredentials" json:"accessControlAllowCredentials"`
-	AccessControlAllowHeaders     []string          `yaml:"accessControlAllowHeaders" json:"accessControlAllowHeaders"`
-	AccessControlAllowMethods     []string          `yaml:"accessControlAllowMethods" json:"accessControlAllowMethods"`
+	CustomRequestHeaders              map[string]string `yaml:"customRequestHeaders" json:"customRequestHeaders"`
+	CustomResponseHeaders             map[string]string `yaml:"customResponseHeaders" json:"customResponseHeaders"`
+	AccessControlAllowCredentials     bool              `yaml:"accessControlAllowCredentials" json:"accessControlAllowCredentials"`
+	AccessControlAllowHeaders         []string          `yaml:"accessControlAllowHeaders" json:"accessControlAllowHeaders"`
+	AccessControlAllowMethods         []string          `yaml:"accessControlAllowMethods" json:"accessControlAllowMethods"`
 	AccessControlAllowOriginList      []string          `yaml:"accessControlAllowOriginList" json:"accessControlAllowOriginList"`
 	AccessControlAllowOriginListRegex []string          `yaml:"accessControlAllowOriginListRegex" json:"accessControlAllowOriginListRegex"`
-	AccessControlExposeHeaders    []string          `yaml:"accessControlExposeHeaders" json:"accessControlExposeHeaders"`
-	AccessControlMaxAge           int               `yaml:"accessControlMaxAge" json:"accessControlMaxAge"`
-	AddVaryHeader                 bool              `yaml:"addVaryHeader" json:"addVaryHeader"`
-	SSLRedirect                   bool              `yaml:"sslRedirect" json:"sslRedirect"`
-	SSLTemporaryRedirect          bool              `yaml:"sslTemporaryRedirect" json:"sslTemporaryRedirect"`
-	SSLHost                       string            `yaml:"sslHost" json:"sslHost"`
-	STSSeconds                    int               `yaml:"stsSeconds" json:"stsSeconds"`
-	STSIncludeSubdomains          bool              `yaml:"stsIncludeSubdomains" json:"stsIncludeSubdomains"`
-	STSPreload                    bool              `yaml:"stsPreload" json:"stsPreload"`
-	FrameDeny                     bool              `yaml:"frameDeny" json:"frameDeny"`
-	CustomFrameOptionsValue       string            `yaml:"customFrameOptionsValue" json:"customFrameOptionsValue"`
-	ContentTypeNosniff            bool              `yaml:"contentTypeNosniff" json:"contentTypeNosniff"`
-	BrowserXSSFilter              bool              `yaml:"browserXssFilter" json:"browserXssFilter"`
-	ReferrerPolicy                string            `yaml:"referrerPolicy" json:"referrerPolicy"`
-	PermissionsPolicy             string            `yaml:"permissionsPolicy" json:"permissionsPolicy"`
-	ContentSecurityPolicy         string            `yaml:"contentSecurityPolicy" json:"contentSecurityPolicy"`
+	AccessControlExposeHeaders        []string          `yaml:"accessControlExposeHeaders" json:"accessControlExposeHeaders"`
+	AccessControlMaxAge               int               `yaml:"accessControlMaxAge" json:"accessControlMaxAge"`
+	AddVaryHeader                     bool              `yaml:"addVaryHeader" json:"addVaryHeader"`
+	SSLRedirect                       bool              `yaml:"sslRedirect" json:"sslRedirect"`
+	SSLTemporaryRedirect              bool              `yaml:"sslTemporaryRedirect" json:"sslTemporaryRedirect"`
+	SSLHost                           string            `yaml:"sslHost" json:"sslHost"`
+	STSSeconds                        int               `yaml:"stsSeconds" json:"stsSeconds"`
+	STSIncludeSubdomains              bool              `yaml:"stsIncludeSubdomains" json:"stsIncludeSubdomains"`
+	STSPreload                        bool              `yaml:"stsPreload" json:"stsPreload"`
+	FrameDeny                         bool              `yaml:"frameDeny" json:"frameDeny"`
+	CustomFrameOptionsValue           string            `yaml:"customFrameOptionsValue" json:"customFrameOptionsValue"`
+	ContentTypeNosniff                bool              `yaml:"contentTypeNosniff" json:"contentTypeNosniff"`
+	BrowserXSSFilter                  bool              `yaml:"browserXssFilter" json:"browserXssFilter"`
+	ReferrerPolicy                    string            `yaml:"referrerPolicy" json:"referrerPolicy"`
+	PermissionsPolicy                 string            `yaml:"permissionsPolicy" json:"permissionsPolicy"`
+	ContentSecurityPolicy             string            `yaml:"contentSecurityPolicy" json:"contentSecurityPolicy"`
 }
 
 type IPAllowListMW struct {
@@ -607,7 +684,7 @@ type TCPServer struct {
 }
 
 type TLSConfig struct {
-	Certificates []TLSCertificateRef `yaml:"certificates" json:"certificates"`
+	Certificates []TLSCertificateRef  `yaml:"certificates" json:"certificates"`
 	Stores       map[string]*TLSStore `yaml:"stores" json:"stores"`
 }
 

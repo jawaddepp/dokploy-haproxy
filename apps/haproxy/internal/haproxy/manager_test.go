@@ -76,7 +76,10 @@ func TestApplyRollsBackWhenReplacementWorkerFailsToActivate(t *testing.T) {
 	script := `#!/bin/sh
 for arg in "$@"; do
   if [ "$arg" = "-c" ]; then
-    exit 0
+    case " $* " in
+      *" -dW "*) exit 0 ;;
+      *) echo "expected warnings to be fatal"; exit 1 ;;
+    esac
   fi
   if [ "$arg" = "-v" ]; then
     echo "HAProxy version 3.5.1-test"
@@ -105,6 +108,10 @@ while true; do sleep 1; done
 		ServerState: statePath,
 	})
 	defer mgr.Stop()
+
+	if err := mgr.Validate("global\n"); err != nil {
+		t.Fatalf("expected strict validation: %v", err)
+	}
 
 	// startLocked() removes any stale admin.sock before starting HAProxy; start the fake admin socket right after.
 	var stopSock func()

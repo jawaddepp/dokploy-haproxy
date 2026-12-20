@@ -13,15 +13,15 @@ import (
 )
 
 var (
-	validDurationRe = regexp.MustCompile(`^[0-9]+(us|ms|s|m|h|d)?$`)
-	validHeaderRe   = regexp.MustCompile(`^[A-Za-z0-9\-_]+$`)
-	validCookieRe   = regexp.MustCompile(`^[A-Za-z0-9\-_]+$`)
-	validCIDRHostRe = regexp.MustCompile(`^[0-9a-fA-F.:/]+$`)
-	validHostnameRe = regexp.MustCompile(`^[A-Za-z0-9._:\-\[\]]+$`)
-	validSNINameRe  = regexp.MustCompile(`^(\*\.)?[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*$`)
-	validPortRe     = regexp.MustCompile(`^[0-9]{1,5}$`)
+	validDurationRe    = regexp.MustCompile(`^[0-9]+(us|ms|s|m|h|d)?$`)
+	validHeaderRe      = regexp.MustCompile(`^[A-Za-z0-9\-_]+$`)
+	validCookieRe      = regexp.MustCompile(`^[A-Za-z0-9\-_]+$`)
+	validCIDRHostRe    = regexp.MustCompile(`^[0-9a-fA-F.:/]+$`)
+	validHostnameRe    = regexp.MustCompile(`^[A-Za-z0-9._:\-\[\]]+$`)
+	validSNINameRe     = regexp.MustCompile(`^(\*\.)?[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*$`)
+	validPortRe        = regexp.MustCompile(`^[0-9]{1,5}$`)
 	validPositiveIntRe = regexp.MustCompile(`^[0-9]+$`)
-	validHTTPMethods = map[string]bool{
+	validHTTPMethods   = map[string]bool{
 		"GET":     true,
 		"HEAD":    true,
 		"POST":    true,
@@ -114,44 +114,54 @@ var (
 		"http-buffer-request": true,
 		"socket-stats":        true,
 	}
+	positiveTuneDirectives = map[string]bool{
+		"tune.h2.fe.glitches-threshold":       true,
+		"tune.h2.be.glitches-threshold":       true,
+		"tune.h2.fe.max-rst-at-once":          true,
+		"tune.h2.fe.max-frames-at-once":       true,
+		"tune.h2.be.max-frames-at-once":       true,
+		"tune.h2.fe.max-total-streams":        true,
+		"tune.quic.fe.cc.max-frame-loss":      true,
+		"tune.quic.fe.stream.max-concurrent":  true,
+		"tune.quic.fe.sec.glitches-threshold": true,
+		"tune.quic.fe.sec.retry-threshold":    true,
+		"tune.quic.sec.stateless-reset-rate":  true,
+	}
 	allowedTuneDirectives = map[string]bool{
-		"tune.bufsize":                              true,
-		"tune.maxrewrite":                           true,
-		"tune.maxaccept":                            true,
-		"tune.maxpollevents":                        true,
-		"tune.idletimer":                            true,
-		"tune.rcvbuf.client":                        true,
-		"tune.rcvbuf.server":                        true,
-		"tune.sndbuf.client":                        true,
-		"tune.sndbuf.server":                        true,
-		"tune.pipesize":                             true,
-		"tune.http.maxhdr":                          true,
-		"tune.http.cookielen":                       true,
-		"tune.http.logurilen":                       true,
-		"tune.h2.initial-window-size":               true,
-		"tune.h2.fe.initial-window-size":            true,
-		"tune.h2.be.initial-window-size":            true,
-		"tune.h2.max-concurrent-streams":            true,
-		"tune.h2.fe.max-concurrent-streams":         true,
-		"tune.h2.be.max-concurrent-streams":         true,
-		"tune.h2.header-table-size":                 true,
-		"tune.ssl.cachesize":                        true,
-		"tune.ssl.lifetime":                         true,
-		"tune.ssl.maxrecord":                        true,
-		"tune.ssl.default-dh-param":                 true,
-		"tune.comp.maxlevel":                        true,
-		"tune.listener.default-shards":              true,
-		"tune.listener.multi-queue":                 true,
-		"tune.quic.max-frame-loss":                  true,
-		"tune.quic.frontend.max-idle-timeout":       true,
-		"tune.quic.frontend.conn-tx-buffers.limit":  true,
-		"tune.memory.hot-size":                      true,
-		"tune.stick-counters":                       true,
-		"tune.vars.global-max-size":                 true,
-		"tune.vars.proc-max-size":                   true,
-		"tune.vars.reqres-max-size":                 true,
-		"tune.vars.sess-max-size":                   true,
-		"tune.vars.txn-max-size":                    true,
+		"tune.bufsize":                      true,
+		"tune.maxrewrite":                   true,
+		"tune.maxaccept":                    true,
+		"tune.maxpollevents":                true,
+		"tune.idletimer":                    true,
+		"tune.rcvbuf.client":                true,
+		"tune.rcvbuf.server":                true,
+		"tune.sndbuf.client":                true,
+		"tune.sndbuf.server":                true,
+		"tune.pipesize":                     true,
+		"tune.http.maxhdr":                  true,
+		"tune.http.cookielen":               true,
+		"tune.http.logurilen":               true,
+		"tune.h2.initial-window-size":       true,
+		"tune.h2.fe.initial-window-size":    true,
+		"tune.h2.be.initial-window-size":    true,
+		"tune.h2.max-concurrent-streams":    true,
+		"tune.h2.fe.max-concurrent-streams": true,
+		"tune.h2.be.max-concurrent-streams": true,
+		"tune.h2.header-table-size":         true,
+		"tune.ssl.cachesize":                true,
+		"tune.ssl.lifetime":                 true,
+		"tune.ssl.maxrecord":                true,
+		"tune.ssl.default-dh-param":         true,
+		"tune.comp.maxlevel":                true,
+		"tune.listener.default-shards":      true,
+		"tune.listener.multi-queue":         true,
+
+		"tune.memory.hot-size":      true,
+		"tune.vars.global-max-size": true,
+		"tune.vars.proc-max-size":   true,
+		"tune.vars.reqres-max-size": true,
+		"tune.vars.sess-max-size":   true,
+		"tune.vars.txn-max-size":    true,
 	}
 	safeDirectiveArgRe = regexp.MustCompile(`^[A-Za-z0-9._:/+\-]+$`)
 )
@@ -440,6 +450,35 @@ func ValidateHTTPMethod(m string) bool {
 	return validHTTPMethods[strings.ToUpper(strings.TrimSpace(m))]
 }
 
+// Native HAProxy timers are bounded by a signed 32-bit millisecond count.
+// Bare *custom* values are milliseconds (unlike Traefik's seconds).
+func validCustomTimer(raw string) bool {
+	match := validDurationRe.FindStringSubmatch(raw)
+	if match == nil {
+		return false
+	}
+	unit := match[1]
+	value, err := strconv.ParseUint(strings.TrimSuffix(raw, unit), 10, 64)
+	if err != nil {
+		return false
+	}
+	const maxMS = 1<<31 - 1
+	switch unit {
+	case "us":
+		return value <= maxMS*1000
+	case "s":
+		return value <= maxMS/1000
+	case "m":
+		return value <= maxMS/60000
+	case "h":
+		return value <= maxMS/3600000
+	case "d":
+		return value <= maxMS/86400000
+	default:
+		return value <= maxMS
+	}
+}
+
 func SanitizeCustomDirective(line string) (string, error) {
 	line = strings.TrimSpace(line)
 	if line == "" || strings.HasPrefix(line, "#") {
@@ -461,14 +500,35 @@ func SanitizeCustomDirective(line string) (string, error) {
 		}
 	}
 	first := strings.ToLower(fields[0])
+	// Accept names saved by the old UI, but only emit 3.5 keywords.
+	switch first {
+	case "tune.quic.max-frame-loss":
+		first = "tune.quic.fe.cc.max-frame-loss"
+	case "tune.quic.frontend.max-idle-timeout":
+		first = "tune.quic.fe.max-idle-timeout"
+	}
 	switch {
+	case positiveTuneDirectives[first] || first == "tune.stick-counters":
+		if len(fields) != 2 || !validPositiveIntRe.MatchString(fields[1]) {
+			return "", fmt.Errorf("directive %q requires a positive integer", first)
+		}
+		value, err := strconv.ParseUint(fields[1], 10, 31)
+		if err != nil || value == 0 || (first == "tune.stick-counters" && (value < 2 || value > 100)) {
+			return "", fmt.Errorf("directive %q is outside the supported range", first)
+		}
+		return first + " " + fields[1], nil
+	case first == "tune.quic.fe.tx.udp-gso":
+		if len(fields) != 2 || (fields[1] != "on" && fields[1] != "off") {
+			return "", fmt.Errorf("directive %q requires on or off", first)
+		}
+		return first + " " + fields[1], nil
 	case allowedNumericDirectives[first]:
 		if len(fields) != 2 || !validPositiveIntRe.MatchString(fields[1]) {
 			return "", fmt.Errorf("directive %q requires a single non-negative integer argument", first)
 		}
 		return first + " " + fields[1], nil
-	case first == "hard-stop-after":
-		if len(fields) != 2 || !validDurationRe.MatchString(fields[1]) {
+	case first == "hard-stop-after" || first == "tune.quic.fe.max-idle-timeout":
+		if len(fields) != 2 || !validCustomTimer(fields[1]) {
 			return "", fmt.Errorf("directive %q requires a valid duration", first)
 		}
 		return first + " " + fields[1], nil
@@ -497,7 +557,7 @@ func SanitizeCustomDirective(line string) (string, error) {
 		}
 		return first + " " + strings.ToLower(fields[1]), nil
 	case first == "timeout":
-		if len(fields) != 3 || !allowedTimeoutSubtypes[strings.ToLower(fields[1])] || !validDurationRe.MatchString(fields[2]) {
+		if len(fields) != 3 || !allowedTimeoutSubtypes[strings.ToLower(fields[1])] || !validCustomTimer(fields[2]) {
 			return "", fmt.Errorf("directive %q is not a valid safe timeout", line)
 		}
 		return first + " " + strings.ToLower(fields[1]) + " " + fields[2], nil

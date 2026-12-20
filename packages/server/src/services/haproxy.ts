@@ -10,8 +10,24 @@ import {
 	PROXY_CONTAINER_NAME,
 } from "../setup/proxy-config";
 import { execAsync, execAsyncRemote } from "../utils/process/execAsync";
+import { haproxyLimitsSchema } from "../utils/traefik/haproxy-limits";
 
 const DURATION_REGEX = /^[0-9]+(us|ms|s|m|h|d)?$/;
+// HAProxy custom durations default to milliseconds and fit a signed 32-bit timer.
+const milliseconds: Record<string, number> = {
+	us: 0.001,
+	ms: 1,
+	s: 1000,
+	m: 60_000,
+	h: 3_600_000,
+	d: 86_400_000,
+};
+const validCustomTimer = (value: string) => {
+	const match = DURATION_REGEX.exec(value);
+	if (!match) return false;
+	const factor = milliseconds[match[1] ?? "ms"] ?? 1;
+	return Number.parseInt(value, 10) * factor <= 2_147_483_647;
+};
 const POSITIVE_INT_REGEX = /^[0-9]+$/;
 const SAFE_ARG_REGEX = /^[A-Za-z0-9._:/+-]+$/;
 const FORBIDDEN_CHAR_REGEX = /["'\\$%;`{}]/;
@@ -106,6 +122,21 @@ const ALLOWED_OPTION_SUBTYPES = new Set([
 	"socket-stats",
 ]);
 
+const POSITIVE_TUNE_DIRECTIVES = new Set([
+	"tune.h2.fe.glitches-threshold",
+	"tune.h2.be.glitches-threshold",
+	"tune.h2.fe.max-rst-at-once",
+	"tune.h2.fe.max-frames-at-once",
+	"tune.h2.be.max-frames-at-once",
+	"tune.h2.fe.max-total-streams",
+	"tune.quic.fe.cc.max-frame-loss",
+	"tune.quic.fe.stream.max-concurrent",
+	"tune.quic.fe.sec.glitches-threshold",
+	"tune.quic.fe.sec.retry-threshold",
+	"tune.quic.sec.stateless-reset-rate",
+	"tune.quic.max-frame-loss",
+]);
+
 const ALLOWED_TUNE_DIRECTIVES = new Set([
 	"tune.bufsize",
 	"tune.maxrewrite",
@@ -134,11 +165,7 @@ const ALLOWED_TUNE_DIRECTIVES = new Set([
 	"tune.comp.maxlevel",
 	"tune.listener.default-shards",
 	"tune.listener.multi-queue",
-	"tune.quic.max-frame-loss",
-	"tune.quic.frontend.max-idle-timeout",
-	"tune.quic.frontend.conn-tx-buffers.limit",
 	"tune.memory.hot-size",
-	"tune.stick-counters",
 	"tune.vars.global-max-size",
 	"tune.vars.proc-max-size",
 	"tune.vars.reqres-max-size",
@@ -168,8 +195,25 @@ export const isSafeHaproxyCustomDirective = (line: string): boolean => {
 	if (ALLOWED_NUMERIC_DIRECTIVES.has(first)) {
 		return parts.length === 2 && POSITIVE_INT_REGEX.test(parts[1] ?? "");
 	}
-	if (first === "hard-stop-after") {
-		return parts.length === 2 && DURATION_REGEX.test(parts[1] ?? "");
+	if (POSITIVE_TUNE_DIRECTIVES.has(first) || first === "tune.stick-counters") {
+		const value = Number(parts[1]);
+		return (
+			parts.length === 2 &&
+			POSITIVE_INT_REGEX.test(parts[1] ?? "") &&
+			(first === "tune.stick-counters"
+				? value >= 2 && value <= 100
+				: value > 0 && value <= 2_147_483_647)
+		);
+	}
+	if (first === "tune.quic.fe.tx.udp-gso") {
+		return parts.length === 2 && (parts[1] === "on" || parts[1] === "off");
+	}
+	if (
+		first === "hard-stop-after" ||
+		first === "tune.quic.fe.max-idle-timeout" ||
+		first === "tune.quic.frontend.max-idle-timeout"
+	) {
+		return parts.length === 2 && validCustomTimer(parts[1] ?? "");
 	}
 	if (first === "http-reuse") {
 		return (
@@ -195,7 +239,7 @@ export const isSafeHaproxyCustomDirective = (line: string): boolean => {
 		return (
 			parts.length === 3 &&
 			ALLOWED_TIMEOUT_SUBTYPES.has((parts[1] ?? "").toLowerCase()) &&
-			DURATION_REGEX.test(parts[2] ?? "")
+			validCustomTimer(parts[2] ?? "")
 		);
 	}
 	if (first === "option") {
@@ -241,11 +285,13 @@ const safeCustomDefaultsDirectiveSchema = z
 	.refine(
 		(line) =>
 			isSafeHaproxyCustomDirective(line) &&
-			!line.trim().toLowerCase().startsWith("hard-stop-after"),
+			!line.trim().toLowerCase().startsWith("hard-stop-after") &&
+			!line.trim().toLowerCase().startsWith("tune."),
 		"Directive is not permitted in HAProxy defaults custom tuning",
 	);
 
 export const haproxyTuningSchema = z.object({
+	...haproxyLimitsSchema.shape,
 	maxconn: z.number().int().min(100).max(1_000_000).default(20000),
 	nbthread: z.number().int().min(0).max(128).default(0),
 	http3: z.boolean().default(true),
@@ -257,7 +303,7 @@ export const haproxyTuningSchema = z.object({
 	timeoutServer: z.string().regex(DURATION_REGEX).default("60s"),
 	timeoutTunnel: z.string().regex(DURATION_REGEX).default("1h"),
 	timeoutHttpRequest: z.string().regex(DURATION_REGEX).default("10s"),
-	timeoutHttpKeepAlive: z.string().regex(DURATION_REGEX).default("15s"),
+	timeoutHttpKeepAlive: z.string().regex(DURATION_REGEX).default("10s"),
 	tlsMinVersion: z.enum(["TLSv1.2", "TLSv1.3"]).default("TLSv1.2"),
 	enableCompression: z.boolean().default(true),
 	enableSecurityHeaders: z.boolean().default(true),
@@ -309,28 +355,24 @@ export const readHaproxyTuning = async (
 	if (serverId) {
 		const { stdout } = await execAsyncRemote(
 			serverId,
-			`cat ${quote([file])} 2>/dev/null || true`,
+			`if [ -e ${quote([file])} ]; then cat ${quote([file])}; fi`,
 		);
 		raw = stdout;
 	} else {
 		try {
 			raw = await fsp.readFile(file, "utf8");
-		} catch {
-			raw = "";
+		} catch (error) {
+			if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
 		}
 	}
-	if (!raw.trim()) {
-		return { ...DEFAULT_HAPROXY_TUNING };
-	}
+	// A failed read must not offer a form full of defaults that could overwrite
+	// a live policy. Keep raw YAML and parser diagnostics out of the response.
 	try {
-		const parsed = parse(raw) ?? {};
-		const result = haproxyTuningSchema.safeParse({
-			...DEFAULT_HAPROXY_TUNING,
-			...parsed,
-		});
-		return result.success ? result.data : { ...DEFAULT_HAPROXY_TUNING };
+		return haproxyTuningSchema.parse(parse(raw) ?? {});
 	} catch {
-		return { ...DEFAULT_HAPROXY_TUNING };
+		throw new Error(
+			"Invalid haproxy-tuning.yml. Correct the file before editing it here.",
+		);
 	}
 };
 

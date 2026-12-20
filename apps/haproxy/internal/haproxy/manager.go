@@ -127,7 +127,7 @@ func (m *Manager) Validate(cfgContent string) error {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, m.binaryPath, "-c", "-f", candidate)
+	cmd := exec.CommandContext(ctx, m.binaryPath, "-c", "-dW", "-f", candidate)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		return fmt.Errorf("haproxy config validation failed: %s", strings.TrimSpace(string(out)))
@@ -135,7 +135,7 @@ func (m *Manager) Validate(cfgContent string) error {
 	return nil
 }
 
-// Apply stages O(1) routing map files, validates the candidate config outside m.mu, atomically swaps
+// Apply stages routing map files, validates the candidate config outside m.mu, atomically swaps
 // maps + haproxy.cfg, dumps server-state for zero-delay reloads, and starts or reloads via SIGUSR2.
 func (m *Manager) Apply(cfgContent, hash string, maps map[string]string) (reloaded bool, err error) {
 	m.applyMu.Lock()
@@ -199,7 +199,7 @@ func (m *Manager) Apply(cfgContent, hash string, maps map[string]string) (reload
 	}
 
 	valCtx, valCancel := context.WithTimeout(context.Background(), 15*time.Second)
-	valCmd := exec.CommandContext(valCtx, m.binaryPath, "-c", "-f", candidate)
+	valCmd := exec.CommandContext(valCtx, m.binaryPath, "-c", "-dW", "-f", candidate)
 	out, valErr := valCmd.CombinedOutput()
 	valCancel()
 	if valErr != nil {

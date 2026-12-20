@@ -6,12 +6,15 @@ This fork replaces Traefik with **HAProxy 3.5.1** (`epoll` + `splice` + `PCRE2-J
 
 - **Data plane (100% pure C HAProxy 3.5.1):**
   - Handles all HTTP/1.1, HTTP/2, HTTP/3 (QUIC), WebSockets, SSE, gRPC (`h2c`), and L4 TCP/SNI passthrough traffic natively.
-  - **Enabled by default for maximum raw HAProxy speed:** **O(1) hash-map routing (`map_str`)** for all pure `Host()` / `Host() && PathPrefix('/')` routes, zero per-request `set-var` or Lua overhead on normal traffic, TCP Fast Open (`tfo`), stateless `libslz` Gzip compression with `maxcompcpuusage 85` CPU protection (zero per-connection RAM; preserves pre-compressed Brotli `.br` from Next.js/Nginx), `http-reuse safe` backend keep-alive connection pooling, `option splice-auto` zero-copy kernel splicing, `option tcp-smart-accept` / `option tcp-smart-connect` / `option tcpka`, 100k TLS session resumption cache, `maxconn 20000`, and `hard-stop-after 5m` (allows active WebSocket/streaming connections to drain cleanly across reloads).
+  - A host-only frontend dispatches through one native `map_str` lookup, or one equality test for a single host. Literal host and path rules use an exact map and a longest-prefix map. The compiler drops shadowed entries and preserves rule priority across ACLs for headers, regexes, methods and other matchers. Only mixed frontends build a transaction key. Routing and edge limits require no Lua.
+  - The protocol profile uses HTTP/2 windows of 256 KiB toward clients and 1 MiB toward backends, with 100 and 64 concurrent streams respectively. HTTP/3 uses QUIC BBR, pacing, UDP GSO, 100 concurrent streams and a 60-second idle timeout. To disable UDP segmentation offload on an incompatible network, add `tune.quic.fe.tx.udp-gso off` to `customGlobal`.
+  - HAProxy uses native zero-copy forwarding when supported by the protocol and filters. `http-reuse safe` pools up to 128 idle connections per server with a low watermark of 8 and a 10-second purge delay. The default header and HTTP keep-alive timeouts are 10 seconds each. Queued requests and half-closed sockets have 5 seconds. WebSocket tunnels, SSE and gRPC streams use the tunnel timeout (1 hour by default). An explicit service server timeout applies to gRPC unless the service sets a tunnel timeout too.
+  - The HTTP hardening profile rejects ambiguous framing and duplicate Host headers. It preserves browser authentication headers, repeated Set-Cookie fields, upgrades, trailers and underscore metadata. Paths retain their original case, escapes, repeated slashes and dot segments so signed requests reach the application unchanged.
   - **Hardened by default for security:** worker privilege drop (`user haproxy` / `group haproxy` + `chroot auto`), TLS 1.2/1.3 AEAD-only ciphers (`no-tls-tickets`), default security headers (`X-Content-Type-Options: nosniff`, `Referrer-Policy: strict-origin-when-cross-origin`), `Proxy` header stripping (HTTPoxy protection), Slowloris/FIN timeouts, and verified backend TLS when `serversTransport.insecureSkipVerify` is false.
 - **Control plane (`dokploy-haproxy-ctrl`, statically compiled Go binary):**
   - Watches `/etc/traefik/traefik.yml`, `/etc/dokploy/traefik/dynamic/*.yml` (recursively with per-file fault isolation), and `/var/run/docker.sock` (Docker Compose containers, scaled multi-replica services, unhealthy container filtering, and Swarm services; supports `traefik.*` and native `haproxy.*` labels).
-  - Compiles rules (full recursive-descent AST -> DNF -> HAProxy ACLs) and middlewares (`redirectScheme`, `redirectRegex`, `stripPrefix`, `stripPrefixRegex`, `addPrefix`, `replacePath`, `replacePathRegex`, `basicAuth` with bcrypt/APR1-MD5/SHA1, `forwardAuth` + `errors` with spoofed-header stripping & per-boot internal auth token, `headers`/CORS/HSTS, `ipAllowList`, `rateLimit` via native stick-tables, `inFlightReq`, `compress`, `buffering` with Content-Length + chunked enforcement, `retry`, `chain`).
-  - Validates every candidate configuration with `haproxy -c -f` before swapping atomically and issuing a **hitless Master-Worker reload (`SIGUSR2` + `expose-fd listeners`)**. An invalid file never disrupts active projects.
+  - Compiles rules (recursive-descent AST to HAProxy maps and ordered ACLs) and middlewares (`redirectScheme`, `redirectRegex`, `stripPrefix`, `stripPrefixRegex`, `addPrefix`, `replacePath`, `replacePathRegex`, `basicAuth` with bcrypt/APR1-MD5/SHA1, `forwardAuth` + `errors` with spoofed-header stripping & per-boot internal auth token, `headers`/CORS/HSTS, `ipAllowList`, `rateLimit` via native stick-tables, `inFlightReq`, `compress`, `buffering` with Content-Length + chunked enforcement, `retry`, `chain`).
+  - Validates every candidate configuration with `haproxy -c -dW -f` before swapping atomically and issuing a **hitless Master-Worker reload (`SIGUSR2` + `expose-fd listeners`)**. An invalid file never disrupts active projects.
   - **Embedded ACME (`lego`):** Stores certs in Dokploy's exact `acme.json` format (HTTP-01 always exempted from HTTP->HTTPS redirects + DNS-01 wildcards for 13 lightweight providers + `exec`/`httpreq`) and hot-pushes new/renewed certs directly into HAProxy memory via the Runtime API socket with **zero reloads**.
   - **Access Logs:** Receives non-blocking local UDP syslog datagrams (`json(utf8s)`-escaped against header tab/newline injection) and writes Dokploy's exact JSON `LogEntry` schema to `/etc/dokploy/traefik/dynamic/access.log` (with `SIGUSR1` log reopen support).
   - **Observability (`:8080` only when Dashboard is enabled):** Native HAProxy Stats UI (`/stats`), native C Prometheus exporter (`/metrics`), Traefik-compatible JSON API (`/api/overview`, `/api/rawdata`, `/api/http/*` with BasicAuth password hashes redacted), and HAProxy live status (`/api/haproxy/status`, `/api/haproxy/config`).
@@ -44,3 +47,37 @@ In addition to all `traefik.*` labels, containers and Compose services can tune 
 ## Global Tuning (`haproxy-tuning.yml` or Dokploy UI)
 
 Open **Settings -> Web Server -> HAProxy -> Status, Tuning & Config** (or the **HAProxy** dropdown on any remote server) in the Dokploy dashboard to inspect live HAProxy Runtime API metrics, tune global `maxconn`, worker threads, HTTP/3 (QUIC), TLS 1.2/1.3 minimum, timeouts, stateless Gzip compression, and security headers, or view the live compiled `haproxy.cfg`.
+
+### Traffic limits
+
+The controller merges built-in defaults, the `haproxy` block in `traefik.yml`, then `/etc/dokploy/traefik/dynamic/haproxy-tuning.yml`. The following example shows the defaults for connection and traffic limits.
+
+```yaml
+maxconn: 20000
+maxServerConn: 8192
+enableFloodProtection: true
+floodTableSize: 100000
+maxConnPerIP: 1024
+connRatePerIP: 3000
+httpReqRatePerIP: 20000
+httpErrRatePerIP: 2000
+trustedProxies: []
+```
+
+- Each peer shares its HTTP and HTTPS counters across sites. HAProxy tracks both IPv4 and IPv6 in a bounded table with 30-second expiry. Rates use rolling 10-second windows. A multiplexed TLS passthrough listener has a separate connection table so internal forwarding does not charge the client twice.
+- Excess connections are silently dropped. Excess requests and error floods receive HTTP 429, or a silent drop in Ghost Mode. The error limit applies to the request following the ceiling. Route-specific `rateLimit` and `inFlightReq` policies keep their own counters.
+- Loopback, `trustedProxies` and the entry point's trusted forwarding and PROXY protocol addresses bypass edge limits. Only add addresses you operate, such as the CIDR of a reverse proxy. This list does not grant permission to supply forwarded headers. Clients behind NAT share the same limits.
+- Set a ceiling to `0` to disable that check. `enableFloodProtection: false` removes the edge table and its tracking rules. The independent `maxServerConn` cap still applies and an explicit positive `haproxy.maxconn` service label takes precedence.
+- Table capacity accepts 1,024 to 1,000,000 entries. Connection ceilings accept up to 1,000,000 and rate ceilings up to 10,000,000. The proxy list accepts up to 256 IPs or CIDRs. Invalid tuning edits retain the last applied settings while the controller is running.
+
+### Linux and container sizing
+
+The installer sets supported kernel queue limits and raises the UDP socket buffer ceilings to at least 16 MiB. It selects BBR with fq when BBR is available, enables SYN cookies and TCP Fast Open, and expands the standard ephemeral port range to 16384–65535. TCP TIME_WAIT reuse is enabled only with TCP timestamps. These sysctls affect the host. Set `DOKPLOY_SKIP_SYSCTL=1` to manage them yourself. An unchanged profile skips `sysctl --system` unless `DOKPLOY_FORCE_SYSCTL=1` is set.
+
+The runtime image uses the HAProxy base image’s CA trust store and the Go builder’s IANA timezone files. With both base images and Go modules cached, the build can run offline.
+
+Standalone and Swarm launches set soft and hard `nofile` limits of 1,048,576. For a manual Docker launch use `--ulimit nofile=1048576:1048576`. When the requested connection count approaches the inherited descriptor limit, the controller delegates global connection sizing to HAProxy and reports the adjustment. Check `haproxy.info.Maxconn` in the runtime status for the effective ceiling.
+
+### Offline verification
+
+Run `sh apps/haproxy/scripts/network_test.sh` to check installer behavior with simulated kernel settings. From `apps/haproxy`, run `go vet ./...` and `go test -count=1 ./...`. The controller test `TestHAProxy351` exercises the real parser when HAProxy 3.5.1 is present. You can also compile it with `CGO_ENABLED=0 go test -c ./cmd/dokploy-haproxy-ctrl` for the target Linux architecture and run the test binary inside the HAProxy image. The compiler benchmark is available via `go test -run '^$' -bench BenchmarkCompileIndexedRoutes -benchmem ./internal/compiler`.
