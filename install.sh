@@ -2,7 +2,7 @@
 set -eu
 
 # ==============================================================================
-# Dokploy + HAProxy 3.4 LTS — One-Command Production Installer
+# Dokploy + HAProxy 3.5 — One-Command Production Installer
 # Repository: https://github.com/jawaddepp/dokploy-haproxy
 #
 # Usage:
@@ -14,14 +14,14 @@ set -eu
 #                        and persisted in /etc/dokploy/entry-path across restarts and upgrades.
 #   ADVERTISE_ADDR       Override Docker Swarm / server IP address.
 #   DOKPLOY_IMAGE        Override panel image (default: ghcr.io/jawaddepp/dokploy-haproxy/panel:latest)
-#   HAPROXY_IMAGE_FULL   Override HAProxy image (default: ghcr.io/jawaddepp/dokploy-haproxy/proxy:3.4.7)
+#   HAPROXY_IMAGE_FULL   Override HAProxy image (default: ghcr.io/jawaddepp/dokploy-haproxy/proxy:3.5.1)
 # ==============================================================================
 
 REPO_URL="${DOKPLOY_REPO_URL:-https://github.com/jawaddepp/dokploy-haproxy.git}"
 DOKPLOY_IMAGE_REPO="${DOKPLOY_IMAGE_REPO:-ghcr.io/jawaddepp/dokploy-haproxy/panel}"
 DOKPLOY_IMAGE_TAG="${DOKPLOY_IMAGE_TAG:-latest}"
 DOKPLOY_IMAGE="${DOKPLOY_IMAGE:-${DOKPLOY_IMAGE_REPO}:${DOKPLOY_IMAGE_TAG}}"
-HAPROXY_IMAGE_FULL="${HAPROXY_IMAGE_FULL:-ghcr.io/jawaddepp/dokploy-haproxy/proxy:3.4.7}"
+HAPROXY_IMAGE_FULL="${HAPROXY_IMAGE_FULL:-ghcr.io/jawaddepp/dokploy-haproxy/proxy:3.5.1}"
 
 DOKPLOY_DIR="/etc/dokploy"
 TRAEFIK_DIR="${DOKPLOY_DIR}/traefik"
@@ -226,7 +226,7 @@ pull_or_build_images() {
     log "Pulling PostgreSQL 16 image..."
     docker pull postgres:16 >/dev/null
 
-    log "Pulling HAProxy 3.4 LTS engine (${HAPROXY_IMAGE_FULL})..."
+    log "Pulling HAProxy 3.5 engine (${HAPROXY_IMAGE_FULL})..."
     if ! docker pull "$HAPROXY_IMAGE_FULL"; then
         warn "Could not pull ${HAPROXY_IMAGE_FULL}; will build HAProxy image from source."
         need_build_proxy=1
@@ -535,7 +535,7 @@ EOF
     fi
 
     ALLOW_WEBHOOKS="${DOKPLOY_ENTRY_ALLOW_WEBHOOKS:-false}"
-    log "Starting dokploy-haproxy (HAProxy 3.4 LTS with Edge Ghost Mode)..."
+    log "Starting dokploy-haproxy (HAProxy 3.5 with Edge Ghost Mode)..."
     docker run -d \
         --name dokploy-haproxy \
         --restart unless-stopped \
@@ -608,7 +608,7 @@ EOF
     printf '\n'
     printf '======================================================================\n'
     if [ "$ready" -eq 1 ]; then
-        ok "Dokploy + HAProxy 3.4 LTS is UP and READY!"
+        ok "Dokploy + HAProxy 3.5 is UP and READY!"
     else
         warn "Services were started and are still finishing migrations."
         warn "Check logs with: docker service logs -f dokploy"
@@ -622,7 +622,7 @@ EOF
     printf '  Unauthorized Traffic   : %s\n' "$root_status"
     printf '  Port 3000 Exposure     : CLOSED (internal dokploy-network only)\n'
     printf '  TLS Unknown SNI (:443) : STRICT-SNI REJECT (0 certs exposed)\n'
-    printf '  Reverse Proxy Engine   : HAProxy 3.4.7 LTS (HTTP/2, HTTP/3 QUIC, Gzip)\n'
+    printf '  Reverse Proxy Engine   : HAProxy 3.5.1 (HTTP/2, HTTP/3 QUIC, Gzip)\n'
     printf '  Saved Entry Path File  : %s (chmod 600)\n' "$ENTRY_PATH_FILE"
     printf '======================================================================\n'
     printf '  Keep your secret URL safe. To view it later, run:\n'

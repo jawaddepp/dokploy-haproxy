@@ -1,8 +1,8 @@
 # syntax=docker/dockerfile:1
-FROM node:24.22.1-bookworm-slim AS build-base
+FROM node:26.15.1-bookworm-slim AS build-base
 ENV PNPM_HOME="/pnpm"
 ENV PATH="$PNPM_HOME:$PATH"
-RUN corepack enable && corepack prepare pnpm@10.34.9 --activate
+RUN npm install -g pnpm@10.34.10
 
 FROM build-base AS build
 WORKDIR /usr/src/app
@@ -26,7 +26,7 @@ RUN cd /prod/app/node_modules/.pnpm && rm -rf \
     && rm -rf /prod/app/node_modules/bcrypt /prod/app/node_modules/node-pty
 
 # Pure Bun production runtime — zero Node.js / V8 / pnpm / tsx / C++ addons.
-FROM oven/bun:1.3.14-slim AS dokploy
+FROM oven/bun:1.5.0-slim AS dokploy
 WORKDIR /app
 ENV NODE_ENV=production
 ENV DEBIAN_FRONTEND=noninteractive
@@ -53,10 +53,10 @@ RUN curl -sSL https://nixpacks.com/install.sh -o install.sh \
     && ./install.sh \
     && rm install.sh
 
-ARG RAILPACK_VERSION=0.15.4
+ARG RAILPACK_VERSION=0.46.1
 RUN curl -sSL https://railpack.com/install.sh | bash
 
-COPY --from=buildpacksio/pack:0.40.11 /usr/local/bin/pack /usr/local/bin/pack
+COPY --from=buildpacksio/pack:0.41.0 /usr/local/bin/pack /usr/local/bin/pack
 
 COPY --from=build /prod/app/node_modules ./node_modules
 COPY --from=build /prod/app/package.json ./package.json
@@ -66,7 +66,7 @@ COPY --from=build /usr/src/app/apps/dokploy/drizzle ./drizzle
 COPY apps/dokploy/.env.production.example ./.env
 
 LABEL org.opencontainers.image.title="dokploy-haproxy-panel" \
-      org.opencontainers.image.description="Hardened Bun-native Dokploy panel powered by HAProxy 3.4 LTS with Ghost Mode" \
+      org.opencontainers.image.description="Hardened Bun 1.5 Dokploy panel powered by HAProxy 3.5 with Ghost Mode" \
       org.opencontainers.image.source="https://github.com/jawaddepp/dokploy-haproxy" \
       org.opencontainers.image.licenses="Apache-2.0"
 

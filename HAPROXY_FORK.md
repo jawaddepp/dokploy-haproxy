@@ -1,10 +1,10 @@
-# Dokploy + HAProxy 3.4 LTS Fork
+# Dokploy + HAProxy 3.5 Fork
 
-This fork replaces Traefik with **HAProxy 3.4.7 LTS** (`epoll` + `splice` + `PCRE2-JIT` + `libslz` + `OpenSSL 3.5 QUIC/HTTP3`) paired with an ultra-lightweight statically compiled Go control-plane daemon (`apps/haproxy`), while keeping **100% compatibility** with Dokploy's exact UI, routing, TLS/ACME, Docker/Swarm discovery, middlewares, access logs, and multi-server management.
+This fork replaces Traefik with **HAProxy 3.5.1** (`epoll` + `splice` + `PCRE2-JIT` + `libslz` + `OpenSSL 3.5.10 QUIC/HTTP3`) paired with an ultra-lightweight statically compiled **Go 1.27.5** control-plane daemon (`apps/haproxy`), while keeping **100% compatibility** with Dokploy's exact UI, routing, TLS/ACME, Docker/Swarm discovery, middlewares, access logs, and multi-server management.
 
 ## Architecture & Best Practices
 
-- **Data plane (100% pure C HAProxy 3.4.7 LTS):**
+- **Data plane (100% pure C HAProxy 3.5.1):**
   - Handles all HTTP/1.1, HTTP/2, HTTP/3 (QUIC), WebSockets, SSE, gRPC (`h2c`), and L4 TCP/SNI passthrough traffic natively.
   - **Enabled by default for maximum raw HAProxy speed:** **O(1) hash-map routing (`map_str`)** for all pure `Host()` / `Host() && PathPrefix('/')` routes (constant ~10ns lookup whether hosting 1 or 1,000+ projects), zero per-request `set-var` or Lua overhead on normal traffic, TCP Fast Open (`tfo`), stateless `libslz` Gzip compression with `maxcompcpuusage 85` CPU protection (zero per-connection RAM; preserves pre-compressed Brotli `.br` from Next.js/Nginx), `http-reuse safe` backend keep-alive connection pooling, `option splice-auto` zero-copy kernel splicing, `option tcp-smart-accept` / `option tcp-smart-connect` / `option tcpka`, 100k TLS session resumption cache, `maxconn 20000`, and `hard-stop-after 30s` (prevents worker memory drift across rapid multi-project deployments).
   - **Hardened by default for security:** worker privilege drop (`user haproxy` / `group haproxy` + `chroot auto`), TLS 1.2/1.3 AEAD-only ciphers (`no-tls-tickets`), default security headers (`X-Content-Type-Options: nosniff`, `Referrer-Policy: strict-origin-when-cross-origin`), `Proxy` header stripping (HTTPoxy protection), Slowloris/FIN timeouts, and verified backend TLS when `serversTransport.insecureSkipVerify` is false.
@@ -24,7 +24,7 @@ bash scripts/build-haproxy.sh
 
 # 2. For multi-server (remote VPS) deployments, push to your registry and set on Dokploy:
 # HAPROXY_IMAGE=ghcr.io/your-org/dokploy-haproxy
-# HAPROXY_VERSION=3.4.7
+# HAPROXY_VERSION=3.5.1
 # DOKPLOY_PROXY_ENGINE=haproxy   # (default; set to "traefik" to fall back)
 ```
 

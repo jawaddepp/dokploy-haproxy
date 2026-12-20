@@ -16,7 +16,7 @@ type stubProvider struct {
 }
 
 func (s *stubProvider) HAProxyStatus() haproxy.StatusSnapshot {
-	return haproxy.StatusSnapshot{Running: true, Version: "3.4.7"}
+	return haproxy.StatusSnapshot{Running: true, Version: "3.5.1"}
 }
 func (s *stubProvider) CurrentDynamic() *config.DynamicConfig { return s.dyn }
 func (s *stubProvider) CurrentTuning() config.TuningConfig    { return config.DefaultTuning() }

@@ -313,13 +313,13 @@ http:
         passHostHeader: true
 EOF
 
-echo "=== 2. Starting dokploy-haproxy:3.4.7 ==="
+echo "=== 2. Starting dokploy-haproxy:3.5.1 ==="
 docker run -d --name "$PROXY" --network "$NET" \
   -v "$TMPDIR/traefik.yml:/etc/traefik/traefik.yml:ro" \
   -v "$TMPDIR/dynamic:/etc/dokploy/traefik/dynamic" \
   -v /var/run/docker.sock:/var/run/docker.sock \
   -p 28080:8080 -p 28081:80 -p 28443:443 \
-  dokploy-haproxy:3.4.7 >/dev/null
+  dokploy-haproxy:3.5.1 >/dev/null
 
 sleep 2
 
@@ -677,6 +677,6 @@ fi
 echo ""
 echo "=== Runtime Footprint ==="
 docker stats --no-stream --format "  Container={{.Name}} CPU={{.CPUPerc}} RAM={{.MemUsage}}" "$PROXY"
-docker image ls --format "  Image={{.Repository}}:{{.Tag}} Size={{.Size}}" dokploy-haproxy:3.4.7
+docker image ls --format "  Image={{.Repository}}:{{.Tag}} Size={{.Size}}" dokploy-haproxy:3.5.1
 echo ""
 echo "ALL EXPANDED LIVE E2E TESTS PASSED!"

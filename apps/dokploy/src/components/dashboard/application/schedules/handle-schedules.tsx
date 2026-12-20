@@ -9,7 +9,12 @@ import {
 	RefreshCw,
 } from "lucide-react";
 import { useEffect, useState } from "react";
-import { type Control, useForm } from "react-hook-form";
+import {
+	type Control,
+	type FieldPath,
+	type FieldValues,
+	useForm,
+} from "react-hook-form";
 import { toast } from "sonner";
 import { z } from "zod";
 import { AlertBlock } from "~/components/shared/alert-block";
@@ -135,12 +140,16 @@ interface Props {
 	scheduleType?: "application" | "compose" | "server" | "dokploy-server";
 }
 
-export const ScheduleFormField = ({
+export const ScheduleFormField = <
+	TFieldValues extends FieldValues,
+	TContext = any,
+	TTransformedValues = TFieldValues,
+>({
 	name,
 	formControl,
 }: {
-	name: string;
-	formControl: Control<any>;
+	name: FieldPath<TFieldValues>;
+	formControl: Control<TFieldValues, TContext, TTransformedValues>;
 }) => {
 	const [selectedOption, setSelectedOption] = useState("");
 

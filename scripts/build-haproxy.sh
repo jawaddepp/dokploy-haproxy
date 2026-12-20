@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-HAPROXY_VERSION="${HAPROXY_VERSION:-3.4.7}"
+HAPROXY_VERSION="${HAPROXY_VERSION:-3.5.1}"
 HAPROXY_IMAGE="${HAPROXY_IMAGE:-dokploy-haproxy}"
 
 echo "Building ${HAPROXY_IMAGE}:${HAPROXY_VERSION}..."

@@ -1,6 +1,6 @@
-# Dokploy + HAProxy 3.4 LTS + Bun Native Runtime (Hardened High-Performance Fork)
+# Dokploy + HAProxy 3.5 + Bun 1.5 Native Runtime (Hardened High-Performance Fork)
 
-High-speed, security-hardened fork of **Dokploy** replacing Traefik with **HAProxy 3.4.7 LTS** (`ghcr.io/jawaddepp/dokploy-haproxy/proxy:3.4.7`) + a statically compiled Go control plane, and running the control panel natively on **Bun** (`ghcr.io/jawaddepp/dokploy-haproxy/panel:latest`, **zero Node.js / zero C++ addons** — native `Bun.password`, `Bun.spawn` PTY, `Bun.file`, `Bun.CryptoHasher`), with **100% Dokploy UI, YAML, Docker/Swarm label, ACME, and multi-server compatibility**, **Linux TCP BBR**, and **Edge Ghost Mode**.
+High-speed, security-hardened fork of **Dokploy** replacing Traefik with **HAProxy 3.5.1** (`ghcr.io/jawaddepp/dokploy-haproxy/proxy:3.5.1`) + a statically compiled **Go 1.27.5** control plane, and running the control panel natively on **Bun 1.5.0** (`ghcr.io/jawaddepp/dokploy-haproxy/panel:latest`, **zero Node.js / zero C++ addons** — native `Bun.password`, `Bun.spawn` PTY, `Bun.file`, `Bun.CryptoHasher`), with **100% Dokploy UI, YAML, Docker/Swarm label, ACME, and multi-server compatibility**, **Linux TCP BBR**, and **Edge Ghost Mode**.
 
 ### ⚡ One-Command Installation (Linux VPS — AMD64 & ARM64)
 
