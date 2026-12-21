@@ -556,7 +556,17 @@ export const settingsRouter = createTRPCRouter({
 			const hostChanged =
 				input.host.trim().toLowerCase() !==
 				(currentSettings?.host ?? "").trim().toLowerCase();
-			if (hostChanged && !(await isPanelPortPublished())) {
+			// In Stealth Entry Gate (Ghost Mode), port 3000 is intentionally closed and the fixed
+			// secret IP entry URL provides break-glass access, so changing the panel domain is safe.
+			const stealthEntryActive = Boolean(
+				process.env.DOKPLOY_ENTRY_PATH?.trim() ||
+					process.env.DOKPLOY_ENTRY_PATH_FILE?.trim(),
+			);
+			if (
+				hostChanged &&
+				!stealthEntryActive &&
+				!(await isPanelPortPublished())
+			) {
 				throw new TRPCError({
 					code: "PRECONDITION_FAILED",
 					message:

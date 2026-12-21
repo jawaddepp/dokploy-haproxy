@@ -120,8 +120,12 @@ export const WebDomain = () => {
 					showCertificateConflictsHint(result.certificateConflicts);
 				}
 			})
-			.catch(() => {
-				toast.error("Error assigning the domain");
+			.catch((error) => {
+				toast.error(
+					error instanceof Error && error.message
+						? error.message
+						: "Error assigning the domain",
+				);
 			});
 	};
 
