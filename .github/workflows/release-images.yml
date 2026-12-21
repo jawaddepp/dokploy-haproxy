@@ -70,9 +70,9 @@ jobs:
           cache: "pnpm"
 
       - run: pnpm install --frozen-lockfile
-      - run: pnpm --filter=@dokploy/server typecheck
-      - run: pnpm --filter=dokploy typecheck
-      - run: pnpm --filter=dokploy exec vitest run --config __test__/vitest.config.ts
+      - run: pnpm --filter=./packages/server typecheck
+      - run: pnpm --filter=./apps/dokploy typecheck
+      - run: pnpm --filter=./apps/dokploy exec vitest run --config __test__/vitest.config.ts
 
       - name: Smoke-test native Bun 1.5 APIs (password, entry-gate, PTY)
         run: |
