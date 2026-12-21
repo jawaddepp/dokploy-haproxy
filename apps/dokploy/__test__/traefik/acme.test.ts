@@ -11,7 +11,7 @@ const state = vi.hoisted(() => ({
 vi.mock("@dokploy/server/constants", () => ({
 	paths: (isServer: boolean) => ({
 		DYNAMIC_TRAEFIK_PATH: isServer
-			? "/etc/dokploy/traefik/dynamic"
+			? "/etc/dokploy/haproxy/dynamic"
 			: state.dynamicDir,
 	}),
 }));
@@ -160,7 +160,7 @@ describe("readAcmeFile / writeAcmeFile", () => {
 		const [serverId, command, , input] = state.execAsyncRemote.mock.calls[0]!;
 		expect(serverId).toBe("server-1");
 		expect(command).toBe(
-			"cat > /etc/dokploy/traefik/dynamic/acme.json.tmp && chmod 600 /etc/dokploy/traefik/dynamic/acme.json.tmp && mv /etc/dokploy/traefik/dynamic/acme.json.tmp /etc/dokploy/traefik/dynamic/acme.json",
+			"cat > /etc/dokploy/haproxy/dynamic/acme.json.tmp && chmod 600 /etc/dokploy/haproxy/dynamic/acme.json.tmp && mv /etc/dokploy/haproxy/dynamic/acme.json.tmp /etc/dokploy/haproxy/dynamic/acme.json",
 		);
 		expect(input).toBe("content");
 	});

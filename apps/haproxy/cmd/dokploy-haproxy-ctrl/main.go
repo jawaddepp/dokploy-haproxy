@@ -536,16 +536,40 @@ func watchFilesystem(ctx context.Context, paths []string, isIgnored func(string)
 	}
 }
 
+func firstExistingPath(primary, fallback string) string {
+	if _, err := os.Stat(primary); err == nil {
+		return primary
+	}
+	if _, err := os.Stat(fallback); err == nil {
+		return fallback
+	}
+	return primary
+}
+
+func envOrFirst(fallback string, keys ...string) string {
+	for _, k := range keys {
+		if v := strings.TrimSpace(os.Getenv(k)); v != "" {
+			return v
+		}
+	}
+	return fallback
+}
+
 func main() {
-	staticPath := flag.String("static-config", envOr("TRAEFIK_STATIC_CONFIG", "/etc/traefik/traefik.yml"), "Path to traefik.yml static config")
-	dynamicDir := flag.String("dynamic-dir", envOr("TRAEFIK_DYNAMIC_DIR", "/etc/dokploy/traefik/dynamic"), "Path to dynamic YAML directory")
-	tuningPath := flag.String("tuning-config", envOr("HAPROXY_TUNING_CONFIG", "/etc/dokploy/traefik/dynamic/haproxy-tuning.yml"), "Path to HAProxy tuning YAML")
+	defaultStatic := firstExistingPath("/etc/haproxy/haproxy.yml", "/etc/traefik/traefik.yml")
+	defaultDynamic := firstExistingPath("/etc/dokploy/haproxy/dynamic", "/etc/dokploy/traefik/dynamic")
+	staticPath := flag.String("static-config", envOrFirst(defaultStatic, "HAPROXY_STATIC_CONFIG", "TRAEFIK_STATIC_CONFIG"), "Path to haproxy.yml static config")
+	dynamicDir := flag.String("dynamic-dir", envOrFirst(defaultDynamic, "HAPROXY_DYNAMIC_DIR", "TRAEFIK_DYNAMIC_DIR"), "Path to dynamic YAML directory")
+	tuningPath := flag.String("tuning-config", envOr("HAPROXY_TUNING_CONFIG", ""), "Path to HAProxy tuning YAML (defaults to <dynamic-dir>/haproxy-tuning.yml)")
 	luaAuthPath := flag.String("lua-auth", envOr("HAPROXY_LUA_AUTH", "/usr/local/share/dokploy-haproxy/dokploy_auth.lua"), "Path to HAProxy Lua auth helper")
 	haproxyBin := flag.String("haproxy-bin", envOr("HAPROXY_BIN", "haproxy"), "Path to haproxy binary")
 	healthcheck := flag.Bool("healthcheck", false, "Run container healthcheck against local control plane and exit")
 	printStatus := flag.Bool("status", false, "Print live HAProxy JSON status from local control plane and exit")
 	runtimeStdin := flag.Bool("runtime-stdin", false, "Send a HAProxy Runtime API command from stdin to admin.sock and print response")
 	flag.Parse()
+	if strings.TrimSpace(*tuningPath) == "" {
+		*tuningPath = filepath.Join(*dynamicDir, "haproxy-tuning.yml")
+	}
 
 	if *healthcheck {
 		client := &http.Client{Timeout: 3 * time.Second}
@@ -612,6 +636,7 @@ func main() {
 		MasterSock: "/var/run/haproxy/master.sock",
 	})
 	authSrv := auth.NewServerWithToken("127.0.0.1:9401", internalToken)
+	authSrv.AllowedUsersDir = *dynamicDir
 	logSink := accesslog.NewSink("127.0.0.1:9514")
 	ctrl := &controller{
 		staticPath:    *staticPath,

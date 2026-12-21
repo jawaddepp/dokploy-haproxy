@@ -38,8 +38,8 @@ DOKPLOY_IMAGE="${DOKPLOY_IMAGE:-${DOKPLOY_IMAGE_REPO}:${DOKPLOY_IMAGE_TAG}}"
 HAPROXY_IMAGE_FULL="${HAPROXY_IMAGE_FULL:-ghcr.io/jawaddepp/dokploy-haproxy/proxy:3.5.1}"
 
 DOKPLOY_DIR="/etc/dokploy"
-TRAEFIK_DIR="${DOKPLOY_DIR}/traefik"
-DYNAMIC_DIR="${TRAEFIK_DIR}/dynamic"
+PROXY_DIR="${DOKPLOY_DIR}/haproxy"
+DYNAMIC_DIR="${PROXY_DIR}/dynamic"
 ENTRY_PATH_FILE="${DOKPLOY_DIR}/entry-path"
 PG_PASS_FILE="${DOKPLOY_DIR}/.postgres_password"
 AUTH_SECRET_FILE="${DOKPLOY_DIR}/.better_auth_secret"
@@ -700,9 +700,18 @@ with open(p, "w") as f:
     fi
 
     # 2. Prepare directories & persistent secrets
+    # Migrate legacy /etc/dokploy/traefik -> /etc/dokploy/haproxy on existing hosts
+    if [ -d "${DOKPLOY_DIR}/traefik" ] && [ ! -e "$PROXY_DIR" ]; then
+        log "Migrating ${DOKPLOY_DIR}/traefik -> ${PROXY_DIR}..."
+        mv "${DOKPLOY_DIR}/traefik" "$PROXY_DIR"
+    fi
+    if [ -f "${PROXY_DIR}/traefik.yml" ] && [ ! -f "${PROXY_DIR}/haproxy.yml" ]; then
+        mv "${PROXY_DIR}/traefik.yml" "${PROXY_DIR}/haproxy.yml"
+        sed -i 's|/etc/dokploy/traefik/|/etc/dokploy/haproxy/|g' "${PROXY_DIR}/haproxy.yml"
+    fi
     mkdir -p \
         "$DOKPLOY_DIR" \
-        "$TRAEFIK_DIR" \
+        "$PROXY_DIR" \
         "$DYNAMIC_DIR" \
         "${DYNAMIC_DIR}/certificates" \
         "${DOKPLOY_DIR}/logs" \
@@ -814,9 +823,9 @@ with open(p, "w") as f:
         chmod 600 "$ENTRY_STAGE_FILE"
     fi
 
-    # 3. Write default HAProxy/Traefik config + IP stealth entry router
-    if [ ! -f "${TRAEFIK_DIR}/traefik.yml" ]; then
-        cat > "${TRAEFIK_DIR}/traefik.yml" <<'EOF'
+    # 3. Write default HAProxy config + IP stealth entry router
+    if [ ! -f "${PROXY_DIR}/haproxy.yml" ]; then
+        cat > "${PROXY_DIR}/haproxy.yml" <<'EOF'
 providers:
   swarm:
     exposedByDefault: false
@@ -826,7 +835,7 @@ providers:
     watch: true
     network: dokploy-network
   file:
-    directory: /etc/dokploy/traefik/dynamic
+    directory: /etc/dokploy/haproxy/dynamic
     watch: true
 entryPoints:
   web:
@@ -844,7 +853,7 @@ certificatesResolvers:
   letsencrypt:
     acme:
       email: ""
-      storage: /etc/dokploy/traefik/dynamic/acme.json
+      storage: /etc/dokploy/haproxy/dynamic/acme.json
       httpChallenge:
         entryPoint: web
 EOF
@@ -990,8 +999,8 @@ EOF
         -p 80:80/tcp \
         -p 443:443/tcp \
         -p 443:443/udp \
-        -v "${TRAEFIK_DIR}/traefik.yml:/etc/traefik/traefik.yml:ro" \
-        -v "${DYNAMIC_DIR}:/etc/dokploy/traefik/dynamic" \
+        -v "${PROXY_DIR}/haproxy.yml:/etc/haproxy/haproxy.yml:ro" \
+        -v "${DYNAMIC_DIR}:/etc/dokploy/haproxy/dynamic" \
         -v "${ENTRY_PATH_FILE}:/etc/dokploy/entry-path:ro" \
         -v "${AUTH_SECRET_FILE}:/etc/dokploy/.better_auth_secret:ro" \
         -v /var/run/docker.sock:/var/run/docker.sock

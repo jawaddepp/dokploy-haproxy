@@ -27,7 +27,7 @@ describe("writeAppTraefikConfig", () => {
 
 	beforeEach(() => {
 		cwd = fs.mkdtempSync(path.join(os.tmpdir(), "dokploy-traefik-"));
-		dynamicPath = path.join(cwd, ".docker", "traefik", "dynamic");
+		dynamicPath = path.join(cwd, ".docker", "haproxy", "dynamic");
 		fs.mkdirSync(dynamicPath, { recursive: true });
 		vi.spyOn(process, "cwd").mockReturnValue(cwd);
 		vi.clearAllMocks();

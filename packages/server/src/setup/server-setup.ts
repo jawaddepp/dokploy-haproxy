@@ -739,20 +739,27 @@ END { printf "%s", blanks; if (unsupported) exit 2; exit !removed }
 `;
 
 export const createServerTraefikConfig = (
-	traefikDir = "/etc/dokploy/traefik",
+	traefikDir = "/etc/dokploy/haproxy",
 ) => {
 	const config = getDefaultServerTraefikConfig();
 	const workerConfig = getDefaultServerTraefikConfig(false);
-	const configPath = `${traefikDir}/traefik.yml`;
+	const configPath = `${traefikDir}/haproxy.yml`;
 
 	return `
+	if [ "${traefikDir}" = "/etc/dokploy/haproxy" ] && [ -d "/etc/dokploy/traefik" ] && [ ! -d "/etc/dokploy/haproxy" ]; then
+		mv "/etc/dokploy/traefik" "/etc/dokploy/haproxy"
+		if [ -f "/etc/dokploy/haproxy/traefik.yml" ] && [ ! -f "/etc/dokploy/haproxy/haproxy.yml" ]; then
+			mv "/etc/dokploy/haproxy/traefik.yml" "/etc/dokploy/haproxy/haproxy.yml"
+			sed -i 's|/etc/dokploy/traefik/|/etc/dokploy/haproxy/|g' "/etc/dokploy/haproxy/haproxy.yml"
+		fi
+	fi
 	mkdir -p "${traefikDir}/dynamic"
 	if [ ! -f "${traefikDir}/dynamic/acme.json" ]; then
 		touch "${traefikDir}/dynamic/acme.json"
 	fi
 	chmod 600 "${traefikDir}/dynamic/acme.json"
 	if [ -f "${configPath}" ]; then
-		echo "Traefik config already exists ✅"
+		echo "HAProxy config already exists ✅"
 		if ${isSwarmWorker}; then
 			(
 				command -v flock > /dev/null && flock 9
@@ -788,10 +795,10 @@ export const createServerTraefikConfig = (
 const createDefaultMiddlewares = () => {
 	const config = getDefaultMiddlewares();
 	const command = `
-	if [ -f "/etc/dokploy/traefik/dynamic/middlewares.yml" ]; then
+	if [ -f "/etc/dokploy/haproxy/dynamic/middlewares.yml" ]; then
 		echo "Middlewares config already exists ✅"
 	else
-		echo "${config}" > /etc/dokploy/traefik/dynamic/middlewares.yml
+		echo "${config}" > /etc/dokploy/haproxy/dynamic/middlewares.yml
 	fi
 	`;
 	return command;
@@ -1016,8 +1023,8 @@ export const createTraefikInstance = () => {
 					--network dokploy-network \\
 					--network-alias ${HAPROXY_CONTAINER_NAME} \\
 					--network-alias ${LEGACY_TRAEFIK_CONTAINER_NAME} \\
-					-v /etc/dokploy/traefik/traefik.yml:/etc/traefik/traefik.yml:ro \\
-					-v /etc/dokploy/traefik/dynamic:/etc/dokploy/traefik/dynamic \\
+					-v /etc/dokploy/haproxy/haproxy.yml:/etc/haproxy/haproxy.yml:ro \\
+					-v /etc/dokploy/haproxy/dynamic:/etc/dokploy/haproxy/dynamic \\
 					-v /var/run/docker.sock:/var/run/docker.sock \\
 					-p ${TRAEFIK_SSL_PORT}:${TRAEFIK_SSL_PORT} \\
 					-p ${TRAEFIK_PORT}:${TRAEFIK_PORT} \\

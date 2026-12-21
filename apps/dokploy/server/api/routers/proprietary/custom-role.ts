@@ -407,7 +407,7 @@ function validateDomainRestriction(
 		throw new TRPCError({
 			code: "BAD_REQUEST",
 			message:
-				"Roles with allowed domains cannot have Traefik files write or server terminal permissions",
+				"Roles with allowed domains cannot have HAProxy files write or server terminal permissions",
 		});
 	}
 }

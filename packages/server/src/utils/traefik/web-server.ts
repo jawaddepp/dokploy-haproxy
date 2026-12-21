@@ -84,7 +84,7 @@ export const updateLetsEncryptEmail = (newEmail: string | null) => {
 	try {
 		if (!newEmail) return;
 		const { MAIN_TRAEFIK_PATH } = paths();
-		const configPath = join(MAIN_TRAEFIK_PATH, "traefik.yml");
+		const configPath = join(MAIN_TRAEFIK_PATH, "haproxy.yml");
 		const configContent = readFileSync(configPath, "utf8");
 		const config = parse(configContent) as MainTraefikConfig;
 		if (config?.certificatesResolvers?.letsencrypt?.acme) {
@@ -101,7 +101,7 @@ export const updateLetsEncryptEmail = (newEmail: string | null) => {
 
 export const readMainConfig = () => {
 	const { MAIN_TRAEFIK_PATH } = paths();
-	const configPath = join(MAIN_TRAEFIK_PATH, "traefik.yml");
+	const configPath = join(MAIN_TRAEFIK_PATH, "haproxy.yml");
 	if (existsSync(configPath)) {
 		const yamlStr = readFileSync(configPath, "utf8");
 		return yamlStr;
@@ -112,7 +112,7 @@ export const readMainConfig = () => {
 export const writeMainConfig = (traefikConfig: string) => {
 	try {
 		const { MAIN_TRAEFIK_PATH } = paths();
-		const configPath = join(MAIN_TRAEFIK_PATH, "traefik.yml");
+		const configPath = join(MAIN_TRAEFIK_PATH, "haproxy.yml");
 		writeFileSync(configPath, traefikConfig, "utf8");
 	} catch (e) {
 		console.error("Error saving the YAML config file:", e);

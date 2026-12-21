@@ -374,7 +374,7 @@ export const haproxyTuningFilePath = (serverId?: string | null) =>
 	path.join(paths(!!serverId).DYNAMIC_TRAEFIK_PATH, "haproxy-tuning.yml");
 
 const staticTraefikFilePath = (serverId?: string | null) =>
-	path.join(paths(!!serverId).MAIN_TRAEFIK_PATH, "traefik.yml");
+	path.join(paths(!!serverId).MAIN_TRAEFIK_PATH, "haproxy.yml");
 
 const TIMEOUT_TUNING_KEYS = new Set([
 	"timeoutConnect",

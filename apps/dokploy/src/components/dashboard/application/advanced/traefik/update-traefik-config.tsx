@@ -195,13 +195,12 @@ routers:
 									htmlFor="skip-yaml-validation-app"
 									className="text-sm font-normal cursor-pointer"
 								>
-									Skip YAML validation (legacy Traefik Go templating only)
+									Skip client-side YAML validation
 								</Label>
 							</div>
 							<p className="text-sm text-muted-foreground">
-								HAProxy requires standard YAML. Check only for legacy Traefik Go
-								templates (e.g.{" "}
-								<code className="text-xs">{"{{range}}"}</code>).
+								HAProxy requires valid YAML. Check this only if you need to save
+								without client-side YAML checks.
 							</p>
 						</div>
 						<Button

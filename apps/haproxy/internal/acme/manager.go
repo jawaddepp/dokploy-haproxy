@@ -178,7 +178,7 @@ func (m *Manager) SyncStaticAndCustom(static *config.StaticConfig, dynamic *conf
 			if cr != nil && cr.ACME != nil {
 				cp := *cr.ACME
 				if cp.Storage == "" {
-					cp.Storage = "/etc/dokploy/traefik/dynamic/acme.json"
+					cp.Storage = defaultAcmeStoragePath()
 				}
 				resolvers[name] = &cp
 			}
@@ -190,7 +190,7 @@ func (m *Manager) SyncStaticAndCustom(static *config.StaticConfig, dynamic *conf
 		storageFiles[acmeCfg.Storage] = true
 	}
 	if len(storageFiles) == 0 {
-		storageFiles["/etc/dokploy/traefik/dynamic/acme.json"] = true
+		storageFiles[defaultAcmeStoragePath()] = true
 	}
 	sortedStorages := make([]string, 0, len(storageFiles))
 	for p := range storageFiles {
@@ -983,10 +983,21 @@ const (
 
 var allowedCertRoots = []string{
 	"/etc/dokploy",
+	"/etc/haproxy",
 	"/etc/traefik",
 	"/etc/letsencrypt",
 	"/etc/ssl",
 	"/var/lib/dokploy-haproxy",
+}
+
+func defaultAcmeStoragePath() string {
+	if _, err := os.Stat("/etc/dokploy/haproxy/dynamic"); err == nil {
+		return "/etc/dokploy/haproxy/dynamic/acme.json"
+	}
+	if _, err := os.Stat("/etc/dokploy/traefik/dynamic"); err == nil {
+		return "/etc/dokploy/traefik/dynamic/acme.json"
+	}
+	return "/etc/dokploy/haproxy/dynamic/acme.json"
 }
 
 func (m *Manager) matchAllowedCertRoot(resolved string) (string, string, bool) {

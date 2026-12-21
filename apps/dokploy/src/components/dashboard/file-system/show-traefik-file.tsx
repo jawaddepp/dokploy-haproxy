@@ -182,14 +182,12 @@ export const ShowTraefikFile = ({ path, serverId }: Props) => {
 								htmlFor="skip-yaml-validation"
 								className="text-sm font-normal cursor-pointer"
 							>
-								Skip YAML validation (legacy Traefik Go templating only)
+								Skip client-side YAML validation
 							</Label>
 						</div>
 						<p className="text-sm text-muted-foreground -mt-2">
-							HAProxy dynamic configs require standard YAML (Go templates like{" "}
-							<code className="text-xs">{"{{range}}"}</code> are only supported
-							when running legacy Traefik). Check this only if you need to save
-							without client-side YAML checks.
+							HAProxy dynamic configs require valid YAML. Check this only if you
+							need to save a file without client-side YAML checks.
 						</p>
 						<div className="flex justify-end">
 							<Button

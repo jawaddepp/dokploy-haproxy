@@ -3,7 +3,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 
 // apiReadTraefikConfig validates against the real local paths(), which outside
 // production live under the working directory.
-const traefikPath = vi.hoisted(() => `${process.cwd()}/.docker/traefik`);
+const traefikPath = vi.hoisted(() => `${process.cwd()}/.docker/haproxy`);
 
 const mocks = vi.hoisted(() => ({
 	findServerById: vi.fn(),

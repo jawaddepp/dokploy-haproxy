@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
-const DYNAMIC_TRAEFIK_PATH = "/etc/dokploy/traefik/dynamic";
+const DYNAMIC_TRAEFIK_PATH = "/etc/dokploy/haproxy/dynamic";
 const CERTIFICATES_PATH = `${DYNAMIC_TRAEFIK_PATH}/certificates`;
 const REMOTE_RELOAD = `{ touch -c -- ${DYNAMIC_TRAEFIK_PATH} || true; }`;
 

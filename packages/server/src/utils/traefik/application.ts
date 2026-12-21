@@ -332,7 +332,9 @@ export const writeTraefikConfigInPath = async (
 		if (byteLen > MAX_TRAEFIK_FILE_BYTES) {
 			throw new Error("Config file exceeds 4 MiB limit");
 		}
-		const isSingleFileMount = path.basename(configPath) === "traefik.yml";
+		const isSingleFileMount =
+			path.basename(configPath) === "haproxy.yml" ||
+			path.basename(configPath) === "traefik.yml";
 		if (serverId) {
 			const { MAIN_TRAEFIK_PATH } = paths(true);
 			const dir = path.dirname(configPath);
@@ -342,7 +344,7 @@ export const writeTraefikConfigInPath = async (
 			const qDir = quote([dir]);
 			const qFile = quote([configPath]);
 			const qTmp = quote([tmpPath]);
-			// traefik.yml is single-file bind-mounted into dokploy-haproxy; preserve its inode by writing
+			// haproxy.yml is single-file bind-mounted into dokploy-haproxy; preserve its inode by writing
 			// in-place after validating the temp payload so the running container immediately observes edits.
 			const commitCmd = isSingleFileMount
 				? `cat ${qTmp} > ${qFile} && rm -f ${qTmp}`
@@ -371,7 +373,7 @@ fi
 				}
 			}
 			if (isSingleFileMount && fs.existsSync(configPath)) {
-				// Preserve inode for the single-file bind mount (/etc/dokploy/traefik/traefik.yml).
+				// Preserve inode for the single-file bind mount (/etc/dokploy/haproxy/haproxy.yml).
 				fs.writeFileSync(configPath, traefikConfig, "utf8");
 			} else {
 				const tmpPath = `${configPath}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}.tmp`;

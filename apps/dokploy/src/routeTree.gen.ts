@@ -21,6 +21,7 @@ import { Route as SwaggerRouteImport } from './routes/swagger'
 import { Route as AcceptInvitationAcceptInvitationRouteImport } from './routes/accept-invitation/$acceptInvitation'
 import { Route as DashboardDeploymentsRouteImport } from './routes/dashboard/deployments'
 import { Route as DashboardDockerRouteImport } from './routes/dashboard/docker'
+import { Route as DashboardHaproxyRouteImport } from './routes/dashboard/haproxy'
 import { Route as DashboardHomeRouteImport } from './routes/dashboard/home'
 import { Route as DashboardMonitoringRouteImport } from './routes/dashboard/monitoring'
 import { Route as DashboardNetworksRouteImport } from './routes/dashboard/networks'
@@ -29,7 +30,6 @@ import { Route as DashboardProjectsRouteImport } from './routes/dashboard/projec
 import { Route as DashboardRequestsRouteImport } from './routes/dashboard/requests'
 import { Route as DashboardSchedulesRouteImport } from './routes/dashboard/schedules'
 import { Route as DashboardSwarmRouteImport } from './routes/dashboard/swarm'
-import { Route as DashboardTraefikRouteImport } from './routes/dashboard/traefik'
 import { Route as DashboardSandboxesIndexRouteImport } from './routes/dashboard/sandboxes/index'
 import { Route as DashboardSandboxesSandboxIdRouteImport } from './routes/dashboard/sandboxes/$sandboxId'
 import { Route as DashboardSettingsAiRouteImport } from './routes/dashboard/settings/ai'
@@ -129,6 +129,11 @@ const DashboardDockerRoute = DashboardDockerRouteImport.update({
   path: '/docker',
   getParentRoute: () => DashboardRouteRoute,
 } as any)
+const DashboardHaproxyRoute = DashboardHaproxyRouteImport.update({
+  id: '/haproxy',
+  path: '/haproxy',
+  getParentRoute: () => DashboardRouteRoute,
+} as any)
 const DashboardHomeRoute = DashboardHomeRouteImport.update({
   id: '/home',
   path: '/home',
@@ -167,11 +172,6 @@ const DashboardSchedulesRoute = DashboardSchedulesRouteImport.update({
 const DashboardSwarmRoute = DashboardSwarmRouteImport.update({
   id: '/swarm',
   path: '/swarm',
-  getParentRoute: () => DashboardRouteRoute,
-} as any)
-const DashboardTraefikRoute = DashboardTraefikRouteImport.update({
-  id: '/traefik',
-  path: '/traefik',
   getParentRoute: () => DashboardRouteRoute,
 } as any)
 const DashboardSandboxesIndexRoute = DashboardSandboxesIndexRouteImport.update({
@@ -420,6 +420,7 @@ export interface FileRoutesByFullPath {
   '/accept-invitation/$acceptInvitation': typeof AcceptInvitationAcceptInvitationRoute
   '/dashboard/deployments': typeof DashboardDeploymentsRoute
   '/dashboard/docker': typeof DashboardDockerRoute
+  '/dashboard/haproxy': typeof DashboardHaproxyRoute
   '/dashboard/home': typeof DashboardHomeRoute
   '/dashboard/monitoring': typeof DashboardMonitoringRoute
   '/dashboard/networks': typeof DashboardNetworksRoute
@@ -428,7 +429,6 @@ export interface FileRoutesByFullPath {
   '/dashboard/requests': typeof DashboardRequestsRoute
   '/dashboard/schedules': typeof DashboardSchedulesRoute
   '/dashboard/swarm': typeof DashboardSwarmRoute
-  '/dashboard/traefik': typeof DashboardTraefikRoute
   '/dashboard/sandboxes/$sandboxId': typeof DashboardSandboxesSandboxIdRoute
   '/dashboard/settings/ai': typeof DashboardSettingsAiRoute
   '/dashboard/settings/audit-logs': typeof DashboardSettingsAuditLogsRoute
@@ -480,6 +480,7 @@ export interface FileRoutesByTo {
   '/accept-invitation/$acceptInvitation': typeof AcceptInvitationAcceptInvitationRoute
   '/dashboard/deployments': typeof DashboardDeploymentsRoute
   '/dashboard/docker': typeof DashboardDockerRoute
+  '/dashboard/haproxy': typeof DashboardHaproxyRoute
   '/dashboard/home': typeof DashboardHomeRoute
   '/dashboard/monitoring': typeof DashboardMonitoringRoute
   '/dashboard/networks': typeof DashboardNetworksRoute
@@ -488,7 +489,6 @@ export interface FileRoutesByTo {
   '/dashboard/requests': typeof DashboardRequestsRoute
   '/dashboard/schedules': typeof DashboardSchedulesRoute
   '/dashboard/swarm': typeof DashboardSwarmRoute
-  '/dashboard/traefik': typeof DashboardTraefikRoute
   '/dashboard/sandboxes/$sandboxId': typeof DashboardSandboxesSandboxIdRoute
   '/dashboard/settings/ai': typeof DashboardSettingsAiRoute
   '/dashboard/settings/audit-logs': typeof DashboardSettingsAuditLogsRoute
@@ -541,6 +541,7 @@ export interface FileRoutesById {
   '/accept-invitation/$acceptInvitation': typeof AcceptInvitationAcceptInvitationRoute
   '/dashboard/deployments': typeof DashboardDeploymentsRoute
   '/dashboard/docker': typeof DashboardDockerRoute
+  '/dashboard/haproxy': typeof DashboardHaproxyRoute
   '/dashboard/home': typeof DashboardHomeRoute
   '/dashboard/monitoring': typeof DashboardMonitoringRoute
   '/dashboard/networks': typeof DashboardNetworksRoute
@@ -549,7 +550,6 @@ export interface FileRoutesById {
   '/dashboard/requests': typeof DashboardRequestsRoute
   '/dashboard/schedules': typeof DashboardSchedulesRoute
   '/dashboard/swarm': typeof DashboardSwarmRoute
-  '/dashboard/traefik': typeof DashboardTraefikRoute
   '/dashboard/sandboxes/$sandboxId': typeof DashboardSandboxesSandboxIdRoute
   '/dashboard/settings/ai': typeof DashboardSettingsAiRoute
   '/dashboard/settings/audit-logs': typeof DashboardSettingsAuditLogsRoute
@@ -603,6 +603,7 @@ export interface FileRouteTypes {
     | '/accept-invitation/$acceptInvitation'
     | '/dashboard/deployments'
     | '/dashboard/docker'
+    | '/dashboard/haproxy'
     | '/dashboard/home'
     | '/dashboard/monitoring'
     | '/dashboard/networks'
@@ -611,7 +612,6 @@ export interface FileRouteTypes {
     | '/dashboard/requests'
     | '/dashboard/schedules'
     | '/dashboard/swarm'
-    | '/dashboard/traefik'
     | '/dashboard/sandboxes/$sandboxId'
     | '/dashboard/settings/ai'
     | '/dashboard/settings/audit-logs'
@@ -663,6 +663,7 @@ export interface FileRouteTypes {
     | '/accept-invitation/$acceptInvitation'
     | '/dashboard/deployments'
     | '/dashboard/docker'
+    | '/dashboard/haproxy'
     | '/dashboard/home'
     | '/dashboard/monitoring'
     | '/dashboard/networks'
@@ -671,7 +672,6 @@ export interface FileRouteTypes {
     | '/dashboard/requests'
     | '/dashboard/schedules'
     | '/dashboard/swarm'
-    | '/dashboard/traefik'
     | '/dashboard/sandboxes/$sandboxId'
     | '/dashboard/settings/ai'
     | '/dashboard/settings/audit-logs'
@@ -723,6 +723,7 @@ export interface FileRouteTypes {
     | '/accept-invitation/$acceptInvitation'
     | '/dashboard/deployments'
     | '/dashboard/docker'
+    | '/dashboard/haproxy'
     | '/dashboard/home'
     | '/dashboard/monitoring'
     | '/dashboard/networks'
@@ -731,7 +732,6 @@ export interface FileRouteTypes {
     | '/dashboard/requests'
     | '/dashboard/schedules'
     | '/dashboard/swarm'
-    | '/dashboard/traefik'
     | '/dashboard/sandboxes/$sandboxId'
     | '/dashboard/settings/ai'
     | '/dashboard/settings/audit-logs'
@@ -870,6 +870,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof DashboardDockerRouteImport
       parentRoute: typeof DashboardRouteRoute
     }
+    '/dashboard/haproxy': {
+      id: '/dashboard/haproxy'
+      path: '/haproxy'
+      fullPath: '/dashboard/haproxy'
+      preLoaderRoute: typeof DashboardHaproxyRouteImport
+      parentRoute: typeof DashboardRouteRoute
+    }
     '/dashboard/home': {
       id: '/dashboard/home'
       path: '/home'
@@ -924,13 +931,6 @@ declare module '@tanstack/react-router' {
       path: '/swarm'
       fullPath: '/dashboard/swarm'
       preLoaderRoute: typeof DashboardSwarmRouteImport
-      parentRoute: typeof DashboardRouteRoute
-    }
-    '/dashboard/traefik': {
-      id: '/dashboard/traefik'
-      path: '/traefik'
-      fullPath: '/dashboard/traefik'
-      preLoaderRoute: typeof DashboardTraefikRouteImport
       parentRoute: typeof DashboardRouteRoute
     }
     '/dashboard/sandboxes/': {
@@ -1198,6 +1198,7 @@ declare module '@tanstack/react-router' {
 interface DashboardRouteRouteChildren {
   DashboardDeploymentsRoute: typeof DashboardDeploymentsRoute
   DashboardDockerRoute: typeof DashboardDockerRoute
+  DashboardHaproxyRoute: typeof DashboardHaproxyRoute
   DashboardHomeRoute: typeof DashboardHomeRoute
   DashboardMonitoringRoute: typeof DashboardMonitoringRoute
   DashboardNetworksRoute: typeof DashboardNetworksRoute
@@ -1206,7 +1207,6 @@ interface DashboardRouteRouteChildren {
   DashboardRequestsRoute: typeof DashboardRequestsRoute
   DashboardSchedulesRoute: typeof DashboardSchedulesRoute
   DashboardSwarmRoute: typeof DashboardSwarmRoute
-  DashboardTraefikRoute: typeof DashboardTraefikRoute
   DashboardSandboxesSandboxIdRoute: typeof DashboardSandboxesSandboxIdRoute
   DashboardSettingsAiRoute: typeof DashboardSettingsAiRoute
   DashboardSettingsAuditLogsRoute: typeof DashboardSettingsAuditLogsRoute
@@ -1249,6 +1249,7 @@ interface DashboardRouteRouteChildren {
 const DashboardRouteRouteChildren: DashboardRouteRouteChildren = {
   DashboardDeploymentsRoute: DashboardDeploymentsRoute,
   DashboardDockerRoute: DashboardDockerRoute,
+  DashboardHaproxyRoute: DashboardHaproxyRoute,
   DashboardHomeRoute: DashboardHomeRoute,
   DashboardMonitoringRoute: DashboardMonitoringRoute,
   DashboardNetworksRoute: DashboardNetworksRoute,
@@ -1257,7 +1258,6 @@ const DashboardRouteRouteChildren: DashboardRouteRouteChildren = {
   DashboardRequestsRoute: DashboardRequestsRoute,
   DashboardSchedulesRoute: DashboardSchedulesRoute,
   DashboardSwarmRoute: DashboardSwarmRoute,
-  DashboardTraefikRoute: DashboardTraefikRoute,
   DashboardSandboxesSandboxIdRoute: DashboardSandboxesSandboxIdRoute,
   DashboardSettingsAiRoute: DashboardSettingsAiRoute,
   DashboardSettingsAuditLogsRoute: DashboardSettingsAuditLogsRoute,

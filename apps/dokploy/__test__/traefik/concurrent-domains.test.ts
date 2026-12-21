@@ -72,9 +72,9 @@ describe.each([
 
 	const readConfig = (): FileConfig => {
 		const content = serverId
-			? remoteFiles.get(`/etc/dokploy/traefik/dynamic/${appName}.yml`)
+			? remoteFiles.get(`/etc/dokploy/haproxy/dynamic/${appName}.yml`)
 			: fs.readFileSync(
-					path.join(cwd, ".docker/traefik/dynamic", `${appName}.yml`),
+					path.join(cwd, ".docker/haproxy/dynamic", `${appName}.yml`),
 					"utf8",
 				);
 		return parse(content ?? "") as FileConfig;
@@ -82,13 +82,13 @@ describe.each([
 
 	beforeEach(() => {
 		cwd = fs.mkdtempSync(path.join(os.tmpdir(), "dokploy-race-"));
-		fs.mkdirSync(path.join(cwd, ".docker/traefik/dynamic"), {
+		fs.mkdirSync(path.join(cwd, ".docker/haproxy/dynamic"), {
 			recursive: true,
 		});
 		vi.spyOn(process, "cwd").mockReturnValue(cwd);
 		remoteFiles.clear();
 		remoteFiles.set(
-			"/etc/dokploy/traefik/dynamic/middlewares.yml",
+			"/etc/dokploy/haproxy/dynamic/middlewares.yml",
 			"http:\n  middlewares: {}\n",
 		);
 	});

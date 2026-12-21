@@ -129,7 +129,7 @@ export const paths = (isServer = false) => {
 		isServer || process.env.NODE_ENV === "production"
 			? "/etc/dokploy"
 			: path.join(process.cwd(), ".docker");
-	const MAIN_TRAEFIK_PATH = `${BASE_PATH}/traefik`;
+	const MAIN_TRAEFIK_PATH = `${BASE_PATH}/haproxy`;
 	const DYNAMIC_TRAEFIK_PATH = `${MAIN_TRAEFIK_PATH}/dynamic`;
 
 	return {

@@ -108,7 +108,7 @@ export const UserNav = () => {
 								<DropdownMenuItem
 									className="cursor-pointer"
 									onClick={() => {
-										navigate({ to: "/dashboard/traefik" });
+										navigate({ to: "/dashboard/haproxy" });
 									}}
 								>
 									HAProxy File System

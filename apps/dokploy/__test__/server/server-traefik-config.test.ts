@@ -60,7 +60,7 @@ const runStep = (swarmRole: string, existingConfig?: string) => {
 	const { dir, run, dockerCalls } = makeSandbox(swarmRole);
 	const traefikDir = path.join(dir, "traefik");
 	mkdirSync(path.join(traefikDir, "dynamic"), { recursive: true });
-	const configPath = path.join(traefikDir, "traefik.yml");
+	const configPath = path.join(traefikDir, "haproxy.yml");
 	if (existingConfig !== undefined) {
 		writeFileSync(configPath, existingConfig);
 	}
@@ -90,7 +90,7 @@ global:
 providers:
     # file provider first on purpose
     file:
-        directory: /etc/dokploy/traefik/dynamic
+        directory: /etc/dokploy/haproxy/dynamic
         watch: true
 
     swarm:
@@ -113,7 +113,7 @@ certificatesResolvers:
     letsencrypt:
         acme:
             email: ops@example.com
-            storage: /etc/dokploy/traefik/dynamic/acme.json
+            storage: /etc/dokploy/haproxy/dynamic/acme.json
 `;
 
 describe("createServerTraefikConfig", () => {

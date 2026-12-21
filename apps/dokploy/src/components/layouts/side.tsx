@@ -216,7 +216,7 @@ const MENU: Menu = {
 		{
 			isSingle: true,
 			title: "HAProxy File System",
-			url: "/dashboard/traefik",
+			url: "/dashboard/haproxy",
 			icon: GalleryVerticalEnd,
 			// Only enabled for users with access to proxy config files
 			isEnabled: ({ permissions }) => !!permissions?.traefikFiles.read,

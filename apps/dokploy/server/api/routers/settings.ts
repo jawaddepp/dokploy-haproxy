@@ -344,10 +344,10 @@ export const settingsRouter = createTRPCRouter({
 				newPorts = ports.filter((port) => port.targetPort !== 8080);
 			}
 
-			// Synchronize `api.insecure` in traefik.yml so HAProxy actually opens/closes fe_dashboard on :8080
+			// Synchronize `api.insecure` in haproxy.yml so HAProxy actually opens/closes fe_dashboard on :8080
 			// when port 8080 is toggled. Capture previous `api.insecure` value so rollback preserves any concurrent edits.
 			const { MAIN_TRAEFIK_PATH } = paths(!!input.serverId);
-			const mainConfigPath = path.join(MAIN_TRAEFIK_PATH, "traefik.yml");
+			const mainConfigPath = path.join(MAIN_TRAEFIK_PATH, "haproxy.yml");
 			let prevApiInsecure: unknown;
 			let hadPrevApiKey = false;
 			let wroteMainConfig = false;
@@ -1289,7 +1289,7 @@ export const settingsRouter = createTRPCRouter({
 			if (input.enable) {
 				const config = {
 					accessLog: {
-						filePath: "/etc/dokploy/traefik/dynamic/access.log",
+						filePath: "/etc/dokploy/haproxy/dynamic/access.log",
 						format: "json",
 						bufferingSize: 100,
 					},

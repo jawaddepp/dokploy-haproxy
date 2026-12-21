@@ -301,7 +301,7 @@ describe("edge traffic limits", () => {
 		tempDirs.push(dir);
 
 		writeFileSync(
-			path.join(dir, "traefik.yml"),
+			path.join(dir, "haproxy.yml"),
 			[
 				"haproxy:",
 				"  maxconn: 1234",
@@ -384,7 +384,7 @@ describe("edge traffic limits", () => {
 		tempDirs.push(dir);
 
 		writeFileSync(
-			path.join(dir, "traefik.yml"),
+			path.join(dir, "haproxy.yml"),
 			[
 				"haproxy:",
 				"  toString: evil",

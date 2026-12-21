@@ -212,7 +212,7 @@ func NewServerWithToken(addr, internalToken string) *Server {
 	s := &Server{
 		addr:                 addr,
 		internalToken:        internalToken,
-		AllowedUsersDir:      "/etc/dokploy/traefik/dynamic",
+		AllowedUsersDir:      "/etc/dokploy/haproxy/dynamic",
 		basicAuths:           make(map[string]*config.BasicAuthMW),
 		basicAuthProviders:   make(map[string]string),
 		forwardAuths:         make(map[string]*config.ForwardAuthMW),

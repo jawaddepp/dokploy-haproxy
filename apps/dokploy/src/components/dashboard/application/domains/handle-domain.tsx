@@ -827,7 +827,7 @@ export const AddDomain = ({ id, type, domainId = "", children }: Props) => {
 																	<strong>Custom Resolver</strong> gets a
 																	certificate from a cert resolver you added to
 																	HAProxy's static configuration (
-																	<code>traefik.yml</code>). For a certificate
+																	<code>haproxy.yml</code>). For a certificate
 																	you uploaded, use <strong>None</strong>.
 																</>
 															)}

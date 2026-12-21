@@ -206,7 +206,7 @@ export const SearchCommand = () => {
 								)}
 								<CommandItem
 									onSelect={() => {
-										navigate({ to: "/dashboard/traefik" });
+										navigate({ to: "/dashboard/haproxy" });
 										setOpen(false);
 									}}
 								>

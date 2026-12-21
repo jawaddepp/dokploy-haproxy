@@ -2,7 +2,7 @@ import { createFileRoute, redirect } from "@tanstack/react-router";
 import { ShowTraefikSystem } from "~/components/dashboard/file-system/show-traefik-system";
 import { ServerFilter } from "~/components/shared/server-filter";
 
-export const Route = createFileRoute("/dashboard/traefik")({
+export const Route = createFileRoute("/dashboard/haproxy")({
 	validateSearch: (search: Record<string, unknown>): { serverId?: string } => ({
 		serverId: typeof search.serverId === "string" ? search.serverId : undefined,
 	}),

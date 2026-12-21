@@ -86,7 +86,7 @@ describe("traefik config error propagation", () => {
 		// Runs the real remote command against a local folder, like the server would.
 		const runOnServer = async (_serverId: string, command: string) => ({
 			stdout: execSync(
-				command.replaceAll("/etc/dokploy/traefik/dynamic", remoteDir),
+				command.replaceAll("/etc/dokploy/haproxy/dynamic", remoteDir),
 				{ encoding: "utf8", env: { ...process.env, LANG: "de_DE.UTF-8" } },
 			),
 			stderr: "",

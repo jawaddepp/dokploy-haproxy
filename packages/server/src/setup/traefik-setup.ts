@@ -341,8 +341,8 @@ const recreateStandaloneTraefik = async ({
 				Name: "always",
 			},
 			Binds: [
-				`${MAIN_TRAEFIK_PATH}/traefik.yml:/etc/traefik/traefik.yml`,
-				`${DYNAMIC_TRAEFIK_PATH}:/etc/dokploy/traefik/dynamic`,
+				`${MAIN_TRAEFIK_PATH}/haproxy.yml:/etc/haproxy/haproxy.yml`,
+				`${DYNAMIC_TRAEFIK_PATH}:/etc/dokploy/haproxy/dynamic`,
 				"/var/run/docker.sock:/var/run/docker.sock",
 				...(!serverId &&
 				existsSync("/etc/dokploy/entry-path") &&
@@ -624,13 +624,13 @@ const recreateTraefikService = async ({
 				Mounts: [
 					{
 						Type: "bind",
-						Source: `${MAIN_TRAEFIK_PATH}/traefik.yml`,
-						Target: "/etc/traefik/traefik.yml",
+						Source: `${MAIN_TRAEFIK_PATH}/haproxy.yml`,
+						Target: "/etc/haproxy/haproxy.yml",
 					},
 					{
 						Type: "bind",
 						Source: DYNAMIC_TRAEFIK_PATH,
-						Target: "/etc/dokploy/traefik/dynamic",
+						Target: "/etc/dokploy/haproxy/dynamic",
 					},
 					{
 						Type: "bind",
@@ -974,7 +974,7 @@ export const getDefaultTraefikConfig = () => {
 						},
 					}),
 			file: {
-				directory: "/etc/dokploy/traefik/dynamic",
+				directory: "/etc/dokploy/haproxy/dynamic",
 				watch: true,
 			},
 		},
@@ -1004,7 +1004,7 @@ export const getDefaultTraefikConfig = () => {
 				letsencrypt: {
 					acme: {
 						email: "test@localhost.com",
-						storage: "/etc/dokploy/traefik/dynamic/acme.json",
+						storage: "/etc/dokploy/haproxy/dynamic/acme.json",
 						httpChallenge: {
 							entryPoint: "web",
 						},
@@ -1034,7 +1034,7 @@ export const getDefaultServerTraefikConfig = (withSwarmProvider = true) => {
 				network: "dokploy-network",
 			},
 			file: {
-				directory: "/etc/dokploy/traefik/dynamic",
+				directory: "/etc/dokploy/haproxy/dynamic",
 				watch: true,
 			},
 		},
@@ -1061,7 +1061,7 @@ export const getDefaultServerTraefikConfig = (withSwarmProvider = true) => {
 			letsencrypt: {
 				acme: {
 					email: "test@localhost.com",
-					storage: "/etc/dokploy/traefik/dynamic/acme.json",
+					storage: "/etc/dokploy/haproxy/dynamic/acme.json",
 					httpChallenge: {
 						entryPoint: "web",
 					},
@@ -1077,22 +1077,22 @@ export const getDefaultServerTraefikConfig = (withSwarmProvider = true) => {
 
 export const createDefaultTraefikConfig = () => {
 	const { MAIN_TRAEFIK_PATH, DYNAMIC_TRAEFIK_PATH } = paths();
-	const mainConfig = path.join(MAIN_TRAEFIK_PATH, "traefik.yml");
+	const mainConfig = path.join(MAIN_TRAEFIK_PATH, "haproxy.yml");
 	const acmeJsonPath = path.join(DYNAMIC_TRAEFIK_PATH, "acme.json");
 
 	if (existsSync(acmeJsonPath)) {
 		chmodSync(acmeJsonPath, "600");
 	}
 
-	// Create the traefik directory first
+	// Create the haproxy directory first
 	mkdirSync(MAIN_TRAEFIK_PATH, { recursive: true });
 
-	// Check if traefik.yml exists and handle the case where it might be a directory
+	// Check if haproxy.yml exists and handle the case where it might be a directory
 	if (existsSync(mainConfig)) {
 		const stats = statSync(mainConfig);
 		if (stats.isDirectory()) {
-			// If traefik.yml is a directory, remove it
-			console.log("Found traefik.yml as directory, removing it...");
+			// If haproxy.yml is a directory, remove it
+			console.log("Found haproxy.yml as directory, removing it...");
 			rmSync(mainConfig, { recursive: true, force: true });
 		} else if (stats.isFile()) {
 			console.log("Main config already exists");
@@ -1102,7 +1102,7 @@ export const createDefaultTraefikConfig = () => {
 
 	const yamlStr = getDefaultTraefikConfig();
 	writeFileSync(mainConfig, yamlStr, "utf8");
-	console.log("Traefik config created successfully");
+	console.log("HAProxy config created successfully");
 };
 
 export const getDefaultMiddlewares = () => {
