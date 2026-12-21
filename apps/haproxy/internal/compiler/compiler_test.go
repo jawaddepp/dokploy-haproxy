@@ -222,7 +222,7 @@ func TestSecurityPerformanceAndEdgeCases(t *testing.T) {
 		"compression algo gzip",
 		"compression minsize-res 1024",
 		"tune.listener.default-shards by-thread",
-		"http-request redirect scheme https code 301 if !{ ssl_fc } !is_acme_path",
+		"http-request redirect scheme https code 301 if !{ ssl_fc } !{ req.hdr(X-Forwarded-Proto) -i https } !is_acme_path",
 		"acl trusted_fwd_proxy src 10.0.0.0/8 172.16.0.0/12",
 		"option http-buffer-request",
 		`http-request return status 413 content-type text/plain string "413 Payload Too Large\n" if { req.hdr_val(Content-Length) gt 1048576 } || { req.body_size gt 1048576 }`,
@@ -291,7 +291,7 @@ func TestO1HostMapAndZeroOverheadHotPath(t *testing.T) {
 	if res.MapHostCount != 50 || len(res.Maps) != 1 {
 		t.Fatalf("expected 1 O(1) host map with 50 entries, got maps=%d count=%d", len(res.Maps), res.MapHostCount)
 	}
-	if !strings.Contains(res.Config, "use_backend %[req.hdr(host),field(1,:),lower,map_str(/tmp/maps/") {
+	if !strings.Contains(res.Config, `use_backend %[req.hdr(host),host_only,lower,regsub(\\.+$,),map_str(/tmp/maps/`) {
 		t.Fatalf("expected O(1) map_str use_backend directive in config:\n%s", res.Config)
 	}
 	// Zero per-request variable allocations or Lua when accessLog/auth/redirectRegex are unused
@@ -343,8 +343,8 @@ func TestAntiSpoofingForwardHeadersAndFailClosedIPAllowList(t *testing.T) {
 		t.Fatalf("Compile failed: %v", err)
 	}
 	mustContain := []string{
-		// Default untrusted frontend atomically strips & overwrites all forwarding headers
-		"    http-request del-header Forwarded\n    http-request set-header X-Forwarded-For %[src]\n    http-request set-header X-Real-IP %[src]\n    http-request set-header X-Forwarded-Proto http\n",
+		// Default untrusted frontend atomically strips & overwrites all forwarding headers (including prefix/path headers)
+		"    http-request del-header Forwarded\n    http-request del-header X-Forwarded-Prefix\n    http-request del-header X-Replaced-Path\n    http-request set-header X-Forwarded-For %[src]\n    http-request set-header X-Real-IP %[src]\n    http-request set-header X-Forwarded-Proto http\n",
 		// Trusted proxy frontend strips forwarding headers from untrusted peers only
 		"    acl trusted_fwd_proxy src 173.245.48.0/20\n    http-request del-header X-Forwarded-For if !trusted_fwd_proxy\n",
 		// VPN IPv4 + IPv6 allowlist (chunked named ACL)
@@ -393,7 +393,7 @@ func TestDeepHardeningCompatAndDisjointHoisting(t *testing.T) {
 	if v, err := EscapeLogFormatValue("${SECRET}%[env(TOKEN)]"); err != nil || v != `"\${SECRET}%%[env(TOKEN)]"` {
 		t.Fatalf("unexpected EscapeLogFormatValue: %q err=%v", v, err)
 	}
-	if v, err := ConvertAndEscapeRegexReplacement("https://www.$1/%[env(TOKEN)]/$$ok"); err != nil || v != `https://www.\1/%%[env(TOKEN)]/\$ok` {
+	if v, err := ConvertAndEscapeRegexReplacement("https://www.$1/%[env(TOKEN)]/$$ok"); err != nil || v != `https://www.\1/%%[env(TOKEN)]/$ok` {
 		t.Fatalf("unexpected ConvertAndEscapeRegexReplacement: %q err=%v", v, err)
 	}
 	if got := SanitizeDuration("60", "5s"); got != "60s" {
@@ -478,7 +478,7 @@ func TestDeepHardeningCompatAndDisjointHoisting(t *testing.T) {
 		t.Fatalf("expected 4 disjoint hosts hoisted into O(1) map, got %d (maps=%v)", res.MapHostCount, res.Maps)
 	}
 	mustContain := []string{
-		"if { req.hdr(host),field(1,:),lower,map_str(/tmp/maps/",
+		`if { req.hdr(host),host_only,lower,regsub(\\.+$,),map_str(/tmp/maps/`,
 		"map_str(/tmp/maps/",
 		"req.hdr(X-Mode) -m str -- fast",
 		"urlp(debug) -m found",
@@ -656,7 +656,7 @@ func TestGhostModeScale100HostsRedirectsAndACME(t *testing.T) {
 		}
 	}
 	// M4: Entrypoint HTTP->HTTPS redirect emitted for non-panel hosts, excluding panel.example.com
-	if !strings.Contains(res.Config, "http-request redirect scheme https code 301 if !{ ssl_fc } !is_acme_path is_ep_redirect_host") {
+	if !strings.Contains(res.Config, "http-request redirect scheme https code 301 if !{ ssl_fc } !{ req.hdr(X-Forwarded-Proto) -i https } !is_acme_path is_ep_redirect_host") {
 		t.Errorf("expected guarded entrypoint redirect for non-panel hosts")
 	}
 	for _, line := range strings.Split(res.Config, "\n") {
@@ -805,7 +805,7 @@ func TestUntrustedDockerRoutersCannotHijackPanelHostsOrSNIPassthrough(t *testing
 			t.Errorf("blocked untrusted router %q leaked into config:\n%s", blocked, res.Config)
 		}
 	}
-	if !strings.Contains(res.Config, "acl __reserved_panel_host req.hdr(host),host_only,lower,regsub([.]+$,) -m str -- panel.prod.example") ||
+	if !strings.Contains(res.Config, `acl __reserved_panel_host req.hdr(host),host_only,lower,regsub(\\.+$,) -m str -- panel.prod.example`) ||
 		!strings.Contains(res.Config, "if !__reserved_panel_host") {
 		t.Errorf("expected hostless docker catch-all to be guarded by !__reserved_panel_host:\n%s", res.Config)
 	}

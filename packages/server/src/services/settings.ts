@@ -1,5 +1,5 @@
 import { readdirSync } from "node:fs";
-import { join } from "node:path";
+import { join, posix } from "node:path";
 import {
 	execAsync,
 	execAsyncRemote,
@@ -7,6 +7,7 @@ import {
 import { and, eq, isNull } from "drizzle-orm";
 
 import semver from "semver";
+import { quote } from "shell-quote";
 import { docker } from "../constants";
 import { db } from "../db";
 import { compose } from "../db/schema";
@@ -59,11 +60,26 @@ export const getServiceImageDigest = async () => {
 	return currentDigest;
 };
 
+const splitImageReference = (image: string) => {
+	// Swarm service images carry a @sha256 digest.
+	const reference = image.split("@")[0] ?? "";
+	const tagStart = reference.lastIndexOf(":");
+	// A colon followed by a slash is a registry port, not a tag.
+	if (tagStart === -1 || reference.slice(tagStart).includes("/")) {
+		return { repository: reference, tag: null };
+	}
+	return {
+		repository: reference.slice(0, tagStart),
+		tag: reference.slice(tagStart + 1),
+	};
+};
+
 const getGhcrUpdateData = async (
 	imageRepo: string,
 	currentVersion: string,
+	explicitTag?: string | null,
 ): Promise<IUpdateData> => {
-	const currentImageTag = getDokployImageTag();
+	const currentImageTag = explicitTag || getDokployImageTag();
 	const tokenRes = await fetch(
 		`https://ghcr.io/token?service=ghcr.io&scope=${encodeURIComponent(`repository:${imageRepo}:pull`)}`,
 		{
@@ -149,11 +165,18 @@ export const getUpdateData = async (
 		const dokployImage = (
 			process.env.DOKPLOY_IMAGE || "ghcr.io/jawaddepp/dokploy-haproxy/panel"
 		).trim();
-		if (dokployImage.startsWith("ghcr.io/")) {
-			const repo = dokployImage.slice("ghcr.io/".length).split(":")[0] ?? "";
+		const { repository, tag } = splitImageReference(dokployImage);
+		if (repository.startsWith("ghcr.io/")) {
+			const repo = repository.slice("ghcr.io/".length);
 			if (repo) {
-				return await getGhcrUpdateData(repo, currentVersion);
+				return await getGhcrUpdateData(repo, currentVersion, tag);
 			}
+		}
+		if (
+			repository !== "dokploy/dokploy" &&
+			repository !== "docker.io/dokploy/dokploy"
+		) {
+			return DEFAULT_UPDATE_DATA;
 		}
 
 		const baseUrl =
@@ -265,56 +288,61 @@ export const readDirectory = async (
 	if (serverId) {
 		const { stdout } = await execAsyncRemote(
 			serverId,
-			`
-process_items() {
-    local parent_dir="$1"
-    local __resultvar=$2
-
-    local items_json=""
-    local first=true
-    for item in "$parent_dir"/*; do
-        [ -e "$item" ] || continue
-        process_item "$item" item_json
-        if [ "$first" = true ]; then
-            first=false
-            items_json="$item_json"
-        else
-            items_json="$items_json,$item_json"
-        fi
-    done
-
-    eval $__resultvar="'[$items_json]'"
-}
-
-process_item() {
-    local item_path="$1"
-    local __resultvar=$2
-
-    local item_name=$(basename "$item_path")
-    local escaped_name=$(echo "$item_name" | sed 's/"/\\"/g')
-    local escaped_path=$(echo "$item_path" | sed 's/"/\\"/g')
-
-    if [ -d "$item_path" ]; then
-        # Is directory
-        process_items "$item_path" children_json
-        local json='{"id":"'"$escaped_path"'","name":"'"$escaped_name"'","type":"directory","children":'"$children_json"'}'
-    else
-        # Is file
-        local json='{"id":"'"$escaped_path"'","name":"'"$escaped_name"'","type":"file"}'
-    fi
-
-    eval $__resultvar="'$json'"
-}
-
-root_dir=${dirPath}
-
-process_items "$root_dir" json_output
-
-echo "$json_output"
-			`,
+			`sh -c 'if [ -d "$1" ]; then find "$1" -mindepth 1 -type d -exec printf "d\\t%s\\0" {} +; find "$1" -mindepth 1 ! -type d -exec printf "f\\t%s\\0" {} +; fi' -- ${quote([dirPath])}`,
 		);
-		const result = JSON.parse(stdout);
-		return result;
+		const normalizedRoot = posix.normalize(dirPath).replace(/\/+$/, "") || "/";
+		const entries: Array<{ type: "directory" | "file"; fullPath: string }> = [];
+		for (const record of stdout.split("\0")) {
+			if (!record) continue;
+			const tabIdx = record.indexOf("\t");
+			if (tabIdx !== 1) continue;
+			const kind = record[0];
+			const fullPath = posix.normalize(record.slice(2)).replace(/\/+$/, "");
+			if (
+				!fullPath ||
+				fullPath === normalizedRoot ||
+				(normalizedRoot !== "/" && !fullPath.startsWith(`${normalizedRoot}/`))
+			) {
+				continue;
+			}
+			entries.push({
+				type: kind === "d" ? "directory" : "file",
+				fullPath,
+			});
+		}
+		entries.sort((a, b) => {
+			const depthDiff =
+				a.fullPath.split("/").length - b.fullPath.split("/").length;
+			if (depthDiff !== 0) return depthDiff;
+			if (a.type !== b.type) return a.type === "directory" ? -1 : 1;
+			return a.fullPath.localeCompare(b.fullPath);
+		});
+		const remoteResult: TreeDataItem[] = [];
+		const dirMap = new Map<string, TreeDataItem[]>();
+		dirMap.set(normalizedRoot, remoteResult);
+		for (const entry of entries) {
+			const parentDir = posix.dirname(entry.fullPath);
+			const parentList = dirMap.get(parentDir);
+			if (!parentList) continue;
+			const name = posix.basename(entry.fullPath);
+			if (entry.type === "directory") {
+				const dirNode: TreeDataItem = {
+					id: entry.fullPath,
+					name,
+					type: "directory",
+					children: [],
+				};
+				parentList.push(dirNode);
+				dirMap.set(entry.fullPath, dirNode.children as TreeDataItem[]);
+			} else {
+				parentList.push({
+					id: entry.fullPath,
+					name,
+					type: "file",
+				});
+			}
+		}
+		return remoteResult;
 	}
 
 	const stack = [dirPath];
@@ -366,7 +394,7 @@ export const getDockerResourceType = async (
 	try {
 		let result = "";
 		const command = `
-RESOURCE_NAME="${resourceName}"
+RESOURCE_NAME=${quote([resourceName])}
 if docker service inspect "$RESOURCE_NAME" >/dev/null 2>&1; then
 	echo "service"
 elif docker container inspect "$RESOURCE_NAME" >/dev/null 2>&1; then
@@ -410,14 +438,21 @@ export const reloadDockerResource = async (
 				imageTag = currentImageTag;
 			}
 
-			const dokployImage =
-				process.env.DOKPLOY_IMAGE || "ghcr.io/jawaddepp/dokploy-haproxy/panel";
-			command = `docker service update --force --image ${dokployImage}:${imageTag} ${resourceName}`;
+			if (imageTag) {
+				const dokployImage = (
+					process.env.DOKPLOY_IMAGE ||
+					"ghcr.io/jawaddepp/dokploy-haproxy/panel"
+				).trim();
+				const { repository } = splitImageReference(dokployImage);
+				command = `docker service update --force --image ${quote([`${repository}:${imageTag}`])} ${quote([resourceName])}`;
+			} else {
+				command = `docker service update --force ${quote([resourceName])}`;
+			}
 		} else {
-			command = `docker service update --force ${resourceName}`;
+			command = `docker service update --force ${quote([resourceName])}`;
 		}
 	} else if (resourceType === "standalone") {
-		command = `docker restart ${resourceName}`;
+		command = `docker restart ${quote([resourceName])}`;
 	} else {
 		throw new Error("Resource type not found");
 	}
@@ -440,9 +475,9 @@ export const readEnvironmentVariableList = async (
 	const resourceType = await getDockerResourceType(resourceName, serverId);
 	let command = "";
 	if (resourceType === "service") {
-		command = `docker service inspect ${resourceName} --format '{{json .Spec.TaskTemplate.ContainerSpec.Env}}'`;
+		command = `docker service inspect ${quote([resourceName])} --format '{{json .Spec.TaskTemplate.ContainerSpec.Env}}'`;
 	} else if (resourceType === "standalone") {
-		command = `docker container inspect ${resourceName} --format '{{json .Config.Env}}'`;
+		command = `docker container inspect ${quote([resourceName])} --format '{{json .Config.Env}}'`;
 	} else {
 		throw new Error("Resource type not found");
 	}
@@ -469,9 +504,9 @@ export const readPorts = async (
 	const resourceType = await getDockerResourceType(resourceName, serverId);
 	let command = "";
 	if (resourceType === "service") {
-		command = `docker service inspect ${resourceName} --format '{{json .Spec.EndpointSpec.Ports}}'`;
+		command = `docker service inspect ${quote([resourceName])} --format '{{json .Spec.EndpointSpec.Ports}}'`;
 	} else if (resourceType === "standalone") {
-		command = `docker container inspect ${resourceName} --format '{{json .NetworkSettings.Ports}}'`;
+		command = `docker container inspect ${quote([resourceName])} --format '{{json .NetworkSettings.Ports}}'`;
 	} else {
 		throw new Error("Resource type not found");
 	}
@@ -672,20 +707,6 @@ export const writeTraefikSetup = async (input: TraefikOptions) => {
 	}
 };
 
-const splitImageReference = (image: string) => {
-	// Swarm service images carry a @sha256 digest.
-	const reference = image.split("@")[0] ?? "";
-	const tagStart = reference.lastIndexOf(":");
-	// A colon followed by a slash is a registry port, not a tag.
-	if (tagStart === -1 || reference.slice(tagStart).includes("/")) {
-		return { repository: reference, tag: null };
-	}
-	return {
-		repository: reference.slice(0, tagStart),
-		tag: reference.slice(tagStart + 1),
-	};
-};
-
 export const parseTraefikImageVersion = (image: string) => {
 	const { tag } = splitImageReference(image);
 	return tag ? (semver.coerce(tag)?.version ?? null) : null;
@@ -844,7 +865,7 @@ export const reconnectServicesToTraefik = async (serverId?: string) => {
 	let commands = "";
 
 	for (const compose of composeResult) {
-		commands += `for cid in $(docker ps --filter "name=^/?${HAPROXY_CONTAINER_NAME}(\\.|$)" -q) $(docker ps --filter "name=^/?${LEGACY_TRAEFIK_CONTAINER_NAME}(\\.|$)" -q); do docker network connect ${compose.appName} "$cid" >/dev/null 2>&1 || true; done\n`;
+		commands += `for cid in $(docker ps --filter "name=^/?${HAPROXY_CONTAINER_NAME}(\\.|$)" -q) $(docker ps --filter "name=^/?${LEGACY_TRAEFIK_CONTAINER_NAME}(\\.|$)" -q); do docker network connect ${quote([compose.appName])} "$cid" >/dev/null 2>&1 || true; done\n`;
 	}
 
 	if (serverId) {

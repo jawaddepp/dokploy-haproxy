@@ -36,9 +36,10 @@ import (
 
 type controller struct {
 	mu             sync.RWMutex
-	staticPath     string
-	dynamicDir     string
-	tuningPath     string
+	staticPath      string
+	dynamicDir      string
+	effectiveDynDir string
+	tuningPath      string
 	luaAuthPath    string
 	sniSockPrefix  string
 	accessLogPath  string
@@ -137,6 +138,15 @@ func (c *controller) resetRetry() {
 	}
 }
 
+func (c *controller) effectiveDynamicDir() string {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if c.effectiveDynDir != "" {
+		return c.effectiveDynDir
+	}
+	return c.dynamicDir
+}
+
 func (c *controller) setWarnings(warnings []string) {
 	c.mu.Lock()
 	c.warnings = warnings
@@ -151,10 +161,10 @@ func (c *controller) reconcile(ctx context.Context) {
 	hadPrevTuning := c.lastGoodFileTuning != nil
 	c.mu.RUnlock()
 
-	staticCfg, err := config.LoadStaticConfigGuarded(c.staticPath, hadPrevStatic)
-	if err != nil {
-		log.Printf("[ctrl] static config error: %v", err)
-		warnings = append(warnings, err.Error())
+	staticCfg, staticErr := config.LoadStaticConfigGuarded(c.staticPath, hadPrevStatic)
+	if staticErr != nil {
+		log.Printf("[ctrl] static config error: %v", staticErr)
+		warnings = append(warnings, staticErr.Error())
 		c.mu.RLock()
 		prevStatic := c.lastGoodStatic
 		c.mu.RUnlock()
@@ -179,6 +189,9 @@ func (c *controller) reconcile(ctx context.Context) {
 	if staticCfg.Providers != nil && staticCfg.Providers.File != nil && staticCfg.Providers.File.Directory != "" {
 		dynDir = staticCfg.Providers.File.Directory
 	}
+	c.mu.Lock()
+	c.effectiveDynDir = dynDir
+	c.mu.Unlock()
 
 	// Merge global tuning: defaults -> traefik.yml haproxy block -> haproxy-tuning.yml.
 	// Retain only the last-known-good file-level override layer on parse error so fresh edits to
@@ -186,8 +199,9 @@ func (c *controller) reconcile(ctx context.Context) {
 	tuning := config.DefaultTuning().Merge(staticCfg.HAProxy)
 	var nextFileTuning *config.TuningConfig
 	fileTuningOK := false
-	if fileTuning, tErr := config.LoadTuningConfigGuarded(c.tuningPath, hadPrevTuning); tErr != nil {
-		warnings = append(warnings, tErr.Error())
+	fileTuning, tuningErr := config.LoadTuningConfigGuarded(c.tuningPath, hadPrevTuning)
+	if tuningErr != nil {
+		warnings = append(warnings, tuningErr.Error())
 		c.mu.RLock()
 		prevFileTuning := c.lastGoodFileTuning
 		c.mu.RUnlock()
@@ -207,6 +221,7 @@ func (c *controller) reconcile(ctx context.Context) {
 
 	// Discover Docker & Swarm labels when enabled; dynamically rebuild/stop watcher when options change
 	dockerOpts := buildDockerOptions(staticCfg)
+	var dockerErrs []string
 	if dockerOpts.EnableDocker || dockerOpts.EnableSwarm {
 		if c.dockerWatch == nil || c.dockerOpts != dockerOpts {
 			if c.dockerCancel != nil {
@@ -219,7 +234,8 @@ func (c *controller) reconcile(ctx context.Context) {
 			c.dockerOpts = dockerOpts
 			go c.dockerWatch.Watch(wCtx, c.triggerReconcile)
 		}
-		dockerDyn, dockerErrs := c.dockerWatch.Discover(ctx)
+		var dockerDyn *config.DynamicConfig
+		dockerDyn, dockerErrs = c.dockerWatch.Discover(ctx)
 		warnings = append(warnings, dockerErrs...)
 		config.MergeDynamic(merged, dockerDyn, "docker")
 	} else if c.dockerWatch != nil {
@@ -296,6 +312,8 @@ func (c *controller) reconcile(ctx context.Context) {
 	}
 	warnings = append(warnings, compiled.Warnings...)
 
+	transientErr := staticErr != nil || tuningErr != nil || len(fileRes.Errors) > 0 || len(dockerErrs) > 0 || certErr != nil
+
 	reloaded, applyErr := c.haproxyMgr.Apply(compiled.Config, compiled.Hash, compiled.Maps)
 	if applyErr != nil {
 		log.Printf("[ctrl] HAProxy apply failed (keeping last-known-good config): %v", applyErr)
@@ -310,9 +328,13 @@ func (c *controller) reconcile(ctx context.Context) {
 		c.mu.Lock()
 		c.pendingCertReload = false
 		c.mu.Unlock()
-		c.resetRetry()
 		log.Printf("[ctrl] HAProxy reloaded (routers=%d mapHosts=%d backends=%d tcp=%d lua=%v hash=%s)",
 			compiled.RouterCount, compiled.MapHostCount, compiled.BackendCount, compiled.TCPCount, compiled.UsesLua, compiled.Hash[:12])
+		if transientErr {
+			c.scheduleRetry(ctx)
+		} else {
+			c.resetRetry()
+		}
 	} else if needCertReload {
 		// Config hash didn't change, but crt-list or PEM contents changed (or a prior cert reload failed).
 		if err := c.haproxyMgr.ForceReload(); err != nil {
@@ -324,9 +346,16 @@ func (c *controller) reconcile(ctx context.Context) {
 			c.mu.Lock()
 			c.pendingCertReload = false
 			c.mu.Unlock()
-			c.resetRetry()
 			log.Printf("[ctrl] HAProxy hitless-reloaded for updated certificates")
+			if transientErr {
+				c.scheduleRetry(ctx)
+			} else {
+				c.resetRetry()
+			}
 		}
+	} else if transientErr {
+		// Retry promptly on transient Docker/cert/config read errors instead of waiting 3 minutes for the safety ticker.
+		c.scheduleRetry(ctx)
 	} else if len(warnings) == 0 {
 		c.resetRetry()
 	}
@@ -571,7 +600,7 @@ func main() {
 	go hapMgr.Supervise(ctx)
 	go acmeMgr.RunLoop(ctx)
 	go watchFilesystem(ctx, []string{*staticPath, *dynamicDir, *tuningPath}, ctrl.isIgnoredPath, ctrl.triggerReconcile)
-	go pollFilesystemMetadata(ctx, *staticPath, *dynamicDir, *tuningPath, ctrl.isIgnoredPath, ctrl.triggerReconcile)
+	go pollFilesystemMetadata(ctx, *staticPath, ctrl.effectiveDynamicDir, *tuningPath, ctrl.isIgnoredPath, ctrl.triggerReconcile)
 
 	// Debounced reconciliation loop (250ms debounce with 2s max-wait ceiling) + 3m safety-net reconcile.
 	go func() {
@@ -680,7 +709,7 @@ func generateRandomHex(numBytes int) string {
 }
 
 // pollFilesystemMetadata detects config changes on bind-mounts / VirtioFS / atomic renames where inotify may not fire.
-func pollFilesystemMetadata(ctx context.Context, staticPath, dynamicDir, tuningPath string, isIgnored func(string) bool, onChange func()) {
+func pollFilesystemMetadata(ctx context.Context, staticPath string, dynamicDirFn func() string, tuningPath string, isIgnored func(string) bool, onChange func()) {
 	fingerprint := func() string {
 		h := sha256.New()
 		var entries []string
@@ -692,18 +721,27 @@ func pollFilesystemMetadata(ctx context.Context, staticPath, dynamicDir, tuningP
 				entries = append(entries, fmt.Sprintf("%s|%s", single, config.FileIdentity(info)))
 			}
 		}
-		_ = filepath.WalkDir(dynamicDir, func(p string, d fs.DirEntry, err error) error {
-			if err != nil {
+		dynDir := dynamicDirFn()
+		if dynDir != "" {
+			_ = filepath.WalkDir(dynDir, func(p string, d fs.DirEntry, err error) error {
+				if err != nil {
+					return nil
+				}
+				if d.IsDir() {
+					// Record directory path presence without its mtime so ignored files (e.g. .tmp, access.log)
+					// inside dynamicDir never trigger spurious reconciles on directory mtime churn.
+					entries = append(entries, fmt.Sprintf("%s|dir", p))
+					return nil
+				}
+				if isIgnored(p) {
+					return nil
+				}
+				if info, statErr := d.Info(); statErr == nil {
+					entries = append(entries, fmt.Sprintf("%s|file|%s", p, config.FileIdentity(info)))
+				}
 				return nil
-			}
-			if !d.IsDir() && isIgnored(p) {
-				return nil
-			}
-			if info, statErr := d.Info(); statErr == nil {
-				entries = append(entries, fmt.Sprintf("%s|%v|%s", p, d.IsDir(), config.FileIdentity(info)))
-			}
-			return nil
-		})
+			})
+		}
 		sort.Strings(entries)
 		for _, e := range entries {
 			_, _ = h.Write([]byte(e))

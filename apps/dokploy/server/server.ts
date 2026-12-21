@@ -104,10 +104,38 @@ const canonicalizeApiPathname = (pathname: string): string | null => {
 	} catch {
 		return null;
 	}
-	if (segments.some((seg) => seg.includes("/") || seg.includes("\\"))) {
+	if (
+		segments.some(
+			(seg) =>
+				seg === "." ||
+				seg === ".." ||
+				/[/?#\\\x00-\x1f\x7f]/.test(seg),
+		)
+	) {
 		return null;
 	}
 	return `/${segments.join("/")}`;
+};
+
+const resolveSafeAuthority = (rawHost: string | undefined): string | null => {
+	if (rawHost === undefined) return null;
+	const trimmed = rawHost.trim();
+	if (!trimmed || /[\s\x00-\x1f\x7f]/.test(trimmed)) return null;
+	try {
+		const parsed = new URL(`http://${trimmed}`);
+		if (
+			parsed.pathname !== "/" ||
+			parsed.search !== "" ||
+			parsed.hash !== "" ||
+			parsed.username !== "" ||
+			parsed.password !== ""
+		) {
+			return null;
+		}
+		return parsed.host;
+	} catch {
+		return null;
+	}
 };
 
 const findApiRoute = (canonicalPathname: string): [ApiRoute, string] | null => {
@@ -173,7 +201,7 @@ const getDevServer = () => {
 const getDocumentProps = async (
 	req: http.IncomingMessage,
 ): Promise<DocumentProps> => {
-	const host = req.headers.host || "localhost:3000";
+	const host = resolveSafeAuthority(req.headers.host) ?? "localhost:3000";
 	const rawProto = req.headers["x-forwarded-proto"];
 	const firstProto = (Array.isArray(rawProto) ? rawProto[0] : rawProto)
 		?.split(",")[0]
@@ -219,10 +247,19 @@ const handleApi = async (
 	url: URL,
 	canonicalPathname: string,
 ) => {
-	// SSR requests reach us over loopback; restore the browser-facing host.
+	// SSR requests reach us directly over loopback without forwarding headers; restore the browser-facing host safely.
 	const forwardedHost = req.headers["x-forwarded-host"];
-	if (isLoopback(req) && typeof forwardedHost === "string") {
-		req.headers.host = forwardedHost;
+	if (
+		isLoopback(req) &&
+		!req.headers["x-forwarded-for"] &&
+		typeof forwardedHost === "string"
+	) {
+		const safeForwardedHost = resolveSafeAuthority(
+			forwardedHost.split(",")[0]?.trim(),
+		);
+		if (safeForwardedHost) {
+			req.headers.host = safeForwardedHost;
+		}
 	}
 	if (canonicalPathname === DOCUMENT_PROPS_ENDPOINT) {
 		return sendJson(res, 200, await getDocumentProps(req));

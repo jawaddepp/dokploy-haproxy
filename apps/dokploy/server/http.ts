@@ -53,20 +53,48 @@ export const readBody = async (
 	sizeLimit: number,
 ): Promise<{ body: any } | null> => {
 	if (req.method === "GET" || req.method === "HEAD") return { body: undefined };
-	const chunks: Buffer[] = [];
-	let size = 0;
-	for await (const chunk of req) {
-		size += chunk.length;
-		if (size > sizeLimit) {
+	const rejectTooLarge = () => {
+		if (!res.headersSent) {
 			res.writeHead(413, {
 				"content-type": "text/plain",
 				connection: "close",
 			});
+		}
+		if (!res.writableEnded) {
+			res.once("finish", () => {
+				if (!req.destroyed) req.destroy();
+			});
 			res.end("Body exceeded size limit");
+			const timer = setTimeout(() => {
+				if (!req.destroyed) req.destroy();
+			}, 100);
+			timer.unref?.();
+		} else if (!req.destroyed) {
 			req.destroy();
+		}
+	};
+	const rawContentLength = req.headers["content-length"];
+	if (typeof rawContentLength === "string" && /^\d+$/.test(rawContentLength.trim())) {
+		const declared = Number.parseInt(rawContentLength.trim(), 10);
+		if (Number.isFinite(declared) && declared > sizeLimit) {
+			rejectTooLarge();
 			return null;
 		}
-		chunks.push(chunk);
+	}
+	const chunks: Buffer[] = [];
+	let size = 0;
+	try {
+		for await (const chunk of req) {
+			const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+			size += buf.length;
+			if (size > sizeLimit) {
+				rejectTooLarge();
+				return null;
+			}
+			chunks.push(buf);
+		}
+	} catch {
+		return null;
 	}
 	if (size === 0) return { body: undefined };
 	const text = Buffer.concat(chunks).toString("utf8");

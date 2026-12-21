@@ -46,6 +46,15 @@ export {
 	TRAEFIK_VERSION,
 };
 
+const SYSTEM_NETWORKS = new Set([
+	"dokploy-network",
+	"ingress",
+	"docker_gwbridge",
+	"bridge",
+	"host",
+	"none",
+]);
+
 const proxyUlimits =
 	PROXY_ENGINE === "haproxy" && HAPROXY_NOFILE > 0
 		? [{ Name: "nofile", Soft: HAPROXY_NOFILE, Hard: HAPROXY_NOFILE }]
@@ -365,9 +374,10 @@ const recreateStandaloneTraefik = async ({
 			.catch(() => null);
 	}
 	const current = currentInfo ? docker.getContainer(currentInfo.Id) : null;
+	const oldShortId = currentInfo?.Id?.slice(0, 12);
 	const otherNetworks = Object.entries(
 		currentInfo?.NetworkSettings?.Networks ?? {},
-	).filter(([name]) => name !== "dokploy-network");
+	).filter(([name]) => !SYSTEM_NETWORKS.has(name));
 
 	let created: Container | undefined;
 	let movedAside = false;
@@ -379,9 +389,12 @@ const recreateStandaloneTraefik = async ({
 	};
 	const connectOtherNetworks = async (container: Container) => {
 		for (const [, endpoint] of otherNetworks) {
+			const aliases = endpoint.Aliases?.filter(
+				(a: string) => a !== oldShortId,
+			);
 			await docker.getNetwork(endpoint.NetworkID).connect({
 				Container: container.id,
-				EndpointConfig: { Aliases: endpoint.Aliases },
+				EndpointConfig: aliases?.length ? { Aliases: aliases } : {},
 			});
 		}
 	};
@@ -701,11 +714,17 @@ const recreateTraefikService = async ({
 		}
 	}
 
-	const dokployNetId = await docker
-		.getNetwork("dokploy-network")
-		.inspect()
-		.then((info: { Id?: string }) => info?.Id)
-		.catch(() => undefined);
+	const excludedNetworkTargets = new Set<string>(SYSTEM_NETWORKS);
+	await Promise.all(
+		["dokploy-network", "ingress", "docker_gwbridge"].map(async (netName) => {
+			const id = await docker
+				.getNetwork(netName)
+				.inspect()
+				.then((info: { Id?: string }) => info?.Id)
+				.catch(() => undefined);
+			if (id) excludedNetworkTargets.add(id);
+		}),
+	);
 
 	const mergePreservedNetworks = (
 		base: CreateServiceOptions,
@@ -716,8 +735,7 @@ const recreateTraefikService = async ({
 			(net): net is { Target: string; Aliases?: string[] } =>
 				typeof net?.Target === "string" &&
 				net.Target.length > 0 &&
-				net.Target !== "dokploy-network" &&
-				net.Target !== dokployNetId,
+				!excludedNetworkTargets.has(net.Target),
 		);
 		if (extras.length === 0) return base;
 		return {
@@ -837,7 +855,18 @@ const recreateTraefikService = async ({
 			activeOpts = fallback;
 		}
 	}
-	await reconcileSwarmRuntimeKernelRejection(activeOpts, prevTaskIds);
+	try {
+		await reconcileSwarmRuntimeKernelRejection(activeOpts, prevTaskIds);
+	} catch (err) {
+		if (legacyInfo?.Spec) {
+			await docker
+				.getService(appName)
+				.remove()
+				.catch(() => {});
+			await docker.createService(legacyInfo.Spec).catch(() => {});
+		}
+		throw err;
+	}
 	console.log(`${proxyLabel} Started ✅`);
 };
 

@@ -1,3 +1,4 @@
+import fs from "node:fs";
 import path from "node:path";
 import {
 	assertServerAccess,
@@ -105,28 +106,76 @@ import {
 	withPermission,
 } from "../trpc";
 
+const getProxyLabel = () =>
+	process.env.DOKPLOY_PROXY_ENGINE?.trim().toLowerCase() === "traefik"
+		? "Traefik"
+		: "HAProxy";
+
+const stripImageTagOrDigest = (image: string): string => {
+	const reference = image.trim().split("@")[0] ?? "";
+	const tagStart = reference.lastIndexOf(":");
+	if (tagStart === -1 || reference.slice(tagStart).includes("/")) {
+		return reference;
+	}
+	return reference.slice(0, tagStart);
+};
+
 /**
- * Confines a caller-supplied Traefik file path to the Traefik configuration
- * directory (MAIN_TRAEFIK_PATH). The read/write Traefik file endpoints only
- * expose files listed under this directory, but the raw path was passed
- * straight to the filesystem helpers, letting a user with the `traefikFiles`
- * permission read or overwrite arbitrary files on the host (for example
- * `/etc/dokploy/.env` or `~/.ssh/authorized_keys`) via an absolute path or
- * `../` traversal. Reject anything that escapes the directory.
+ * Confines a caller-supplied proxy config file path to the proxy configuration
+ * directory (MAIN_TRAEFIK_PATH). Rejects control characters, traversal outside
+ * the base directory, and local symlink escapes.
  */
 const resolveTraefikFilePath = (
 	filePath: string,
 	serverId?: string | null,
 ): string => {
+	const proxyLabel = getProxyLabel();
+	if (/[\x00-\x1f\x7f]/.test(filePath)) {
+		throw new TRPCError({
+			code: "BAD_REQUEST",
+			message: `Invalid path: file must be inside the ${proxyLabel} configuration directory`,
+		});
+	}
 	const { MAIN_TRAEFIK_PATH } = paths(!!serverId);
 	const base = path.resolve(MAIN_TRAEFIK_PATH);
 	const resolved = path.resolve(base, filePath);
 	if (resolved !== base && !resolved.startsWith(`${base}${path.sep}`)) {
 		throw new TRPCError({
 			code: "BAD_REQUEST",
-			message:
-				"Invalid path: file must be inside the Traefik configuration directory",
+			message: `Invalid path: file must be inside the ${proxyLabel} configuration directory`,
 		});
+	}
+	if (!serverId && fs.existsSync(base)) {
+		const realBase = fs.realpathSync(base);
+		try {
+			if (fs.lstatSync(resolved).isSymbolicLink()) {
+				throw new TRPCError({
+					code: "BAD_REQUEST",
+					message: `Invalid path: symlinks are not allowed inside the ${proxyLabel} configuration directory`,
+				});
+			}
+		} catch (err) {
+			if (err instanceof TRPCError) throw err;
+			// Target does not exist yet — fall through to verify its nearest existing ancestor.
+		}
+		let probe = resolved;
+		while (!fs.existsSync(probe)) {
+			const parent = path.dirname(probe);
+			if (parent === probe) break;
+			probe = parent;
+		}
+		if (fs.existsSync(probe)) {
+			const realProbe = fs.realpathSync(probe);
+			if (
+				realProbe !== realBase &&
+				!realProbe.startsWith(`${realBase}${path.sep}`)
+			) {
+				throw new TRPCError({
+					code: "BAD_REQUEST",
+					message: `Invalid path: file must be inside the ${proxyLabel} configuration directory`,
+				});
+			}
+		}
 	}
 	return resolved;
 };
@@ -160,7 +209,7 @@ export const settingsRouter = createTRPCRouter({
 		if (IS_CLOUD) {
 			return true;
 		}
-		await reloadDockerResource("dokploy", undefined, packageInfo.version);
+		await reloadDockerResource("dokploy");
 		await audit(ctx, {
 			action: "reload",
 			resourceType: "settings",
@@ -261,15 +310,17 @@ export const settingsRouter = createTRPCRouter({
 			}
 
 			// Synchronize `api.insecure` in traefik.yml so HAProxy actually opens/closes fe_dashboard on :8080
-			// when port 8080 is toggled.
+			// when port 8080 is toggled. Snapshot previous config so we can roll back if recreate fails.
+			const { MAIN_TRAEFIK_PATH } = paths(!!input.serverId);
+			const mainConfigPath = path.join(MAIN_TRAEFIK_PATH, "traefik.yml");
+			let prevRawMain: string | null = null;
+			let wroteMainConfig = false;
 			try {
-				const { MAIN_TRAEFIK_PATH } = paths(!!input.serverId);
-				const mainConfigPath = path.join(MAIN_TRAEFIK_PATH, "traefik.yml");
-				const rawMain = input.serverId
+				prevRawMain = input.serverId
 					? await readConfigInPath(mainConfigPath, input.serverId)
 					: readMainConfig();
-				if (rawMain) {
-					const parsed = (parse(rawMain) ?? {}) as Record<string, any>;
+				if (prevRawMain) {
+					const parsed = (parse(prevRawMain) ?? {}) as Record<string, any>;
 					parsed.api = {
 						...(typeof parsed.api === "object" && parsed.api !== null
 							? parsed.api
@@ -286,9 +337,15 @@ export const settingsRouter = createTRPCRouter({
 					} else {
 						writeMainConfig(updatedYaml);
 					}
+					wroteMainConfig = true;
 				}
 			} catch (err) {
 				console.error("toggleDashboard: failed to update api.insecure:", err);
+				throw new TRPCError({
+					code: "INTERNAL_SERVER_ERROR",
+					message: `Failed to update ${getProxyLabel()} dashboard configuration: ${err instanceof Error ? err.message : String(err)}`,
+					cause: err,
+				});
 			}
 
 			// Run in background so the request returns immediately; client polls /api/health.
@@ -297,8 +354,26 @@ export const settingsRouter = createTRPCRouter({
 				env,
 				additionalPorts: newPorts,
 				serverId: input.serverId,
-			}).catch((err) => {
+			}).catch(async (err) => {
 				console.error("toggleDashboard background writeTraefikSetup:", err);
+				if (wroteMainConfig && prevRawMain !== null) {
+					try {
+						if (input.serverId) {
+							await writeTraefikConfigInPath(
+								mainConfigPath,
+								prevRawMain,
+								input.serverId,
+							);
+						} else {
+							writeMainConfig(prevRawMain);
+						}
+					} catch (rollbackErr) {
+						console.error(
+							"toggleDashboard: failed to rollback api.insecure:",
+							rollbackErr,
+						);
+					}
+				}
 			});
 			await audit(ctx, {
 				action: "update",
@@ -487,21 +562,24 @@ export const settingsRouter = createTRPCRouter({
 		.input(apiUpdateDockerCleanup)
 		.mutation(async ({ input, ctx }) => {
 			if (input.serverId) {
-				await updateServerById(input.serverId, {
-					enableDockerCleanup: input.enableDockerCleanup,
-				});
-
-				const server = await findServerById(input.serverId);
-
-				if (server.organizationId !== ctx.session?.activeOrganizationId) {
+				await assertServerAccess(ctx.session, input.serverId);
+				const existingServer = await findServerById(input.serverId);
+				if (
+					existingServer.organizationId !== ctx.session?.activeOrganizationId
+				) {
 					throw new TRPCError({
 						code: "UNAUTHORIZED",
 						message: "You are not authorized to access this server",
 					});
 				}
 
+				await updateServerById(input.serverId, {
+					enableDockerCleanup: input.enableDockerCleanup,
+				});
+
+				const server = await findServerById(input.serverId);
+
 				if (server.enableDockerCleanup) {
-					const server = await findServerById(input.serverId);
 					if (server.serverStatus === "inactive") {
 						throw new TRPCError({
 							code: "NOT_FOUND",
@@ -724,13 +802,17 @@ export const settingsRouter = createTRPCRouter({
 		}
 
 		const data = await getUpdateData(packageInfo.version);
-		if (data.updateAvailable) {
+		if (data.updateAvailable && data.latestVersion) {
+			const imageRepo = stripImageTagOrDigest(
+				process.env.DOKPLOY_IMAGE ||
+					"ghcr.io/jawaddepp/dokploy-haproxy/panel",
+			);
 			void spawnAsync("docker", [
 				"service",
 				"update",
 				"--force",
 				"--image",
-				`${process.env.DOKPLOY_IMAGE || "ghcr.io/jawaddepp/dokploy-haproxy/panel"}:${data.latestVersion}`,
+				`${imageRepo}:${data.latestVersion}`,
 				"dokploy",
 			]).catch((error) => {
 				console.error("Background Dokploy update failed:", error);
@@ -1261,7 +1343,7 @@ export const settingsRouter = createTRPCRouter({
 				if (IS_CLOUD && !input.serverId) {
 					throw new TRPCError({
 						code: "UNAUTHORIZED",
-						message: "Please set a serverId to update Traefik ports",
+						message: `Please set a serverId to update ${getProxyLabel()} ports`,
 					});
 				}
 				const proxyName = await resolveActiveProxyContainerName(
@@ -1320,7 +1402,7 @@ export const settingsRouter = createTRPCRouter({
 					message:
 						error instanceof Error
 							? error.message
-							: "Error updating Traefik ports",
+							: `Error updating ${getProxyLabel()} ports`,
 					cause: error,
 				});
 			}
@@ -1351,11 +1433,12 @@ export const settingsRouter = createTRPCRouter({
 			const serverId = input?.serverId;
 			await assertServerAccess(ctx.session, serverId);
 
+			const proxyLabel = getProxyLabel();
 			const lockKey = serverId ?? "local";
 			if (traefikUpdateLocks.has(lockKey)) {
 				throw new TRPCError({
 					code: "CONFLICT",
-					message: "A Traefik update is already running on this server",
+					message: `A ${proxyLabel} update is already running on this server`,
 				});
 			}
 			const lock = Symbol(lockKey);
@@ -1378,15 +1461,14 @@ export const settingsRouter = createTRPCRouter({
 				if (overview.versionStatus !== "outdated") {
 					throw new TRPCError({
 						code: "BAD_REQUEST",
-						message: `Traefik is not older than the recommended version v${overview.recommendedVersion}`,
+						message: `${proxyLabel} is not older than the recommended version v${overview.recommendedVersion}`,
 					});
 				}
 				// A stopped container reports no published ports, so they would be lost.
 				if (overview.state !== "running") {
 					throw new TRPCError({
 						code: "BAD_REQUEST",
-						message:
-							"Traefik is not running. Start it with Reload, then update it.",
+						message: `${proxyLabel} is not running. Start it with Reload, then update it.`,
 					});
 				}
 				// Not re-parsed as dotenv, which would cut values at "#".
@@ -1399,7 +1481,7 @@ export const settingsRouter = createTRPCRouter({
 				} catch (error) {
 					throw new TRPCError({
 						code: "BAD_REQUEST",
-						message: `Failed to pull Traefik v${overview.recommendedVersion}: ${error instanceof Error ? error.message : error}`,
+						message: `Failed to pull ${proxyLabel} v${overview.recommendedVersion}: ${error instanceof Error ? error.message : error}`,
 						cause: error,
 					});
 				}

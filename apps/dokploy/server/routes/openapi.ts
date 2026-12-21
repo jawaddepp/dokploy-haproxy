@@ -29,11 +29,12 @@ const openApiHandler = createOpenApiNodeHttpHandler({
 const auditRejected = (
 	req: IncomingMessage,
 	status: number,
+	canonicalPath: string,
 	actor?: Awaited<ReturnType<typeof validateRequest>>,
 ) =>
 	emitAuditEvent({
 		source: "http",
-		path: (req.url || "").split("?")[0],
+		path: canonicalPath,
 		type: req.method,
 		ok: false,
 		errorCode: String(status),
@@ -43,11 +44,26 @@ const auditRejected = (
 			: {}),
 	});
 
+const parseStrictContentLength = (
+	raw: string | string[] | undefined,
+): number | null => {
+	const value = (Array.isArray(raw) ? raw[0] : raw)?.trim();
+	if (!value || !/^\d+$/.test(value)) return null;
+	const parsed = Number.parseInt(value, 10);
+	return Number.isSafeInteger(parsed) && parsed >= 0 ? parsed : null;
+};
+
 export default async function handler(
 	req: IncomingMessage,
 	res: ServerResponse,
 	procedurePath: string,
 ) {
+	const encodedProcedurePath = procedurePath
+		.split("/")
+		.filter(Boolean)
+		.map(encodeURIComponent)
+		.join("/");
+	const canonicalPath = `/api/${encodedProcedurePath}`;
 	const result = await validateRequest(req);
 
 	if ("rateLimited" in result && result.rateLimited) {
@@ -55,7 +71,7 @@ export default async function handler(
 		if (retryAfterSeconds) {
 			res.setHeader("Retry-After", retryAfterSeconds);
 		}
-		auditRejected(req, 429);
+		auditRejected(req, 429, canonicalPath);
 		sendJson(res, 429, { message: "Rate limit exceeded" });
 		return;
 	}
@@ -64,19 +80,22 @@ export default async function handler(
 
 	if (!user || !session) {
 		// Only rejected credentials; anonymous scans would flood the stream.
-		if (req.headers["x-api-key"] || req.headers.cookie) auditRejected(req, 401);
+		if (req.headers["x-api-key"] || req.headers.cookie) {
+			auditRejected(req, 401, canonicalPath);
+		}
 		sendJson(res, 401, { message: "Unauthorized" });
 		return;
 	}
 
-	// getMultipartBody doesn't accept maxBodySize, so we cap it here instead.
-	const contentLength = Number(req.headers["content-length"]);
-	const isMultipart = req.headers["content-type"]?.startsWith(
-		"multipart/form-data",
-	);
+	// getMultipartBody doesn't accept maxBodySize, so we enforce both header and streaming byte caps here.
+	const contentLength = parseStrictContentLength(req.headers["content-length"]);
+	const isMultipart = (req.headers["content-type"] ?? "")
+		.trimStart()
+		.toLowerCase()
+		.startsWith("multipart/form-data");
 
-	if (isMultipart && !Number.isFinite(contentLength)) {
-		auditRejected(req, 411, result);
+	if (isMultipart && contentLength === null) {
+		auditRejected(req, 411, canonicalPath, result);
 		sendJson(res, 411, { message: "Content-Length required" });
 		return;
 	}
@@ -85,14 +104,44 @@ export default async function handler(
 		? OPENAPI_MAX_UPLOAD_SIZE
 		: OPENAPI_MAX_JSON_BODY_SIZE;
 
-	if (Number.isFinite(contentLength) && contentLength > limit) {
-		auditRejected(req, 413, result);
+	if (contentLength !== null && contentLength > limit) {
+		auditRejected(req, 413, canonicalPath, result);
 		sendJson(res, 413, { message: "Payload too large" });
 		return;
 	}
 
+	let streamedBytes = 0;
+	let limitTripped = false;
+	const onData = (chunk: Buffer | string) => {
+		streamedBytes += Buffer.isBuffer(chunk)
+			? chunk.byteLength
+			: Buffer.byteLength(chunk);
+		if (streamedBytes > limit && !limitTripped) {
+			limitTripped = true;
+			req.off("data", onData);
+			auditRejected(req, 413, canonicalPath, result);
+			if (!res.headersSent) {
+				res.setHeader("Connection", "close");
+				sendJson(res, 413, { message: "Payload too large" });
+			}
+			const timer = setTimeout(() => {
+				if (!req.destroyed) req.destroy();
+			}, 100);
+			timer.unref?.();
+		}
+	};
+	if (isMultipart) {
+		req.on("data", onData);
+	}
+
 	const { search } = new URL(req.url ?? "/", "http://localhost");
 	// The OpenAPI router matches procedures on paths relative to /api.
-	req.url = `/${procedurePath}${search}`;
-	await openApiHandler(req, res);
+	req.url = `/${encodedProcedurePath}${search}`;
+	try {
+		await openApiHandler(req, res);
+	} finally {
+		if (isMultipart) {
+			req.off("data", onData);
+		}
+	}
 }

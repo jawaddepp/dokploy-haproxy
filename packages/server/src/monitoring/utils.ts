@@ -21,6 +21,7 @@ export interface Container {
 export const recordAdvancedStats = async (
 	stats: Container,
 	appName: string,
+	includeHostDisk = appName === "dokploy",
 ) => {
 	const { MONITORING_PATH } = paths();
 	const path = `${MONITORING_PATH}/${appName}`;
@@ -45,7 +46,7 @@ export const recordAdvancedStats = async (
 
 	let disk: StatsEntry | null = null;
 
-	if (appName === "dokploy") {
+	if (includeHostDisk) {
 		const osutils = new OSUtils();
 		const diskResult = await osutils.disk.usageByMountPoint("/");
 

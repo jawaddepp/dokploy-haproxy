@@ -8,7 +8,7 @@ import (
 	"github.com/dokploy/dokploy-haproxy/internal/rule"
 )
 
-const hostSample = "req.hdr(host),field(1,:),lower"
+const hostSample = `req.hdr(host),host_only,lower,regsub(\\.+$,)`
 
 type mapRoute struct {
 	host, path, backend string
@@ -134,9 +134,9 @@ func (p *routePlan) addACL(clauses []rule.Clause, lines []string, conds []string
 
 func (p *routePlan) write(sb *strings.Builder, acmeRule, mapBase string, res *CompileResult) {
 	if p.usesPath {
-		// Only the host is case-insensitive. The path fetch excludes the query
-		// and leaves percent escapes, repeated slashes and dot segments intact.
-		fmt.Fprintf(sb, "    http-request set-var-fmt(txn.route_key) \"%%[%s]:%%[path]\"\n", hostSample)
+		// Only the host is case-insensitive (and stripped of trailing FQDN dots).
+		// Keep the log-format token unquoted so HAProxy does not parse `$` inside regsub as an env var.
+		fmt.Fprintf(sb, "    http-request set-var-fmt(txn.route_key) %%[%s]:%%[path]\n", hostSample)
 	}
 	sb.WriteString(acmeRule)
 	for i, block := range p.blocks {

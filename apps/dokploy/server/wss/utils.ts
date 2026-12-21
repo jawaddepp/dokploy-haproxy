@@ -155,6 +155,7 @@ export const SSH_KEEPALIVE_CONFIG = {
 } as const;
 
 const handledUpgradeSockets = new WeakSet<Duplex>();
+const rejectedUpgradeSockets = new WeakSet<Duplex>();
 
 export const markUpgradeHandled = (socket: Duplex) => {
 	handledUpgradeSockets.add(socket);
@@ -169,7 +170,12 @@ export const rejectUpgrade = (
 	reason: string,
 ) => {
 	handledUpgradeSockets.add(socket);
+	if (rejectedUpgradeSockets.has(socket)) return;
+	rejectedUpgradeSockets.add(socket);
 	if (socket.destroyed) return;
+	if (socket.listenerCount("error") === 0) {
+		socket.on("error", () => {});
+	}
 	const payload = `HTTP/1.1 ${statusCode} ${reason}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`;
 	if (socket.writable) {
 		socket.end(payload);
@@ -203,14 +209,19 @@ export const isAllowedWssOrigin = (req: IncomingMessage): boolean => {
 	}
 	const rawHost = req.headers.host;
 	const host = (Array.isArray(rawHost) ? rawHost[0] : rawHost)?.trim();
-	if (!host) return false;
+	if (!host || /[\s/\\@?#\x00-\x1f\x7f]/.test(host)) return false;
 
 	const rawProto = req.headers["x-forwarded-proto"];
 	const firstProto = (Array.isArray(rawProto) ? rawProto[0] : rawProto)
 		?.split(",")[0]
 		?.trim()
 		.toLowerCase();
-	const proto = firstProto === "https" ? "https" : "http";
+	const proto =
+		firstProto === "https" ||
+		firstProto === "wss" ||
+		Boolean((req.socket as { encrypted?: boolean } | undefined)?.encrypted)
+			? "https"
+			: "http";
 
 	try {
 		const parsedOrigin = new URL(origin);
@@ -250,6 +261,9 @@ export const handleWssConnection = (
 	handler: (ws: WebSocket, req: IncomingMessage) => Promise<void>,
 ) => {
 	wss.on("connection", (ws, req) => {
+		ws.on("error", (error) => {
+			console.error(`[wss:${label}] socket error:`, error);
+		});
 		void Promise.resolve(handler(ws, req)).catch((error) => {
 			console.error(`[wss:${label}] unhandled connection error:`, error);
 			if (ws.readyState === ws.OPEN || ws.readyState === ws.CONNECTING) {

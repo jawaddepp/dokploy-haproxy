@@ -11,6 +11,7 @@ import {
 	getShell,
 	handleWssConnection,
 	isAllowedWssOrigin,
+	isUpgradeHandled,
 	isValidContainerId,
 	isValidSearch,
 	isValidSince,
@@ -30,6 +31,9 @@ export const setupDockerContainerLogsWebSocketServer = (
 	});
 
 	server.on("upgrade", (req, socket, head) => {
+		if (isUpgradeHandled(socket) || socket.destroyed) {
+			return;
+		}
 		const url = parseWssRequestUrl(req);
 		if (!url) {
 			rejectUpgrade(socket, 400, "Bad Request");
@@ -42,6 +46,9 @@ export const setupDockerContainerLogsWebSocketServer = (
 		}
 		if (pathname === "/docker-container-logs") {
 			markUpgradeHandled(socket);
+			if (socket.listenerCount("error") === 0) {
+				socket.on("error", () => {});
+			}
 			if (!isAllowedWssOrigin(req)) {
 				rejectUpgrade(socket, 403, "Forbidden");
 				return;
@@ -182,6 +189,7 @@ export const setupDockerContainerLogsWebSocketServer = (
 								client.destroy?.();
 							} catch {}
 						}, 1000);
+						destroyTimer.unref?.();
 					}
 				};
 				client
@@ -292,21 +300,6 @@ export const setupDockerContainerLogsWebSocketServer = (
 					clearInterval(pingInterval);
 					ptyProcess.kill();
 				};
-				ws.on("message", (message) => {
-					try {
-						let command: string | Buffer[] | Buffer | ArrayBuffer;
-						if (Buffer.isBuffer(message)) {
-							command = message.toString("utf8");
-						} else {
-							command = message;
-						}
-						ptyProcess.write(command.toString());
-					} catch (error) {
-						// @ts-expect-error
-						const errorMessage = error?.message as unknown as string;
-						sendBounded(errorMessage);
-					}
-				});
 			}
 		} catch (error) {
 			clearInterval(pingInterval);

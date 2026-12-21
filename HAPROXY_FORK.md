@@ -1,6 +1,6 @@
 # Dokploy + HAProxy 3.5 Fork
 
-This fork replaces Traefik with **HAProxy 3.5.1** (`epoll` + `splice` + `PCRE2-JIT` + `libslz` + `OpenSSL 3.5.10 QUIC/HTTP3`) paired with an ultra-lightweight statically compiled **Go 1.27.5** control-plane daemon (`apps/haproxy`), while keeping **100% compatibility** with Dokploy's exact UI, routing, TLS/ACME, Docker/Swarm discovery, middlewares, access logs, and multi-server management.
+This fork replaces Traefik with **HAProxy 3.5.1** (`epoll` + `splice` + `PCRE2-JIT` + `libslz` + `OpenSSL 3.5 QUIC/HTTP3`) paired with an ultra-lightweight statically compiled **Go 1.27.5** control-plane daemon (`apps/haproxy`), while keeping **100% compatibility** with Dokploy's exact UI, routing, TLS/ACME, Docker/Swarm discovery, middlewares, access logs, and multi-server management.
 
 ## Architecture & Best Practices
 

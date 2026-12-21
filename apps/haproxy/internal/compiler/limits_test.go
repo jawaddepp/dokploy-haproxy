@@ -147,16 +147,32 @@ func TestStealthMixedRouteAndMultiplexLimits(t *testing.T) {
 	dyn.TCP.Routers["stream"] = &config.TCPRouter{EntryPoints: []string{"websecure"}, Rule: "HostSNI(\"tcp.test\")", Service: "stream", TLS: &config.TCPRouterTLS{Passthrough: true}}
 	st := &config.StaticConfig{EntryPoints: map[string]*config.EntryPoint{"websecure": {Address: ":443", HTTP3: &config.EntryPointHTTP3{}}}}
 	opts := Options{StealthEntryPath: "LocalEntry123", StealthGateCookie: "LocalToken123", StealthDropUnmatched: true}
-	cfg := compileRoutes(t, st, dyn, config.TuningConfig{}, opts).Config
+	res := compileRoutes(t, st, dyn, config.TuningConfig{}, opts)
+	cfg := res.Config
 	requireDirectives(t, cfg, "strict-sni alpn h2", "strict-sni alpn h3", "__stealth_magic_path", "__stealth_valid_cookie", "__dokploy_gate",
 		"tcp-request connection track-sc1 src,ipmask(32,64) unless edge_exempt", "tcp-request session track-sc1 src,ipmask(32,64) table be_edge_limits unless edge_exempt", "http-request silent-drop if { sc_http_req_rate(1)",
 		"backend be_default_404\n", "http-request silent-drop", "server s0 127.0.0.1:9001 maxconn 8192")
 	if strings.Contains(cfg, "__stealth_wh_") {
 		t.Fatal("webhooks enabled by default")
 	}
-	gate := strings.Index(cfg, "use_backend "+SafeID("be", "gate_websecure"))
+	gateBe := SafeID("be", "gate_websecure")
+	gatePos := strings.Index(cfg, "use_backend "+gateBe)
+	if gatePos < 0 {
+		// Trusted panel and @file routes may be combined into an O(1) prefix map evaluated before untrusted ACLs.
+		gateInMap := false
+		for _, content := range res.Maps {
+			if strings.Contains(content, "panel.test: "+gateBe) {
+				gateInMap = true
+				break
+			}
+		}
+		if !gateInMap {
+			t.Fatal("trusted panel service missing from both direct use_backend and O(1) route maps")
+		}
+		gatePos = strings.Index(cfg, "use_backend %[var(txn.selected)] if { var(txn.route_key),map_beg(")
+	}
 	fallback := strings.Index(cfg, "use_backend "+SafeID("be", "catch_websecure"))
-	if gate < 0 || gate >= fallback {
+	if gatePos < 0 || gatePos >= fallback {
 		t.Fatal("trusted panel service resolved through @file must retain precedence")
 	}
 	opts.StealthAllowWebhooks = true

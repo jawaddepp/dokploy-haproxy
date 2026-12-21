@@ -121,7 +121,7 @@ func TestRedactGeneratedConfigKeepsGateSecretsPrivate(t *testing.T) {
 		"    http-request silent-drop unless __stealth_valid_cookie\n"
 	got := redactGeneratedConfig(cfg)
 	if strings.Contains(got, "private") ||
-		!strings.Contains(got, "uri /health?api_key=%5Bredacted%5D ver HTTP/1.1 hdr Host app.test hdr Authorization <REDACTED>") ||
+		!strings.Contains(got, "uri /health?api_key=[redacted] ver HTTP/1.1 hdr Host app.test hdr Authorization <REDACTED>") ||
 		!strings.Contains(got, "acl acl_r0_2 urlp(debug) -m found") ||
 		!strings.Contains(got, "http-request set-header X-Forwarded-Proto https") ||
 		!strings.Contains(got, "silent-drop unless __stealth_valid_cookie") {

@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -134,11 +135,23 @@ func (m *Manager) Validate(cfgContent string) error {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return fmt.Errorf("mkdir %s: %w", dir, err)
 	}
-	candidate := m.configPath + ".validate"
-	if err := os.WriteFile(candidate, []byte(cfgContent), 0o600); err != nil {
+	f, err := os.CreateTemp(dir, ".validate-*.cfg")
+	if err != nil {
+		return fmt.Errorf("create candidate config: %w", err)
+	}
+	candidate := f.Name()
+	defer os.Remove(candidate)
+	if err := f.Chmod(0o600); err != nil {
+		_ = f.Close()
+		return fmt.Errorf("chmod candidate config: %w", err)
+	}
+	if _, err := f.WriteString(cfgContent); err != nil {
+		_ = f.Close()
 		return fmt.Errorf("write candidate config: %w", err)
 	}
-	defer os.Remove(candidate)
+	if err := f.Close(); err != nil {
+		return fmt.Errorf("close candidate config: %w", err)
+	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
@@ -217,12 +230,25 @@ func (m *Manager) Apply(cfgContent, hash string, maps map[string]string) (reload
 	defer os.RemoveAll(stageDir)
 
 	validateCfg := cfgContent
-	for mapPath, content := range maps {
+	mapKeys := make([]string, 0, len(maps))
+	for mapPath := range maps {
+		mapKeys = append(mapKeys, mapPath)
+	}
+	// Replace longest map paths first so prefix-sharing paths cannot corrupt each other,
+	// and stage each map under a unique index-prefixed filename to prevent basename collisions across dirs.
+	sort.Slice(mapKeys, func(i, j int) bool {
+		if len(mapKeys[i]) != len(mapKeys[j]) {
+			return len(mapKeys[i]) > len(mapKeys[j])
+		}
+		return mapKeys[i] < mapKeys[j]
+	})
+	for idx, mapPath := range mapKeys {
+		content := maps[mapPath]
 		cleanMap := filepath.Clean(mapPath)
 		dir := filepath.Dir(cleanMap)
 		mapDirs[dir] = true
 		activeMaps[cleanMap] = true
-		stagedPath := filepath.Join(stageDir, filepath.Base(cleanMap))
+		stagedPath := filepath.Join(stageDir, fmt.Sprintf("m%d-%s", idx, filepath.Base(cleanMap)))
 		if err := os.WriteFile(stagedPath, []byte(content), 0o644); err != nil {
 			m.setLastError(err.Error())
 			return false, fmt.Errorf("stage map %s: %w", cleanMap, err)
@@ -310,6 +336,7 @@ func (m *Manager) Apply(cfgContent, hash string, maps map[string]string) (reload
 		}
 		tmpMap := cleanMap + ".tmp"
 		if err := os.WriteFile(tmpMap, []byte(content), 0o644); err != nil {
+			_ = os.Remove(tmpMap)
 			_ = os.Remove(candidate)
 			restorePrevious()
 			m.setLastError(err.Error())
@@ -376,7 +403,7 @@ func (m *Manager) Apply(cfgContent, hash string, maps map[string]string) (reload
 		startedCmd := m.cmd
 		startedCh := m.exitedCh
 		m.mu.Unlock()
-		newPID, ok := m.waitForWorkerActivation(0, 4*time.Second)
+		newPID, ok := m.waitForWorkerActivation(0, 10*time.Second)
 		if !ok {
 			// Kill the unactivated cold-start master so subsequent retries cold-start cleanly.
 			terminateProcess(startedCmd, startedCh)
@@ -385,6 +412,7 @@ func (m *Manager) Apply(cfgContent, hash string, maps map[string]string) (reload
 				m.cmd = nil
 				m.activeWorkerPID = 0
 			}
+			m.lastHash = ""
 			m.mu.Unlock()
 			restorePrevious()
 			errMsg := "haproxy started but no worker became ready on admin socket"
@@ -426,7 +454,14 @@ func (m *Manager) Apply(cfgContent, hash string, maps map[string]string) (reload
 		}
 		m.mu.Unlock()
 
-		newPID, ok := m.waitForWorkerActivation(prevWorkerPID, 4*time.Second)
+		newPID, ok := m.waitForWorkerActivation(prevWorkerPID, 10*time.Second)
+		if !ok && !restartedMaster {
+			// Final re-check right before rollback in case the replacement worker finished binding at the deadline.
+			if curPID, gotCur := m.currentWorkerPIDWithTimeout(1 * time.Second); gotCur && curPID != prevWorkerPID {
+				newPID = curPID
+				ok = true
+			}
+		}
 		if !ok {
 			if restartedMaster {
 				terminateProcess(restartedCmd, restartedCh)
@@ -435,10 +470,18 @@ func (m *Manager) Apply(cfgContent, hash string, maps map[string]string) (reload
 					m.cmd = nil
 					m.activeWorkerPID = 0
 				}
+				m.lastHash = ""
 				m.mu.Unlock()
+			} else {
+				// Confirm whether the previous worker is still alive before rolling back on-disk config.
+				if curPID, gotCur := m.currentWorkerPIDWithTimeout(1 * time.Second); !gotCur || curPID != prevWorkerPID {
+					m.mu.Lock()
+					m.lastHash = ""
+					m.mu.Unlock()
+				}
 			}
 			// New worker failed to initialize (e.g. listener bind failure): old worker is still active.
-			// Roll back on-disk config/maps and preserve previous lastHash so future reconciles retry cleanly.
+			// Roll back on-disk config/maps and preserve/reset lastHash so future reconciles retry cleanly.
 			restorePrevious()
 			errMsg := fmt.Sprintf("haproxy reload failed: replacement worker did not activate (active worker remains PID %d)", prevWorkerPID)
 			m.setLastError(errMsg)
@@ -477,7 +520,11 @@ func (m *Manager) setLastError(msg string) {
 }
 
 func (m *Manager) currentWorkerPID() (int, bool) {
-	raw, err := m.RuntimeCommand("show info")
+	return m.currentWorkerPIDWithTimeout(5 * time.Second)
+}
+
+func (m *Manager) currentWorkerPIDWithTimeout(timeout time.Duration) (int, bool) {
+	raw, err := m.runtimeCommandWithTimeout("show info", timeout)
 	if err != nil {
 		return 0, false
 	}
@@ -500,12 +547,12 @@ func (m *Manager) waitForWorkerActivation(prevPID int, timeout time.Duration) (i
 	deadline := time.Now().Add(timeout)
 	for time.Now().Before(deadline) {
 		m.mu.Lock()
-		running := m.cmd != nil && m.cmd.Process != nil
+		running := !m.stopped && m.cmd != nil && m.cmd.Process != nil
 		m.mu.Unlock()
 		if !running {
 			return 0, false
 		}
-		if pid, ok := m.currentWorkerPID(); ok {
+		if pid, ok := m.currentWorkerPIDWithTimeout(1 * time.Second); ok {
 			if prevPID == 0 || pid != prevPID {
 				return pid, true
 			}
@@ -598,7 +645,7 @@ func (m *Manager) ForceReload() error {
 	}
 	m.mu.Unlock()
 
-	newPID, ok := m.waitForWorkerActivation(prevPID, 4*time.Second)
+	newPID, ok := m.waitForWorkerActivation(prevPID, 10*time.Second)
 	if !ok {
 		errMsg := fmt.Sprintf("haproxy force-reload failed: replacement worker did not activate (active worker remains PID %d)", prevPID)
 		m.setLastError(errMsg)
@@ -662,19 +709,57 @@ func (m *Manager) startLocked() error {
 		close(done)
 	}(cmd, exited, startErrCh)
 
-	// Wait briefly to verify HAProxy stayed up and created its admin socket.
+	// Release m.mu while waiting up to 3s for HAProxy to stay up and create its admin socket
+	// so Stop() and status queries never block on startup I/O.
+	adminSock := m.adminSock
+	m.mu.Unlock()
+
+	var immediateErr error
 	deadline := time.Now().Add(3 * time.Second)
 	for time.Now().Before(deadline) {
 		select {
 		case err := <-startErrCh:
-			m.cmd = nil
-			return fmt.Errorf("haproxy exited immediately: %w", err)
+			immediateErr = err
 		default:
 		}
-		if _, err := os.Stat(m.adminSock); err == nil {
-			return nil
+		if immediateErr != nil {
+			break
+		}
+		m.mu.Lock()
+		stopped := m.stopped
+		m.mu.Unlock()
+		if stopped {
+			terminateProcess(cmd, exited)
+			m.mu.Lock()
+			if m.cmd == cmd {
+				m.cmd = nil
+				m.activeWorkerPID = 0
+			}
+			return errors.New("haproxy manager is stopped")
+		}
+		if _, err := os.Stat(adminSock); err == nil {
+			break
 		}
 		time.Sleep(50 * time.Millisecond)
+	}
+
+	m.mu.Lock()
+	if immediateErr != nil {
+		if m.cmd == cmd {
+			m.cmd = nil
+			m.activeWorkerPID = 0
+		}
+		return fmt.Errorf("haproxy exited immediately: %w", immediateErr)
+	}
+	if m.stopped {
+		m.mu.Unlock()
+		terminateProcess(cmd, exited)
+		m.mu.Lock()
+		if m.cmd == cmd {
+			m.cmd = nil
+			m.activeWorkerPID = 0
+		}
+		return errors.New("haproxy manager is stopped")
 	}
 	return nil
 }
@@ -732,17 +817,18 @@ func (m *Manager) Supervise(ctx context.Context) {
 				restarted = true
 				restartedCmd = m.cmd
 				restartedCh = m.exitedCh
-				backoff = 1 * time.Second
 			}
 		} else {
 			backoff = 1 * time.Second
 		}
 		m.mu.Unlock()
 		if restarted {
-			if pid, ok := m.waitForWorkerActivation(0, 4*time.Second); ok {
+			if pid, ok := m.waitForWorkerActivation(0, 10*time.Second); ok {
 				m.mu.Lock()
 				m.activeWorkerPID = pid
+				m.lastError = ""
 				m.mu.Unlock()
+				backoff = 1 * time.Second
 			} else {
 				terminateProcess(restartedCmd, restartedCh)
 				m.mu.Lock()
@@ -752,6 +838,12 @@ func (m *Manager) Supervise(ctx context.Context) {
 				}
 				m.lastError = "haproxy supervisor restart did not activate worker"
 				m.mu.Unlock()
+				if backoff < 30*time.Second {
+					backoff *= 2
+					if backoff > 30*time.Second {
+						backoff = 30 * time.Second
+					}
+				}
 			}
 		}
 		m.applyMu.Unlock()
@@ -780,11 +872,15 @@ func terminateProcess(cmd *exec.Cmd, ch chan struct{}) {
 }
 
 func (m *Manager) Stop() {
+	// Mark stopped BEFORE acquiring applyMu so any in-flight startLocked / waitForWorkerActivation exits promptly.
+	m.mu.Lock()
+	m.stopped = true
+	m.mu.Unlock()
+
 	m.applyMu.Lock()
 	defer m.applyMu.Unlock()
 
 	m.mu.Lock()
-	m.stopped = true
 	cmd := m.cmd
 	ch := m.exitedCh
 	m.mu.Unlock()
@@ -805,21 +901,36 @@ func (m *Manager) Stop() {
 	if ch != nil {
 		select {
 		case <-ch:
+			return
 		case <-time.After(3 * time.Second):
-			_ = cmd.Process.Kill()
+		}
+	}
+	_ = cmd.Process.Kill()
+	if ch != nil {
+		select {
+		case <-ch:
+		case <-time.After(1 * time.Second):
 		}
 	}
 }
 
 // RuntimeCommand executes a single command against HAProxy's admin stats socket.
 func (m *Manager) RuntimeCommand(cmd string) (string, error) {
+	return m.runtimeCommandWithTimeout(cmd, 5*time.Second)
+}
+
+func (m *Manager) runtimeCommandWithTimeout(cmd string, timeout time.Duration) (string, error) {
 	const maxRuntimeResp = 8 * 1024 * 1024
-	conn, err := net.DialTimeout("unix", m.adminSock, 3*time.Second)
+	dialTimeout := 3 * time.Second
+	if timeout < dialTimeout {
+		dialTimeout = timeout
+	}
+	conn, err := net.DialTimeout("unix", m.adminSock, dialTimeout)
 	if err != nil {
 		return "", fmt.Errorf("connect admin socket %s: %w", m.adminSock, err)
 	}
 	defer conn.Close()
-	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+	_ = conn.SetDeadline(time.Now().Add(timeout))
 
 	if !strings.HasSuffix(cmd, "\n") {
 		cmd += "\n"
@@ -838,10 +949,41 @@ func (m *Manager) RuntimeCommand(cmd string) (string, error) {
 	return buf.String(), nil
 }
 
+func isValidRuntimeArg(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c <= 0x20 || c == 0x7f || c == ';' || c == '"' || c == '\'' || c == '\\' {
+			return false
+		}
+	}
+	return true
+}
+
+func runtimeOutputHasFailure(lower string) bool {
+	for _, marker := range []string{"error", "can't", "cannot", "failed", "unable", "invalid", "unknown", "missing", "denied", "not found"} {
+		if strings.Contains(lower, marker) {
+			return true
+		}
+	}
+	return false
+}
+
 // PushCertZeroReload injects or updates a PEM certificate in HAProxy memory and crt-list with ZERO reload!
 // Serialized via m.applyMu so concurrent cert pushes never collide on HAProxy's global ckchs_transaction
 // and never commit into a dying worker during a SIGUSR2 reload.
 func (m *Manager) PushCertZeroReload(certPath, crtListPath string, pemBytes []byte, sniDomains []string) error {
+	if !isValidRuntimeArg(certPath) || !isValidRuntimeArg(crtListPath) {
+		return errors.New("invalid runtime cert or crt-list path")
+	}
+	for _, d := range sniDomains {
+		if !isValidRuntimeArg(d) {
+			return fmt.Errorf("invalid SNI domain %q for runtime cert push", d)
+		}
+	}
+
 	m.applyMu.Lock()
 	defer m.applyMu.Unlock()
 
@@ -865,14 +1007,14 @@ func (m *Manager) PushCertZeroReload(certPath, crtListPath string, pemBytes []by
 		return errors.New("empty PEM payload")
 	}
 
-	// Ensure cert slot exists (new ssl cert is idempotent if already present; ignore "already exists" error).
+	// Ensure cert slot exists (new ssl cert is idempotent if already present; allow only expected HAProxy success responses).
 	newOut, err := m.RuntimeCommand("new ssl cert " + certPath)
 	if err != nil {
 		return err
 	}
 	newLower := strings.ToLower(newOut)
 	alreadyExists := strings.Contains(newLower, "already exists")
-	if !alreadyExists && (strings.Contains(newLower, "error") || strings.Contains(newLower, "can't")) {
+	if !alreadyExists && (runtimeOutputHasFailure(newLower) || !strings.Contains(newLower, "new empty certificate store")) {
 		return fmt.Errorf("new ssl cert failed: %s", strings.TrimSpace(newOut))
 	}
 
@@ -884,7 +1026,7 @@ func (m *Manager) PushCertZeroReload(certPath, crtListPath string, pemBytes []by
 		return err
 	}
 	setLower := strings.ToLower(setOut)
-	if strings.Contains(setLower, "error") || strings.Contains(setLower, "can't") {
+	if runtimeOutputHasFailure(setLower) || (!strings.Contains(setLower, "transaction created") && !strings.Contains(setLower, "transaction updated")) {
 		_, _ = m.RuntimeCommand("abort ssl cert " + certPath)
 		return fmt.Errorf("set ssl cert failed: %s", strings.TrimSpace(setOut))
 	}
@@ -895,7 +1037,7 @@ func (m *Manager) PushCertZeroReload(certPath, crtListPath string, pemBytes []by
 		return err
 	}
 	commitLower := strings.ToLower(commitOut)
-	if strings.Contains(commitLower, "error") || strings.Contains(commitLower, "can't") {
+	if runtimeOutputHasFailure(commitLower) || !strings.Contains(commitLower, "success") {
 		_, _ = m.RuntimeCommand("abort ssl cert " + certPath)
 		return fmt.Errorf("commit ssl cert failed: %s", strings.TrimSpace(commitOut))
 	}
@@ -921,7 +1063,7 @@ func (m *Manager) PushCertZeroReload(certPath, crtListPath string, pemBytes []by
 			return err
 		}
 		addLower := strings.ToLower(addOut)
-		if (strings.Contains(addLower, "error") || strings.Contains(addLower, "can't")) && !strings.Contains(addLower, "already") {
+		if !strings.Contains(addLower, "already") && (runtimeOutputHasFailure(addLower) || (!strings.Contains(addLower, "success") && !strings.Contains(addLower, "inserting"))) {
 			return fmt.Errorf("add ssl crt-list failed: %s", strings.TrimSpace(addOut))
 		}
 	}

@@ -45,6 +45,10 @@ export const createStaticHandler = (distDir: string) => {
 	const distPrefix = resolvedDistDir.endsWith(path.sep)
 		? resolvedDistDir
 		: `${resolvedDistDir}${path.sep}`;
+	const realDistDirPromise = fsp
+		.realpath(resolvedDistDir)
+		.catch(() => resolvedDistDir);
+	const isProd = process.env.NODE_ENV === "production";
 	const bunFile = getBunFile();
 
 	return async (
@@ -73,51 +77,102 @@ export const createStaticHandler = (distDir: string) => {
 			return true;
 		}
 
-		let fileSize: number;
-		let bunHandle: BunFileLike | undefined;
+		const realDistDir = await realDistDirPromise;
+		const realDistPrefix = realDistDir.endsWith(path.sep)
+			? realDistDir
+			: `${realDistDir}${path.sep}`;
+
+		let realFilePath: string;
+		let stats: fs.Stats;
 		try {
-			const stats = await fsp.stat(filePath);
+			realFilePath = await fsp.realpath(filePath);
+			if (!realFilePath.startsWith(realDistPrefix)) {
+				res.writeHead(403).end();
+				return true;
+			}
+			stats = await fsp.stat(realFilePath);
 			if (!stats.isFile()) {
 				return false;
-			}
-			fileSize = stats.size;
-			if (bunFile) {
-				bunHandle = bunFile(filePath);
 			}
 		} catch {
 			return false;
 		}
 
-		const cacheControl = pathname.startsWith("/assets/")
+		const ext = path.extname(realFilePath).toLowerCase();
+		if (isProd && ext === ".map") {
+			return false;
+		}
+
+		const relPath = realFilePath.slice(realDistPrefix.length);
+		const isAsset =
+			relPath.startsWith(`assets${path.sep}`) || relPath.startsWith("assets/");
+		const cacheControl = isAsset
 			? "public, max-age=31536000, immutable"
 			: "public, max-age=0, must-revalidate";
-		res.writeHead(200, {
-			"content-type":
-				MIME_TYPES[path.extname(filePath).toLowerCase()] ??
-				"application/octet-stream",
-			"content-length": String(fileSize),
-			"cache-control": cacheControl,
-		});
+		const contentType = MIME_TYPES[ext] ?? "application/octet-stream";
 
 		if (req.method === "HEAD") {
+			res.writeHead(200, {
+				"content-type": contentType,
+				"content-length": String(stats.size),
+				"cache-control": cacheControl,
+			});
 			res.end();
 			return true;
 		}
 
-		if (bunHandle && fileSize <= 256 * 1024) {
-			const bytes = new Uint8Array(await bunHandle.arrayBuffer());
+		// Read small static assets completely BEFORE writing headers so content-length always matches exact bytes.
+		if (stats.size <= 256 * 1024) {
+			let bytes: Uint8Array;
+			try {
+				bytes = bunFile
+					? new Uint8Array(await bunFile(realFilePath).arrayBuffer())
+					: await fsp.readFile(realFilePath);
+			} catch {
+				return false;
+			}
+			res.writeHead(200, {
+				"content-type": contentType,
+				"content-length": String(bytes.byteLength),
+				"cache-control": cacheControl,
+			});
 			res.end(bytes);
 			return true;
 		}
 
-		const readStream = fs.createReadStream(filePath);
-		res.once("close", () => {
-			if (!readStream.destroyed) readStream.destroy();
+		let fileHandle: fsp.FileHandle;
+		let fdStats: fs.Stats;
+		try {
+			fileHandle = await fsp.open(realFilePath, "r");
+			fdStats = await fileHandle.stat();
+			if (!fdStats.isFile()) {
+				await fileHandle.close();
+				return false;
+			}
+		} catch {
+			return false;
+		}
+
+		res.writeHead(200, {
+			"content-type": contentType,
+			"content-length": String(fdStats.size),
+			"cache-control": cacheControl,
 		});
+
+		const readStream = fs.createReadStream("", {
+			fd: fileHandle.fd,
+			autoClose: true,
+		});
+		const onClose = () => {
+			if (!readStream.destroyed) readStream.destroy();
+		};
+		res.once("close", onClose);
 		try {
 			await pipeline(readStream, res);
 		} catch {
 			if (!res.destroyed) res.destroy();
+		} finally {
+			res.off("close", onClose);
 		}
 		return true;
 	};

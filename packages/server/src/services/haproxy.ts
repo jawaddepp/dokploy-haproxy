@@ -742,6 +742,82 @@ const splitHAProxyTokens = (line: string): string[] => {
 	return tokens;
 };
 
+const isSensitiveParamName = (name: string): boolean => {
+	const lower = name.trim().toLowerCase();
+	if (isSensitiveHeaderName(lower)) {
+		return true;
+	}
+	return (
+		lower.includes("pass") ||
+		lower.includes("session") ||
+		lower.includes("jwt") ||
+		lower.includes("bearer") ||
+		lower.includes("sig") ||
+		lower.includes("cred")
+	);
+};
+
+const redactUrlToken = (rawToken: string): { value: string; changed: boolean } => {
+	let quoteChar = "";
+	let inner = rawToken;
+	if (
+		rawToken.length >= 2 &&
+		((rawToken.startsWith('"') && rawToken.endsWith('"')) ||
+			(rawToken.startsWith("'") && rawToken.endsWith("'")))
+	) {
+		quoteChar = rawToken[0] ?? "";
+		inner = rawToken.slice(1, -1);
+	}
+	const qIdx = inner.indexOf("?");
+	if (qIdx === -1) {
+		return { value: rawToken, changed: false };
+	}
+	const base = inner.slice(0, qIdx);
+	const rawQuery = inner.slice(qIdx + 1);
+	const hashIdx = rawQuery.indexOf("#");
+	const queryPart = hashIdx === -1 ? rawQuery : rawQuery.slice(0, hashIdx);
+	const fragPart = hashIdx === -1 ? "" : rawQuery.slice(hashIdx);
+	if (!queryPart) {
+		return { value: rawToken, changed: false };
+	}
+	// Fail closed on malformed percent-encoding inside query parameters.
+	if (/%(?![0-9a-fA-F]{2})/.test(queryPart)) {
+		return {
+			value: `${quoteChar}${base}?[REDACTED]${fragPart}${quoteChar}`,
+			changed: true,
+		};
+	}
+	let changed = false;
+	const redactedQuery = queryPart
+		.split(/([&;])/)
+		.map((part) => {
+			if (part === "&" || part === ";" || !part) return part;
+			const eqIdx = part.indexOf("=");
+			if (eqIdx === -1) return part;
+			const rawKey = part.slice(0, eqIdx);
+			let decodedKey = rawKey;
+			try {
+				decodedKey = decodeURIComponent(rawKey.replace(/\+/g, " "));
+			} catch {
+				changed = true;
+				return `${rawKey}=[REDACTED]`;
+			}
+			if (isSensitiveParamName(decodedKey)) {
+				changed = true;
+				return `${rawKey}=[REDACTED]`;
+			}
+			return part;
+		})
+		.join("");
+	if (!changed) {
+		return { value: rawToken, changed: false };
+	}
+	return {
+		value: `${quoteChar}${base}?${redactedQuery}${fragPart}${quoteChar}`,
+		changed: true,
+	};
+};
+
 const redactStealthTokensInConfig = (cfg: string): string =>
 	cfg
 		.split("\n")
@@ -773,23 +849,40 @@ const redactStealthTokensInConfig = (cfg: string): string =>
 			if (lower.startsWith("http-check send ")) {
 				const tokens = splitHAProxyTokens(trimmed);
 				let changed = false;
-				for (let i = 0; i + 2 < tokens.length; i++) {
-					if ((tokens[i] ?? "").toLowerCase() === "hdr") {
+				for (let i = 0; i < tokens.length; i++) {
+					const tok = (tokens[i] ?? "").toLowerCase();
+					if (tok === "hdr" && i + 2 < tokens.length) {
 						if (isSensitiveHeaderName(tokens[i + 1] ?? "")) {
 							tokens[i + 2] = "[REDACTED]";
 							changed = true;
 						}
 						i += 2;
+					} else if (tok === "uri" && i + 1 < tokens.length) {
+						const res = redactUrlToken(tokens[i + 1] ?? "");
+						if (res.changed) {
+							tokens[i + 1] = res.value;
+							changed = true;
+						}
+						i += 1;
 					}
 				}
 				return changed ? `${indent}${tokens.join(" ")}` : line;
 			}
 			if (lower.startsWith("acl ")) {
-				const match = line.match(
-					/^([ \t]*acl[ \t]+[^\s]+[ \t]+(?:req\.)?hdr\(([^)]+)\).*?[ \t]+--[ \t]+).+$/i,
+				const hdrMatch = line.match(
+					/^([ \t]*acl[ \t]+[^\s]+[ \t]+(?:req\.)?f?hdr\(([^)]+)\).*?[ \t]+--[ \t]+).+$/i,
 				);
-				if (match?.[2] && isSensitiveHeaderName(match[2])) {
-					return `${match[1]}[REDACTED]`;
+				if (hdrMatch?.[2] && isSensitiveHeaderName(hdrMatch[2])) {
+					return `${hdrMatch[1]}[REDACTED]`;
+				}
+				const paramMatch = line.match(
+					/^([ \t]*acl[ \t]+[^\s]+[ \t]+(?:(?:req\.)?cook|urlp|url_param)\(([^)]+)\)([^-\n]*?(?:[ \t]+-[a-zA-Z]+(?:[ \t]+[a-zA-Z]+)?)*)[ \t]+--[ \t]+).+$/i,
+				);
+				if (paramMatch?.[2]) {
+					const flags = (paramMatch[3] ?? "").toLowerCase();
+					if (!/\s-m\s+found\b/.test(flags)) {
+						return `${paramMatch[1]}[REDACTED]`;
+					}
 				}
 			}
 			return line;

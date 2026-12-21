@@ -116,5 +116,6 @@ export const writeMainConfig = (traefikConfig: string) => {
 		writeFileSync(configPath, traefikConfig, "utf8");
 	} catch (e) {
 		console.error("Error saving the YAML config file:", e);
+		throw e;
 	}
 };

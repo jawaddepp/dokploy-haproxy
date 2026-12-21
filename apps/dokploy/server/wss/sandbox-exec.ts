@@ -17,6 +17,7 @@ import {
 	auditWssConnection,
 	handleWssConnection,
 	isAllowedWssOrigin,
+	isUpgradeHandled,
 	markUpgradeHandled,
 	parseWssRequestUrl,
 	rejectUpgrade,
@@ -54,6 +55,9 @@ export const setupSandboxExecWebSocketServer = (
 	const wss = new WebSocketServer({ noServer: true, path: "/sandbox-exec" });
 
 	server.on("upgrade", (req, socket, head) => {
+		if (isUpgradeHandled(socket) || socket.destroyed) {
+			return;
+		}
 		const url = parseWssRequestUrl(req);
 		if (!url) {
 			rejectUpgrade(socket, 400, "Bad Request");
@@ -61,6 +65,9 @@ export const setupSandboxExecWebSocketServer = (
 		}
 		if (url.pathname === "/sandbox-exec") {
 			markUpgradeHandled(socket);
+			if (socket.listenerCount("error") === 0) {
+				socket.on("error", () => {});
+			}
 			if (!isAllowedWssOrigin(req)) {
 				rejectUpgrade(socket, 403, "Forbidden");
 				return;

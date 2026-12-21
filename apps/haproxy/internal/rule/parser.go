@@ -475,6 +475,7 @@ func convertTraefikRegexp(pattern string, nonCapturing bool) string {
 	var out strings.Builder
 	out.Grow(len(pattern))
 	inClass := false
+	classStart := -1
 	for i := 0; i < len(pattern); i++ {
 		c := pattern[i]
 		if c == '\\' && i+1 < len(pattern) {
@@ -493,39 +494,58 @@ func convertTraefikRegexp(pattern string, nonCapturing bool) string {
 			i++
 			continue
 		}
-		if c == '[' && !inClass {
+		if inClass {
+			if nextIdx, ok := matchPOSIXBracketExpr(pattern, i); ok {
+				out.WriteString(pattern[i : nextIdx+1])
+				i = nextIdx
+				continue
+			}
+			if c == ']' && !isLiteralLeadingClassClose(pattern, classStart, i) {
+				inClass = false
+				classStart = -1
+			}
+			out.WriteByte(c)
+			continue
+		}
+		if c == '[' {
 			inClass = true
+			classStart = i
 			out.WriteByte(c)
 			continue
 		}
-		if c == ']' && inClass {
-			inClass = false
-			out.WriteByte(c)
-			continue
-		}
-		if c == '{' && !inClass {
-			// Scan for matching closing brace with nesting awareness (ignoring escaped braces).
+		if c == '{' {
+			// Scan for matching closing brace with nesting awareness (ignoring escaped braces & char classes).
 			depth := 1
 			j := i + 1
 			innerClass := false
+			innerClassStart := -1
 			for j < len(pattern) && depth > 0 {
 				ch := pattern[j]
 				if ch == '\\' && j+1 < len(pattern) {
 					j += 2
 					continue
 				}
-				if ch == '[' && !innerClass {
+				if innerClass {
+					if nextIdx, ok := matchPOSIXBracketExpr(pattern, j); ok {
+						j = nextIdx + 1
+						continue
+					}
+					if ch == ']' && !isLiteralLeadingClassClose(pattern, innerClassStart, j) {
+						innerClass = false
+						innerClassStart = -1
+					}
+					j++
+					continue
+				}
+				if ch == '[' {
 					innerClass = true
-				} else if ch == ']' && innerClass {
-					innerClass = false
-				} else if !innerClass {
-					if ch == '{' {
-						depth++
-					} else if ch == '}' {
-						depth--
-						if depth == 0 {
-							break
-						}
+					innerClassStart = j
+				} else if ch == '{' {
+					depth++
+				} else if ch == '}' {
+					depth--
+					if depth == 0 {
+						break
 					}
 				}
 				j++
@@ -551,6 +571,33 @@ func convertTraefikRegexp(pattern string, nonCapturing bool) string {
 	return out.String()
 }
 
+// matchPOSIXBracketExpr checks whether pattern[i:] starts with a POSIX character class
+// sub-expression ([:...:], [....], [=...=]) inside an outer [...] character class,
+// returning the index of the closing ']' if found.
+func matchPOSIXBracketExpr(pattern string, i int) (int, bool) {
+	if i+3 >= len(pattern) || pattern[i] != '[' {
+		return 0, false
+	}
+	kind := pattern[i+1]
+	if kind != ':' && kind != '.' && kind != '=' {
+		return 0, false
+	}
+	closing := string([]byte{kind, ']'})
+	if off := strings.Index(pattern[i+2:], closing); off >= 0 {
+		return i + 2 + off + 1, true
+	}
+	return 0, false
+}
+
+// isLiteralLeadingClassClose reports whether pattern[i] == ']' is a literal ']'
+// at the very start of a character class (`[]...]` or `[^]...]` in POSIX/PCRE2/RE2).
+func isLiteralLeadingClassClose(pattern string, classStart, i int) bool {
+	if i == classStart+1 {
+		return true
+	}
+	return i == classStart+2 && classStart+1 < len(pattern) && pattern[classStart+1] == '^'
+}
+
 // MakeRegexpNonCapturing rewrites unescaped capturing groups `(` outside character classes
 // into non-capturing `(?:` so caller-added outer capture groups keep deterministic indices.
 func MakeRegexpNonCapturing(pattern string) string {
@@ -560,6 +607,7 @@ func MakeRegexpNonCapturing(pattern string) string {
 	var out strings.Builder
 	out.Grow(len(pattern) + 8)
 	inClass := false
+	classStart := -1
 	for i := 0; i < len(pattern); i++ {
 		c := pattern[i]
 		if c == '\\' && i+1 < len(pattern) {
@@ -568,17 +616,26 @@ func MakeRegexpNonCapturing(pattern string) string {
 			i++
 			continue
 		}
-		if c == '[' && !inClass {
+		if inClass {
+			if nextIdx, ok := matchPOSIXBracketExpr(pattern, i); ok {
+				out.WriteString(pattern[i : nextIdx+1])
+				i = nextIdx
+				continue
+			}
+			if c == ']' && !isLiteralLeadingClassClose(pattern, classStart, i) {
+				inClass = false
+				classStart = -1
+			}
+			out.WriteByte(c)
+			continue
+		}
+		if c == '[' {
 			inClass = true
+			classStart = i
 			out.WriteByte(c)
 			continue
 		}
-		if c == ']' && inClass {
-			inClass = false
-			out.WriteByte(c)
-			continue
-		}
-		if c == '(' && !inClass {
+		if c == '(' {
 			if i+1 < len(pattern) && pattern[i+1] == '?' {
 				// Convert named capturing groups `(?P<name>...)`, `(?<name>...)`, `(?'name'...)` into `(?:...)`
 				// while preserving non-capturing `(?:`, inline flags `(?i)`, lookarounds `(?=`, `(?!`, `(?<=`, `(?<!`.

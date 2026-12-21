@@ -19,7 +19,7 @@ curl -sSL https://raw.githubusercontent.com/jawaddepp/dokploy-haproxy/main/insta
 - Port `3000` is **never published** to the internet (`dokploy` stays strictly internal on `dokploy-network`).
 - **Zero-byte HAProxy `silent-drop`:** Any probe to `http://<SERVER_IP>/`, `/register`, `/dashboard`, `/api/*`, malformed HTTP/1.1 probes, forged cookies, or unknown hostnames is **dropped immediately inside HAProxy's C engine with 0 response bytes** — the Bun panel is never even woken up, making the server look completely offline to scanners.
 - **Zero-cert TLS `strict-sni`:** Connecting to port `443` by IP or unknown SNI (including `localhost`) immediately aborts the TLS handshake without presenting any fallback certificate.
-- Opening your fixed secret URL (`http://<SERVER_IP>/<MAGIC_STRING>`, persisted in `/etc/dokploy/entry-path` with `chmod 600` and mounted as a Docker Swarm secret) sets an HMAC-signed `HttpOnly; SameSite=Lax` session cookie verified in C by HAProxy and unlocks the login/register portal.
+- Opening your fixed secret URL (`http://<SERVER_IP>/<MAGIC_STRING>`, persisted in `/etc/dokploy/entry-path` with `chmod 600` and mounted as a Docker Swarm secret) sets an HMAC-signed `HttpOnly; SameSite=Lax` (and `Secure` over HTTPS) session cookie verified in C by HAProxy and unlocks the login/register portal.
 - Works identically even after assigning a custom HTTPS domain in Dokploy Settings (`https://panel.example.com/<MAGIC_STRING>`), with zero impact on co-hosted projects.
 - See [HAPROXY_FORK.md](./HAPROXY_FORK.md) for full architecture, tuning, security hardening, and benchmark details.
 

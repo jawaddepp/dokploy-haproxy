@@ -148,9 +148,9 @@ export const createDeployment = async (
 			const server = await findServerById(serverId);
 
 			const command = `
-				mkdir -p ${LOGS_PATH}/${application.appName};
-            	echo "Initializing deployment" >> ${logFilePath};
-			    echo "Building on ${serverId ? "Build Server" : "Dokploy Server"}" >> ${logFilePath};
+				mkdir -p ${quote([path.join(LOGS_PATH, application.appName)])};
+				echo "Initializing deployment" >> ${quote([logFilePath])};
+				echo "Building on ${serverId ? "Build Server" : "Dokploy Server"}" >> ${quote([logFilePath])};
 			`;
 
 			await execAsyncRemote(server.serverId, command);
@@ -232,8 +232,8 @@ export const createDeploymentPreview = async (
 			const server = await findServerById(serverId);
 
 			const command = `
-				mkdir -p ${LOGS_PATH}/${appName};
-            	echo "Initializing deployment" >> ${logFilePath};
+				mkdir -p ${quote([path.join(LOGS_PATH, appName)])};
+				echo "Initializing deployment" >> ${quote([logFilePath])};
 			`;
 
 			await execAsyncRemote(server.serverId, command);
@@ -310,8 +310,8 @@ export const createDeploymentCompose = async (
 			const server = await findServerById(compose.serverId);
 
 			const command = `
-mkdir -p ${LOGS_PATH}/${compose.appName};
-echo "Initializing deployment\n" >> ${logFilePath};
+mkdir -p ${quote([path.join(LOGS_PATH, compose.appName)])};
+echo "Initializing deployment\n" >> ${quote([logFilePath])};
 `;
 
 			await execAsyncRemote(server.serverId, command);
@@ -394,8 +394,8 @@ export const createDeploymentBackup = async (
 			const server = await findServerById(serverId);
 
 			const command = `
-mkdir -p ${LOGS_PATH}/${backup.appName};
-echo "Initializing backup\n" >> ${logFilePath};
+mkdir -p ${quote([path.join(LOGS_PATH, backup.appName)])};
+echo "Initializing backup\n" >> ${quote([logFilePath])};
 `;
 
 			await execAsyncRemote(server.serverId, command);
@@ -687,7 +687,7 @@ export const removeDeployments = async (application: Application) => {
 	const { LOGS_PATH } = paths(!!application.serverId);
 	const logsPath = path.join(LOGS_PATH, appName);
 	if (application.serverId) {
-		await execAsyncRemote(application.serverId, `rm -rf ${logsPath}`);
+		await execAsyncRemote(application.serverId, `rm -rf ${quote([logsPath])}`);
 	} else {
 		await removeDirectoryIfExistsContent(logsPath);
 	}
@@ -776,7 +776,7 @@ export const removeDeploymentsByPreviewDeploymentId = async (
 	const { LOGS_PATH } = paths(!!serverId);
 	const logsPath = path.join(LOGS_PATH, appName);
 	if (serverId) {
-		await execAsyncRemote(serverId, `rm -rf ${logsPath}`);
+		await execAsyncRemote(serverId, `rm -rf ${quote([logsPath])}`);
 	} else {
 		await removeDirectoryIfExistsContent(logsPath);
 	}
@@ -797,7 +797,7 @@ export const removeDeploymentsByComposeId = async (compose: Compose) => {
 	const { LOGS_PATH } = paths(!!compose.serverId);
 	const logsPath = path.join(LOGS_PATH, appName);
 	if (compose.serverId) {
-		await execAsyncRemote(compose.serverId, `rm -rf ${logsPath}`);
+		await execAsyncRemote(compose.serverId, `rm -rf ${quote([logsPath])}`);
 	} else {
 		await removeDirectoryIfExistsContent(logsPath);
 	}
@@ -1001,12 +1001,13 @@ export const writeDeploymentErrorLog = async (
 	error: unknown,
 ) => {
 	const message = error instanceof Error ? error.message : String(error);
+	const qLogPath = quote([deployment.logPath]);
 	let command = "";
 	if (!(error instanceof ExecError)) {
-		command += `echo "${encodeBase64(message)}" | base64 -d >> "${deployment.logPath}";`;
+		command += `echo ${quote([encodeBase64(message)])} | base64 -d >> ${qLogPath};`;
 	}
 
-	command += `echo "\nError occurred ❌, check the logs for details." >> ${deployment.logPath};`;
+	command += `echo "\nError occurred ❌, check the logs for details." >> ${qLogPath};`;
 	try {
 		if (serverId) {
 			await execAsyncRemote(serverId, command);
@@ -1107,7 +1108,7 @@ export const clearOldDeployments = async (
 	const { LOGS_PATH } = paths(!!serverId);
 	const folder = path.join(LOGS_PATH, appName);
 	const command = `
-		rm -rf ${folder};
+		rm -rf ${quote([folder])};
 	`;
 	if (serverId) {
 		await execAsyncRemote(serverId, command);
@@ -1135,7 +1136,11 @@ const deploymentOwnerQuery = {
 				composeId: true,
 				serverId: true,
 			},
-			with: { server: { columns: { organizationId: true } } },
+			with: {
+				server: { columns: { organizationId: true } },
+				application: { columns: { serverId: true } },
+				compose: { columns: { serverId: true } },
+			},
 		},
 		previewDeployment: {
 			columns: { applicationId: true },
@@ -1152,7 +1157,15 @@ const deploymentOwnerQuery = {
 				libsqlId: true,
 				composeId: true,
 			},
-			with: { destination: { columns: { organizationId: true } } },
+			with: {
+				destination: { columns: { organizationId: true } },
+				postgres: { columns: { serverId: true } },
+				mysql: { columns: { serverId: true } },
+				mariadb: { columns: { serverId: true } },
+				mongo: { columns: { serverId: true } },
+				libsql: { columns: { serverId: true } },
+				compose: { columns: { serverId: true } },
+			},
 		},
 		volumeBackup: {
 			columns: {
@@ -1164,6 +1177,16 @@ const deploymentOwnerQuery = {
 				redisId: true,
 				libsqlId: true,
 				composeId: true,
+			},
+			with: {
+				application: { columns: { serverId: true } },
+				compose: { columns: { serverId: true } },
+				postgres: { columns: { serverId: true } },
+				mysql: { columns: { serverId: true } },
+				mariadb: { columns: { serverId: true } },
+				mongo: { columns: { serverId: true } },
+				redis: { columns: { serverId: true } },
+				libsql: { columns: { serverId: true } },
 			},
 		},
 	},

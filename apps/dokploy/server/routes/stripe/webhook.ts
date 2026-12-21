@@ -1,5 +1,4 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
-import { buffer } from "node:stream/consumers";
 import {
 	captureEvent,
 	findUserById,
@@ -39,6 +38,59 @@ function getSubscriptionServersQuantity(
 	}, 0);
 }
 
+const MAX_STRIPE_WEBHOOK_BODY_BYTES = 2 * 1024 * 1024;
+
+const readRawBodyBounded = async (
+	req: IncomingMessage,
+	res: ServerResponse,
+	maxBytes: number,
+): Promise<Buffer | null> => {
+	const rejectTooLarge = () => {
+		if (!res.headersSent) {
+			res.writeHead(413, {
+				"content-type": "text/plain",
+				connection: "close",
+			});
+		}
+		if (!res.writableEnded) {
+			res.once("finish", () => {
+				if (!req.destroyed) req.destroy();
+			});
+			res.end("Webhook payload too large");
+			const timer = setTimeout(() => {
+				if (!req.destroyed) req.destroy();
+			}, 100);
+			timer.unref?.();
+		} else if (!req.destroyed) {
+			req.destroy();
+		}
+	};
+	const rawLen = req.headers["content-length"];
+	if (typeof rawLen === "string" && /^\d+$/.test(rawLen.trim())) {
+		const declared = Number.parseInt(rawLen.trim(), 10);
+		if (Number.isFinite(declared) && declared > maxBytes) {
+			rejectTooLarge();
+			return null;
+		}
+	}
+	const chunks: Buffer[] = [];
+	let total = 0;
+	try {
+		for await (const chunk of req) {
+			const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+			total += buf.length;
+			if (total > maxBytes) {
+				rejectTooLarge();
+				return null;
+			}
+			chunks.push(buf);
+		}
+	} catch {
+		return null;
+	}
+	return Buffer.concat(chunks, total);
+};
+
 export default async function handler(
 	req: IncomingMessage,
 	res: ServerResponse,
@@ -51,8 +103,11 @@ export default async function handler(
 		maxNetworkRetries: 3,
 	});
 
-	// Signature verification needs the exact raw bytes Stripe sent.
-	const buf = await buffer(req);
+	// Signature verification needs the exact raw bytes Stripe sent (strictly bounded to 2 MiB).
+	const buf = await readRawBodyBounded(req, res, MAX_STRIPE_WEBHOOK_BODY_BYTES);
+	if (!buf) {
+		return;
+	}
 	const sig = req.headers["stripe-signature"] as string;
 
 	let event: Stripe.Event;

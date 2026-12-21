@@ -4,7 +4,7 @@ interface BunPasswordRuntime {
 			password: string,
 			options: { algorithm: "bcrypt"; cost: number },
 		) => Promise<string>;
-		verify: (password: string, hash: string) => Promise<boolean>;
+		verify: (password: string | Uint8Array, hash: string) => Promise<boolean>;
 	};
 }
 
@@ -94,11 +94,23 @@ export const verifyPassword = async (
 				return true;
 			}
 		} catch {
-			return false;
+			// Bun's bcrypt verifier can throw on inputs >72 bytes or malformed hashes;
+			// fall through to 72-byte truncation checks when the password exceeds the limit.
 		}
-		if (Buffer.byteLength(password, "utf8") > BCRYPT_MAX_BYTES) {
+		const utf8Bytes = Buffer.from(password, "utf8");
+		if (utf8Bytes.length > BCRYPT_MAX_BYTES) {
 			try {
-				return await bunPassword.verify(truncateToBcryptLimit(password), hash);
+				if (await bunPassword.verify(truncateToBcryptLimit(password), hash)) {
+					return true;
+				}
+			} catch {
+				// Ignore and try raw 72-byte slice next (matches OpenBSD/Node mid-codepoint truncation).
+			}
+			try {
+				return await bunPassword.verify(
+					utf8Bytes.subarray(0, BCRYPT_MAX_BYTES),
+					hash,
+				);
 			} catch {
 				return false;
 			}

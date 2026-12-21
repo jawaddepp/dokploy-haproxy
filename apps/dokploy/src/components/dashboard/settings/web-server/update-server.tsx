@@ -9,7 +9,7 @@ import {
 	Stars,
 	X,
 } from "lucide-react";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { toast } from "sonner";
 import { Button } from "~/components/ui/button";
 import {
@@ -55,6 +55,17 @@ export const UpdateServer = ({
 	);
 	const [isOpenInternal, setIsOpenInternal] = useState(false);
 
+	useEffect(() => {
+		if (updateData) {
+			setHasCheckedUpdate(true);
+			setIsUpdateAvailable(!!updateData.updateAvailable);
+			setLatestVersion(updateData.latestVersion ?? "");
+		}
+	}, [updateData]);
+
+	const formatVersionLabel = (version: string) =>
+		version === "latest" ? "latest (new build)" : version;
+
 	const handleCheckUpdates = async () => {
 		try {
 			const updateData = await getUpdateData();
@@ -64,7 +75,7 @@ export const UpdateServer = ({
 			setLatestVersion(versionToUpdate);
 
 			if (updateData.updateAvailable) {
-				toast.success(versionToUpdate, {
+				toast.success(formatVersionLabel(versionToUpdate), {
 					description: "New version available!",
 				});
 			} else {
@@ -174,7 +185,7 @@ export const UpdateServer = ({
 								</span>
 							</div>
 							<span className="text font-semibold text-emerald-300">
-								{latestVersion}
+								{formatVersionLabel(latestVersion)}
 							</span>
 						</div>
 

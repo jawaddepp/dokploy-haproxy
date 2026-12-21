@@ -14,6 +14,7 @@ import {
 	auditWssConnection,
 	handleWssConnection,
 	isAllowedWssOrigin,
+	isUpgradeHandled,
 	markUpgradeHandled,
 	parseResizeMessage,
 	parseTerminalSize,
@@ -85,6 +86,9 @@ export const setupTerminalWebSocketServer = (
 	});
 
 	server.on("upgrade", (req, socket, head) => {
+		if (isUpgradeHandled(socket) || socket.destroyed) {
+			return;
+		}
 		const url = parseWssRequestUrl(req);
 		if (!url) {
 			rejectUpgrade(socket, 400, "Bad Request");
@@ -96,6 +100,9 @@ export const setupTerminalWebSocketServer = (
 		}
 		if (pathname === "/terminal") {
 			markUpgradeHandled(socket);
+			if (socket.listenerCount("error") === 0) {
+				socket.on("error", () => {});
+			}
 			if (!isAllowedWssOrigin(req)) {
 				rejectUpgrade(socket, 403, "Forbidden");
 				return;
@@ -155,7 +162,12 @@ export const setupTerminalWebSocketServer = (
 			const port = Number(url.searchParams.get("port"));
 			const username = url.searchParams.get("username");
 
-			if (!port || !username) {
+			if (
+				!Number.isInteger(port) ||
+				port < 1 ||
+				port > 65535 ||
+				!username
+			) {
 				ws.close();
 				return;
 			}

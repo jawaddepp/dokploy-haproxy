@@ -70,6 +70,8 @@ local function all_header_vals(v)
 end
 
 local MAX_REPLY_BODY = 8192
+local MAX_REPLY_HEADERS = 16
+local MAX_REPLY_HEADER_BYTES = 4096
 
 local FRAMING_HEADERS = {
     ["connection"] = true,
@@ -88,9 +90,20 @@ local function send_response(txn, status, headers, body)
     local reply = txn:reply()
     reply:set_status(status)
     if headers then
+        local hdr_count = 0
+        local hdr_bytes = 0
         for k, v in pairs(headers) do
             for _, item in ipairs(all_header_vals(v)) do
+                if hdr_count >= MAX_REPLY_HEADERS then
+                    break
+                end
+                local entry_len = #k + #item + 4
+                if hdr_bytes + entry_len > MAX_REPLY_HEADER_BYTES then
+                    break
+                end
                 reply:add_header(k, item)
+                hdr_count = hdr_count + 1
+                hdr_bytes = hdr_bytes + entry_len
             end
         end
     end
@@ -103,7 +116,7 @@ local function send_response(txn, status, headers, body)
     txn:done(reply)
 end
 
-core.register_action("dokploy_basic_auth", { "http-req" }, function(txn, mw_name)
+local function run_basic_auth(txn, mw_name)
     local httpclient = core.httpclient()
     local auth_hdr = txn.sf:req_hdr("Authorization") or ""
 
@@ -120,7 +133,7 @@ core.register_action("dokploy_basic_auth", { "http-req" }, function(txn, mw_name
         timeout = 5000,
     })
 
-    if not res or res.status == 503 or res.status == 403 then
+    if not res or type(res.status) ~= "number" or res.status <= 0 or res.status == 503 or res.status == 403 then
         send_response(txn, 503, {
             ["Content-Type"] = "text/plain",
             ["Retry-After"] = "2",
@@ -155,9 +168,20 @@ core.register_action("dokploy_basic_auth", { "http-req" }, function(txn, mw_name
             end
         end
     end
+end
+
+core.register_action("dokploy_basic_auth", { "http-req" }, function(txn, mw_name)
+    local ok, err = pcall(run_basic_auth, txn, mw_name)
+    if not ok then
+        core.log(core.err, "dokploy_basic_auth failed closed: " .. tostring(err))
+        pcall(send_response, txn, 503, {
+            ["Content-Type"] = "text/plain",
+            ["Retry-After"] = "2",
+        }, "503 Auth service error\n")
+    end
 end, 1)
 
-core.register_action("dokploy_forward_auth", { "http-req" }, function(txn, mw_name, err_mode)
+local function run_forward_auth(txn, mw_name, err_mode)
     local httpclient = core.httpclient()
     local req_headers = {}
 
@@ -177,7 +201,7 @@ core.register_action("dokploy_forward_auth", { "http-req" }, function(txn, mw_na
     -- so Go auth server can honor trustForwardHeader faithfully without client spoofing.
     req_headers["x-dokploy-scheme"]    = { txn.get_var(txn, "txn.scheme") or "http" }
     req_headers["x-dokploy-client-ip"] = { txn.sf:src() or "" }
-    req_headers["x-dokploy-host"]      = { txn.sf:req_hdr("Host") or "" }
+    req_headers["x-dokploy-host"]      = { txn.sf:req_fhdr("Host") or "" }
     if not req_headers["x-forwarded-proto"] then
         req_headers["x-forwarded-proto"] = req_headers["x-dokploy-scheme"]
     end
@@ -197,7 +221,7 @@ core.register_action("dokploy_forward_auth", { "http-req" }, function(txn, mw_na
         timeout = 10000,
     })
 
-    if not res then
+    if not res or type(res.status) ~= "number" or res.status <= 0 then
         send_response(txn, 502, { ["Content-Type"] = "text/plain" }, "502 ForwardAuth unavailable\n")
         return
     end
@@ -247,4 +271,12 @@ core.register_action("dokploy_forward_auth", { "http-req" }, function(txn, mw_na
         end
     end
     send_response(txn, res.status, resp_headers, res.body or "")
+end
+
+core.register_action("dokploy_forward_auth", { "http-req" }, function(txn, mw_name, err_mode)
+    local ok, err = pcall(run_forward_auth, txn, mw_name, err_mode)
+    if not ok then
+        core.log(core.err, "dokploy_forward_auth failed closed: " .. tostring(err))
+        pcall(send_response, txn, 502, { ["Content-Type"] = "text/plain" }, "502 ForwardAuth error\n")
+    end
 end, 2)

@@ -70,17 +70,20 @@ type ServiceURL struct {
 }
 
 type Sink struct {
-	mu           sync.Mutex
-	wg           sync.WaitGroup
-	closeOnce    sync.Once
-	listen       string
-	filePath     string
-	file         *os.File
-	writer       *bufio.Writer
-	conn         *net.UDPConn
-	counter      atomic.Uint64
-	droppedCount atomic.Int64
-	writeErrors  atomic.Int64
+	mu              sync.Mutex
+	wg              sync.WaitGroup
+	closeOnce       sync.Once
+	stopCh          chan struct{}
+	stopOnce        sync.Once
+	listen          string
+	filePath        string
+	file            *os.File
+	writer          *bufio.Writer
+	bufferedEntries int64
+	conn            *net.UDPConn
+	counter         atomic.Uint64
+	droppedCount    atomic.Int64
+	writeErrors     atomic.Int64
 }
 
 func (s *Sink) Stats() (dropped, writeErrors int64) {
@@ -91,7 +94,10 @@ func NewSink(listenAddr string) *Sink {
 	if listenAddr == "" {
 		listenAddr = "127.0.0.1:9514"
 	}
-	return &Sink{listen: listenAddr}
+	return &Sink{
+		listen: listenAddr,
+		stopCh: make(chan struct{}),
+	}
 }
 
 func (s *Sink) SetOutputFile(path string) error {
@@ -134,7 +140,11 @@ func (s *Sink) openFileLocked() error {
 
 func (s *Sink) closeFileLocked() {
 	if s.writer != nil {
-		_ = s.writer.Flush()
+		if flushErr := s.writer.Flush(); flushErr != nil && s.bufferedEntries > 0 {
+			s.writeErrors.Add(1)
+			s.droppedCount.Add(s.bufferedEntries)
+		}
+		s.bufferedEntries = 0
 		s.writer = nil
 	}
 	if s.file != nil {
@@ -157,7 +167,9 @@ func (s *Sink) Start(ctx context.Context) error {
 	s.conn = conn
 	s.mu.Unlock()
 
-	// Periodic flush so buffered entries appear quickly in Dokploy's Requests dashboard
+	// Periodic flush so buffered entries appear quickly in Dokploy's Requests dashboard.
+	// Selects on both ctx.Done() and s.stopCh so calling Close() before ctx cancel never deadlocks,
+	// and cancelling ctx without calling Close() still flushes and closes the log file cleanly.
 	s.wg.Add(1)
 	go func() {
 		defer s.wg.Done()
@@ -166,14 +178,27 @@ func (s *Sink) Start(ctx context.Context) error {
 		for {
 			select {
 			case <-ctx.Done():
+				s.stopOnce.Do(func() { close(s.stopCh) })
+				_ = conn.Close()
+				go s.Close()
+				return
+			case <-s.stopCh:
 				_ = conn.Close()
 				return
 			case <-ticker.C:
 				s.mu.Lock()
 				if s.writer != nil {
-					if flushErr := s.writer.Flush(); flushErr != nil && s.file != nil {
+					if flushErr := s.writer.Flush(); flushErr != nil {
 						s.writeErrors.Add(1)
-						s.writer.Reset(s.file)
+						if s.bufferedEntries > 0 {
+							s.droppedCount.Add(s.bufferedEntries)
+						}
+						s.bufferedEntries = 0
+						if s.file != nil {
+							s.writer.Reset(s.file)
+						}
+					} else {
+						s.bufferedEntries = 0
 					}
 				}
 				s.mu.Unlock()
@@ -194,6 +219,8 @@ func (s *Sink) Start(ctx context.Context) error {
 				select {
 				case <-ctx.Done():
 					return
+				case <-s.stopCh:
+					return
 				case <-time.After(50 * time.Millisecond):
 				}
 				continue
@@ -207,18 +234,18 @@ func (s *Sink) Start(ctx context.Context) error {
 			if err != nil {
 				continue
 			}
+			record := append(encoded, '\n')
 			s.mu.Lock()
 			if s.writer != nil {
-				if _, wErr := s.writer.Write(encoded); wErr != nil {
+				if _, wErr := s.writer.Write(record); wErr != nil {
 					s.writeErrors.Add(1)
-					s.droppedCount.Add(1)
+					s.droppedCount.Add(s.bufferedEntries + 1)
+					s.bufferedEntries = 0
 					if s.file != nil {
 						s.writer.Reset(s.file)
 					}
-				} else if bErr := s.writer.WriteByte('\n'); bErr != nil && s.file != nil {
-					s.writeErrors.Add(1)
-					s.droppedCount.Add(1)
-					s.writer.Reset(s.file)
+				} else {
+					s.bufferedEntries++
 				}
 			}
 			s.mu.Unlock()
@@ -228,9 +255,11 @@ func (s *Sink) Start(ctx context.Context) error {
 	return nil
 }
 
-// Close closes the UDP socket first, waits for reader/flusher goroutines to drain, then flushes and closes the log file.
+// Close closes the UDP socket first, signals reader/flusher goroutines to stop, waits for them to drain,
+// then flushes and closes the log file safely. Safe to call before or after ctx cancellation.
 func (s *Sink) Close() {
 	s.closeOnce.Do(func() {
+		s.stopOnce.Do(func() { close(s.stopCh) })
 		s.mu.Lock()
 		conn := s.conn
 		s.mu.Unlock()
@@ -246,9 +275,11 @@ func (s *Sink) Close() {
 
 // ParseSyslogMessage converts HAProxy's RFC3164/tab-delimited log datagram into Dokploy's TraefikLogEntry.
 func (s *Sink) ParseSyslogMessage(raw string, now time.Time) (TraefikLogEntry, bool) {
-	// Strip syslog prefix up to "haproxy[pid]: "
-	payload := strings.TrimSpace(raw)
-	if idx := strings.Index(payload, "]: "); idx >= 0 {
+	// Strip only trailing line endings (not trailing tabs which denote empty trailing fields).
+	// Strip syslog prefix up to "haproxy[pid]: " ONLY if it occurs before the first tab field separator.
+	payload := strings.TrimRight(raw, "\r\n")
+	firstTab := strings.IndexByte(payload, '\t')
+	if idx := strings.Index(payload, "]: "); idx >= 0 && (firstTab < 0 || idx < firstTab) {
 		payload = payload[idx+3:]
 	}
 	fields := strings.Split(payload, "\t")

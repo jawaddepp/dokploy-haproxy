@@ -10,6 +10,7 @@ import {
 	auditWssConnection,
 	handleWssConnection,
 	isAllowedWssOrigin,
+	isUpgradeHandled,
 	isValidContainerId,
 	isValidShell,
 	markUpgradeHandled,
@@ -29,6 +30,9 @@ export const setupDockerContainerTerminalWebSocketServer = (
 	});
 
 	server.on("upgrade", (req, socket, head) => {
+		if (isUpgradeHandled(socket) || socket.destroyed) {
+			return;
+		}
 		const url = parseWssRequestUrl(req);
 		if (!url) {
 			rejectUpgrade(socket, 400, "Bad Request");
@@ -41,6 +45,9 @@ export const setupDockerContainerTerminalWebSocketServer = (
 		}
 		if (pathname === "/docker-container-terminal") {
 			markUpgradeHandled(socket);
+			if (socket.listenerCount("error") === 0) {
+				socket.on("error", () => {});
+			}
 			if (!isAllowedWssOrigin(req)) {
 				rejectUpgrade(socket, 403, "Forbidden");
 				return;

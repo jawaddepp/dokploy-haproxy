@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -70,23 +71,30 @@ func (s *Server) Start() error {
 	if err != nil {
 		return fmt.Errorf("api server listen %s: %w", s.addr, err)
 	}
-	s.srv = &http.Server{
+	srv := &http.Server{
 		Addr:              s.addr,
 		Handler:           s.Handler(),
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       10 * time.Second,
 		WriteTimeout:      15 * time.Second,
 		IdleTimeout:       60 * time.Second,
+		MaxHeaderBytes:    64 << 10,
 	}
+	s.mu.Lock()
+	s.srv = srv
+	s.mu.Unlock()
 	go func() {
-		_ = s.srv.Serve(ln)
+		_ = srv.Serve(ln)
 	}()
 	return nil
 }
 
 func (s *Server) Shutdown(ctx context.Context) error {
-	if s.srv != nil {
-		return s.srv.Shutdown(ctx)
+	s.mu.RLock()
+	srv := s.srv
+	s.mu.RUnlock()
+	if srv != nil {
+		return srv.Shutdown(ctx)
 	}
 	return nil
 }
@@ -152,15 +160,44 @@ func (s *Server) handleOverview(w http.ResponseWriter, _ *http.Request) {
 
 func (s *Server) handleRawData(w http.ResponseWriter, _ *http.Request) {
 	dyn := s.provider.CurrentDynamic()
-	if dyn == nil || dyn.HTTP == nil {
-		writeJSON(w, map[string]any{"routers": map[string]any{}, "services": map[string]any{}, "middlewares": map[string]any{}})
-		return
+	httpRouters := map[string]*config.HTTPRouter{}
+	httpServices := map[string]*config.HTTPService{}
+	httpMiddlewares := map[string]*config.HTTPMiddleware{}
+	tcpRouters := map[string]*config.TCPRouter{}
+	tcpServices := map[string]*config.TCPService{}
+	if dyn != nil {
+		if dyn.HTTP != nil {
+			httpRouters = redactRouters(dyn.HTTP.Routers)
+			httpServices = redactServices(dyn.HTTP.Services)
+			httpMiddlewares = redactMiddlewares(dyn.HTTP.Middlewares)
+		}
+		if dyn.TCP != nil {
+			tcpRouters = redactTCPRouters(dyn.TCP.Routers)
+			tcpServices = dyn.TCP.Services
+		}
 	}
 	writeJSON(w, map[string]any{
-		"routers":     redactRouters(dyn.HTTP.Routers),
-		"services":    redactServices(dyn.HTTP.Services),
-		"middlewares": redactMiddlewares(dyn.HTTP.Middlewares),
+		"routers":     httpRouters,
+		"services":    httpServices,
+		"middlewares": httpMiddlewares,
+		"tcp": map[string]any{
+			"routers":  tcpRouters,
+			"services": tcpServices,
+		},
 	})
+}
+
+func redactTCPRouters(src map[string]*config.TCPRouter) map[string]*config.TCPRouter {
+	out := make(map[string]*config.TCPRouter, len(src))
+	for name, rt := range src {
+		if rt == nil {
+			continue
+		}
+		cp := *rt
+		cp.Rule = redactRuleSecrets(rt.Rule)
+		out[name] = &cp
+	}
+	return out
 }
 
 func (s *Server) handleRouters(w http.ResponseWriter, _ *http.Request) {
@@ -170,14 +207,28 @@ func (s *Server) handleRouters(w http.ResponseWriter, _ *http.Request) {
 		return
 	}
 	redacted := redactRouters(dyn.HTTP.Routers)
-	out := make([]map[string]any, 0, len(redacted))
-	for name, r := range redacted {
+	names := make([]string, 0, len(redacted))
+	for name := range redacted {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	out := make([]map[string]any, 0, len(names))
+	for _, name := range names {
+		r := redacted[name]
+		eps := r.EntryPoints
+		if eps == nil {
+			eps = []string{}
+		}
+		mws := r.Middlewares
+		if mws == nil {
+			mws = []string{}
+		}
 		out = append(out, map[string]any{
 			"name":        name,
 			"rule":        r.Rule,
 			"service":     r.Service,
-			"entryPoints": r.EntryPoints,
-			"middlewares": r.Middlewares,
+			"entryPoints": eps,
+			"middlewares": mws,
 			"provider":    r.Provider,
 			"status":      "enabled",
 		})
@@ -192,8 +243,14 @@ func (s *Server) handleServices(w http.ResponseWriter, _ *http.Request) {
 		return
 	}
 	redacted := redactServices(dyn.HTTP.Services)
-	out := make([]map[string]any, 0, len(redacted))
-	for name, svc := range redacted {
+	names := make([]string, 0, len(redacted))
+	for name := range redacted {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	out := make([]map[string]any, 0, len(names))
+	for _, name := range names {
+		svc := redacted[name]
 		out = append(out, map[string]any{
 			"name":         name,
 			"loadBalancer": svc.LoadBalancer,
@@ -211,8 +268,14 @@ func (s *Server) handleMiddlewares(w http.ResponseWriter, _ *http.Request) {
 		return
 	}
 	redacted := redactMiddlewares(dyn.HTTP.Middlewares)
-	out := make([]map[string]any, 0, len(redacted))
-	for name, mw := range redacted {
+	names := make([]string, 0, len(redacted))
+	for name := range redacted {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	out := make([]map[string]any, 0, len(names))
+	for _, name := range names {
+		mw := redacted[name]
 		out = append(out, map[string]any{
 			"name":     name,
 			"provider": mw.Provider,
@@ -310,9 +373,14 @@ func redactRuleSecrets(ruleStr string) string {
 			i++
 		}
 		ident := ruleStr[start:i]
-		if i < len(ruleStr) && ruleStr[i] == '(' && isSecretMatcherIdent(ident) {
+		// Allow optional whitespace/newlines between matcher identifier and '('.
+		parenPos := i
+		for parenPos < len(ruleStr) && (ruleStr[parenPos] == ' ' || ruleStr[parenPos] == '\t' || ruleStr[parenPos] == '\r' || ruleStr[parenPos] == '\n') {
+			parenPos++
+		}
+		if parenPos < len(ruleStr) && ruleStr[parenPos] == '(' && isSecretMatcherIdent(ident) {
 			// Scan matching ')' respecting backtick and quote strings.
-			j := i + 1
+			j := parenPos + 1
 			var quote byte
 			escaped := false
 			for j < len(ruleStr) {
@@ -342,7 +410,7 @@ func redactRuleSecrets(ruleStr string) string {
 				j++
 			}
 			if j < len(ruleStr) && ruleStr[j] == ')' {
-				args := ruleStr[i+1 : j]
+				args := ruleStr[parenPos+1 : j]
 				out.WriteString(ident)
 				out.WriteByte('(')
 				out.WriteString(redactMatcherArgs(args))
@@ -350,6 +418,10 @@ func redactRuleSecrets(ruleStr string) string {
 				i = j + 1
 				continue
 			}
+			// Fail closed on malformed/unterminated sensitive matcher so secrets cannot leak.
+			out.WriteString(ident)
+			out.WriteString("(`[redacted]`)")
+			break
 		}
 		out.WriteString(ident)
 		if i < len(ruleStr) {
@@ -370,7 +442,7 @@ func isSecretMatcherIdent(ident string) bool {
 }
 
 func redactMatcherArgs(args string) string {
-	// Parse up to 2 quoted args separated by comma, or 1 quoted `key=val` arg.
+	// Parse quoted or unquoted args separated by commas; fail closed if syntax is unexpected/unterminated.
 	type argSpan struct {
 		raw   string
 		quote byte
@@ -379,40 +451,51 @@ func redactMatcherArgs(args string) string {
 	var spans []argSpan
 	i := 0
 	for i < len(args) {
-		for i < len(args) && (args[i] == ' ' || args[i] == '\t' || args[i] == ',') {
+		for i < len(args) && (args[i] == ' ' || args[i] == '\t' || args[i] == '\r' || args[i] == '\n' || args[i] == ',') {
 			i++
 		}
 		if i >= len(args) {
 			break
 		}
 		q := args[i]
-		if q != '`' && q != '"' && q != '\'' {
-			return args
+		if q == '`' || q == '"' || q == '\'' {
+			j := i + 1
+			escaped := false
+			for j < len(args) {
+				c := args[j]
+				if escaped {
+					escaped = false
+					j++
+					continue
+				}
+				if c == '\\' && q != '`' {
+					escaped = true
+					j++
+					continue
+				}
+				if c == q {
+					break
+				}
+				j++
+			}
+			if j >= len(args) {
+				return "`[redacted]`"
+			}
+			spans = append(spans, argSpan{raw: args[i : j+1], quote: q, val: args[i+1 : j]})
+			i = j + 1
+			continue
 		}
-		j := i + 1
-		escaped := false
-		for j < len(args) {
-			c := args[j]
-			if escaped {
-				escaped = false
-				j++
-				continue
-			}
-			if c == '\\' && q != '`' {
-				escaped = true
-				j++
-				continue
-			}
-			if c == q {
-				break
-			}
+		// Unquoted argument token (e.g. Header(Authorization, Bearer_secret))
+		j := i
+		for j < len(args) && args[j] != ',' && args[j] != ' ' && args[j] != '\t' && args[j] != '\r' && args[j] != '\n' {
 			j++
 		}
-		if j >= len(args) {
-			return args
+		if j == i {
+			return "`[redacted]`"
 		}
-		spans = append(spans, argSpan{raw: args[i : j+1], quote: q, val: args[i+1 : j]})
-		i = j + 1
+		tok := args[i:j]
+		spans = append(spans, argSpan{raw: tok, quote: '`', val: tok})
+		i = j
 	}
 	if len(spans) == 2 && isSensitiveHeaderName(spans[0].val) {
 		q := string(spans[1].quote)
@@ -424,7 +507,49 @@ func redactMatcherArgs(args string) string {
 			return q + spans[0].val[:eq] + "=[redacted]" + q
 		}
 	}
+	if len(spans) > 2 {
+		return "`[redacted]`"
+	}
 	return args
+}
+
+func redactRawQueryString(rawQuery string) (string, bool) {
+	if rawQuery == "" {
+		return rawQuery, false
+	}
+	// Manually walk `&` and `;` separators so malformed percent-escapes or semicolon params never bypass redaction.
+	var sb strings.Builder
+	sb.Grow(len(rawQuery))
+	changed := false
+	i := 0
+	for i < len(rawQuery) {
+		start := i
+		for i < len(rawQuery) && rawQuery[i] != '&' && rawQuery[i] != ';' {
+			i++
+		}
+		part := rawQuery[start:i]
+		if eq := strings.IndexByte(part, '='); eq >= 0 {
+			rawKey := part[:eq]
+			decKey, err := url.QueryUnescape(rawKey)
+			if err != nil {
+				decKey = rawKey
+			}
+			if isSensitiveHeaderName(rawKey) || isSensitiveHeaderName(decKey) {
+				sb.WriteString(rawKey)
+				sb.WriteString("=[redacted]")
+				changed = true
+			} else {
+				sb.WriteString(part)
+			}
+		} else {
+			sb.WriteString(part)
+		}
+		if i < len(rawQuery) {
+			sb.WriteByte(rawQuery[i])
+			i++
+		}
+	}
+	return sb.String(), changed
 }
 
 func redactURLSecrets(rawURL string) string {
@@ -433,7 +558,34 @@ func redactURLSecrets(rawURL string) string {
 	}
 	u, err := url.Parse(rawURL)
 	if err != nil {
-		return rawURL
+		// Fail closed on unparseable URLs: scrub inline credentials and sensitive query params manually.
+		scrubbed := rawURL
+		if schemeIdx := strings.Index(scrubbed, "://"); schemeIdx >= 0 {
+			afterScheme := scrubbed[schemeIdx+3:]
+			slashIdx := strings.IndexAny(afterScheme, "/?#")
+			authority := afterScheme
+			rest := ""
+			if slashIdx >= 0 {
+				authority = afterScheme[:slashIdx]
+				rest = afterScheme[slashIdx:]
+			}
+			if atIdx := strings.LastIndexByte(authority, '@'); atIdx >= 0 {
+				scrubbed = scrubbed[:schemeIdx+3] + "redacted:redacted@" + authority[atIdx+1:] + rest
+			}
+		}
+		if qIdx := strings.IndexByte(scrubbed, '?'); qIdx >= 0 {
+			fragIdx := strings.IndexByte(scrubbed[qIdx+1:], '#')
+			queryPart := scrubbed[qIdx+1:]
+			fragPart := ""
+			if fragIdx >= 0 {
+				queryPart = scrubbed[qIdx+1 : qIdx+1+fragIdx]
+				fragPart = scrubbed[qIdx+1+fragIdx:]
+			}
+			if rq, changed := redactRawQueryString(queryPart); changed {
+				scrubbed = scrubbed[:qIdx+1] + rq + fragPart
+			}
+		}
+		return scrubbed
 	}
 	changed := false
 	if u.User != nil {
@@ -441,16 +593,8 @@ func redactURLSecrets(rawURL string) string {
 		changed = true
 	}
 	if u.RawQuery != "" {
-		q := u.Query()
-		qChanged := false
-		for k := range q {
-			if isSensitiveHeaderName(k) {
-				q.Set(k, "[redacted]")
-				qChanged = true
-			}
-		}
-		if qChanged {
-			u.RawQuery = q.Encode()
+		if rq, qChanged := redactRawQueryString(u.RawQuery); qChanged {
+			u.RawQuery = rq
 			changed = true
 		}
 	}
@@ -576,7 +720,7 @@ func redactSensitiveHeaderACLLine(trimmed string) (string, bool) {
 		return "", false
 	}
 	fetchLow := strings.ToLower(fields[2])
-	isHdr := strings.HasPrefix(fetchLow, "req.hdr(") || strings.HasPrefix(fetchLow, "hdr(")
+	isHdr := strings.HasPrefix(fetchLow, "req.hdr(") || strings.HasPrefix(fetchLow, "hdr(") || strings.HasPrefix(fetchLow, "req.fhdr(") || strings.HasPrefix(fetchLow, "fhdr(")
 	isURLP := strings.HasPrefix(fetchLow, "urlp(")
 	isCook := strings.HasPrefix(fetchLow, "req.cook(") || strings.HasPrefix(fetchLow, "cook(")
 	if !isHdr && !isURLP && !isCook {
@@ -662,7 +806,11 @@ func splitHAProxyTokens(s string) []string {
 	return tokens
 }
 
-func (s *Server) handleLanding(w http.ResponseWriter, _ *http.Request) {
+func (s *Server) handleLanding(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Path != "/" && r.URL.Path != "/dashboard/" {
+		http.NotFound(w, r)
+		return
+	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.WriteHeader(http.StatusOK)
 	_, _ = io.WriteString(w, landingHTML)

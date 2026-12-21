@@ -17,11 +17,112 @@ import {
 	auditWssConnection,
 	handleWssConnection,
 	isAllowedWssOrigin,
+	isUpgradeHandled,
 	markUpgradeHandled,
 	parseWssRequestUrl,
 	rejectUpgrade,
 	SSH_KEEPALIVE_CONFIG,
 } from "./utils";
+
+const resolveExpectedServerId = (
+	dep: Awaited<ReturnType<typeof findDeploymentByLogPath>>,
+): string | null | undefined => {
+	if (!dep) return undefined;
+	if (dep.buildServerId) return dep.buildServerId;
+	if (dep.application) {
+		return dep.application.buildServerId ?? dep.application.serverId ?? null;
+	}
+	if (dep.compose) {
+		return dep.compose.serverId ?? null;
+	}
+	if (dep.previewDeployment?.application) {
+		return (
+			dep.previewDeployment.application.buildServerId ??
+			dep.previewDeployment.application.serverId ??
+			null
+		);
+	}
+	if (dep.schedule) {
+		const sched = dep.schedule as {
+			serverId?: string | null;
+			application?: { serverId?: string | null } | null;
+			compose?: { serverId?: string | null } | null;
+		};
+		return (
+			sched.application?.serverId ??
+			sched.compose?.serverId ??
+			sched.serverId ??
+			null
+		);
+	}
+	if (dep.backup) {
+		const b = dep.backup as {
+			postgres?: { serverId?: string | null } | null;
+			mysql?: { serverId?: string | null } | null;
+			mariadb?: { serverId?: string | null } | null;
+			mongo?: { serverId?: string | null } | null;
+			libsql?: { serverId?: string | null } | null;
+			compose?: { serverId?: string | null } | null;
+		};
+		if (
+			b.postgres ||
+			b.mysql ||
+			b.mariadb ||
+			b.mongo ||
+			b.libsql ||
+			b.compose
+		) {
+			return (
+				b.postgres?.serverId ??
+				b.mysql?.serverId ??
+				b.mariadb?.serverId ??
+				b.mongo?.serverId ??
+				b.libsql?.serverId ??
+				b.compose?.serverId ??
+				null
+			);
+		}
+	}
+	if (dep.volumeBackup) {
+		const vb = dep.volumeBackup as {
+			application?: { serverId?: string | null } | null;
+			compose?: { serverId?: string | null } | null;
+			postgres?: { serverId?: string | null } | null;
+			mysql?: { serverId?: string | null } | null;
+			mariadb?: { serverId?: string | null } | null;
+			mongo?: { serverId?: string | null } | null;
+			redis?: { serverId?: string | null } | null;
+			libsql?: { serverId?: string | null } | null;
+		};
+		if (
+			vb.application ||
+			vb.compose ||
+			vb.postgres ||
+			vb.mysql ||
+			vb.mariadb ||
+			vb.mongo ||
+			vb.redis ||
+			vb.libsql
+		) {
+			return (
+				vb.application?.serverId ??
+				vb.compose?.serverId ??
+				vb.postgres?.serverId ??
+				vb.mysql?.serverId ??
+				vb.mariadb?.serverId ??
+				vb.mongo?.serverId ??
+				vb.redis?.serverId ??
+				vb.libsql?.serverId ??
+				null
+			);
+		}
+	}
+	// Server-setup deployments write their log file on the local Dokploy host.
+	if (dep.serverId) {
+		return null;
+	}
+	return undefined;
+};
 
 export const setupDeploymentLogsWebSocketServer = (
 	server: http.Server<typeof http.IncomingMessage, typeof http.ServerResponse>,
@@ -32,6 +133,9 @@ export const setupDeploymentLogsWebSocketServer = (
 	});
 
 	server.on("upgrade", (req, socket, head) => {
+		if (isUpgradeHandled(socket) || socket.destroyed) {
+			return;
+		}
 		const url = parseWssRequestUrl(req);
 		if (!url) {
 			rejectUpgrade(socket, 400, "Bad Request");
@@ -44,6 +148,9 @@ export const setupDeploymentLogsWebSocketServer = (
 		}
 		if (pathname === "/listen-deployment") {
 			markUpgradeHandled(socket);
+			if (socket.listenerCount("error") === 0) {
+				socket.on("error", () => {});
+			}
 			if (!isAllowedWssOrigin(req)) {
 				rejectUpgrade(socket, 403, "Forbidden");
 				return;
@@ -113,40 +220,29 @@ export const setupDeploymentLogsWebSocketServer = (
 			return;
 		}
 
-		// Pin remote SSH log streaming to the deployment's actual host server (preventing
-		// arbitrary cross-server file reads via a caller-supplied serverId).
-		if (serverId) {
-			const resolvedExpectedServerId =
-				deployment?.buildServerId ??
-				deployment?.application?.buildServerId ??
-				deployment?.application?.serverId ??
-				deployment?.compose?.serverId ??
-				deployment?.previewDeployment?.application?.buildServerId ??
-				deployment?.previewDeployment?.application?.serverId ??
-				deployment?.schedule?.serverId ??
-				undefined;
-			if (
-				resolvedExpectedServerId !== undefined &&
-				resolvedExpectedServerId !== serverId
-			) {
+		// Pin log streaming unconditionally to the deployment's actual host server (local vs remote)
+		// so a caller cannot swap serverId (or omit it for a remote deployment) to probe arbitrary logs.
+		const requestedServerId = serverId || null;
+		const resolvedExpectedServerId = resolveExpectedServerId(deployment);
+		if (resolvedExpectedServerId !== undefined) {
+			if (resolvedExpectedServerId !== requestedServerId) {
 				ws.close(4003, "Not authorized");
 				return;
 			}
-			// If deployment does not carry an explicit server binding (e.g. backup/volumeBackup),
-			// ensure the caller is explicitly authorized for the requested remote server.
-			if (
-				resolvedExpectedServerId === undefined &&
-				session.activeOrganizationId &&
-				typeof getAccessibleServerIds === "function"
-			) {
-				const accessible = await getAccessibleServerIds({
-					userId: user.id,
-					activeOrganizationId: session.activeOrganizationId,
-				});
-				if (!accessible.has(serverId)) {
-					ws.close(4003, "Not authorized");
-					return;
-				}
+		} else if (
+			requestedServerId &&
+			session.activeOrganizationId &&
+			typeof getAccessibleServerIds === "function"
+		) {
+			// If deployment does not carry an explicit server binding, ensure the caller
+			// is explicitly authorized for the requested remote server.
+			const accessible = await getAccessibleServerIds({
+				userId: user.id,
+				activeOrganizationId: session.activeOrganizationId,
+			});
+			if (!accessible.has(requestedServerId)) {
+				ws.close(4003, "Not authorized");
+				return;
 			}
 		}
 
@@ -161,10 +257,18 @@ export const setupDeploymentLogsWebSocketServer = (
 		};
 
 		let tailProcess: ReturnType<typeof spawn> | null = null;
+		let tailKillTimer: ReturnType<typeof setTimeout> | null = null;
 		let sshClient: Client | null = null;
 		let sshStream: ClientChannel | null = null;
 		let sshDestroyTimer: ReturnType<typeof setTimeout> | null = null;
 		let closed = false;
+
+		const clearTailKillTimer = () => {
+			if (tailKillTimer) {
+				clearTimeout(tailKillTimer);
+				tailKillTimer = null;
+			}
+		};
 
 		// `killed` is set once a signal is sent, not when the process exits.
 		const isTailRunning = () =>
@@ -174,15 +278,20 @@ export const setupDeploymentLogsWebSocketServer = (
 
 		const stopTailProcess = () => {
 			if (!isTailRunning()) {
+				clearTailKillTimer();
 				return;
 			}
 			tailProcess!.kill("SIGTERM");
 			// Force kill after a timeout if it doesn't terminate
-			setTimeout(() => {
-				if (isTailRunning()) {
-					tailProcess!.kill("SIGKILL");
-				}
-			}, 1000);
+			if (!tailKillTimer) {
+				tailKillTimer = setTimeout(() => {
+					tailKillTimer = null;
+					if (isTailRunning()) {
+						tailProcess!.kill("SIGKILL");
+					}
+				}, 1000);
+				tailKillTimer.unref?.();
+			}
 		};
 
 		const clearSshDestroyTimer = () => {
@@ -215,6 +324,7 @@ export const setupDeploymentLogsWebSocketServer = (
 							clientRef.destroy?.();
 						} catch {}
 					}, 1000);
+					sshDestroyTimer.unref?.();
 				}
 			}
 		};
@@ -282,14 +392,11 @@ export const setupDeploymentLogsWebSocketServer = (
 						});
 					})
 					.on("error", (err) => {
-						clearSshDestroyTimer();
 						if (ws.readyState === ws.OPEN) {
 							sendBounded(`SSH error: ${err.message}`);
 							ws.close();
 						}
-						if (sshClient) {
-							sshClient.end();
-						}
+						closeSshSession();
 					})
 					.connect({
 						...SSH_KEEPALIVE_CONFIG,
@@ -304,6 +411,7 @@ export const setupDeploymentLogsWebSocketServer = (
 					ws.close();
 					return;
 				}
+				ws.once("close", stopTailProcess);
 				tailProcess = spawn("tail", ["-n", "+1", "-f", logPath]);
 
 				const stdout = tailProcess.stdout;
@@ -322,16 +430,23 @@ export const setupDeploymentLogsWebSocketServer = (
 				}
 
 				tailProcess.on("close", () => {
-					ws.close();
-				});
-
-				tailProcess.on("error", () => {
+					clearTailKillTimer();
 					if (ws.readyState === ws.OPEN) {
 						ws.close();
 					}
 				});
 
-				ws.on("close", stopTailProcess);
+				tailProcess.on("error", () => {
+					clearTailKillTimer();
+					if (ws.readyState === ws.OPEN) {
+						ws.close();
+					}
+				});
+
+				if (ws.readyState !== ws.OPEN) {
+					stopTailProcess();
+					return;
+				}
 			}
 		} catch (error) {
 			// Clean up resources on error

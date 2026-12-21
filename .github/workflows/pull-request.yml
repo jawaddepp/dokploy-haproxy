@@ -7,6 +7,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: pr-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   pr-check:
     runs-on: ubuntu-latest
@@ -25,21 +29,27 @@ jobs:
           cache: "pnpm"
 
       - run: pnpm install --frozen-lockfile
-      - if: matrix.job != 'build'
-        run: pnpm server:build
       - run: pnpm ${{ matrix.job }}
       - if: matrix.job == 'test'
-        name: Smoke-test native Bun 1.5 APIs (password, entry-gate, PTY)
+        name: Smoke-test native Bun 1.5 APIs (password, HMAC parity, entry-gate, static, ssh2, PTY)
         run: |
-          docker run --rm -v "$PWD:/work" -w /work oven/bun:1.5.0-slim bun -e '
-            import { hashPassword, verifyPassword } from "./packages/server/src/lib/password.ts";
-            import { createEntryGate } from "./apps/dokploy/server/entry-gate.ts";
-            import { spawnPty } from "./apps/dokploy/server/wss/bun-pty.ts";
+          docker run --rm -v "$PWD:/work" -w /work/apps/dokploy oven/bun:1.5.0-slim bun -e '
+            import { createHmac } from "node:crypto";
+            import { Client } from "ssh2";
+            import { hashPassword, verifyPassword } from "../../packages/server/src/lib/password.ts";
+            import { createEntryGate } from "./server/entry-gate.ts";
+            import { createStaticHandler } from "./server/static.ts";
+            import { spawnPty } from "./server/wss/bun-pty.ts";
+            if (typeof Client !== "function" || typeof createStaticHandler !== "function") throw new Error("module import failed");
             const h = await hashPassword("SmokePass123!");
             if (!(await verifyPassword("SmokePass123!", h))) throw new Error("password verify failed");
             if (await verifyPassword("WrongPass!", h)) throw new Error("wrong password accepted");
+            const longPw = "é".repeat(45) + "tail-beyond-72-bytes";
+            const hl = await hashPassword(longPw);
+            if (!(await verifyPassword(longPw, hl))) throw new Error("long UTF-8 password verify failed");
             const g = createEntryGate({ entryPath: "smokeTestPath99", secret: "test-secret" });
-            if (!g.enabled || !g.cookieValue) throw new Error("entry-gate failed");
+            const expectedCookie = createHmac("sha256", "test-secret").update("dokploy-entry-gate:v1:smokeTestPath99").digest("base64url");
+            if (!g.enabled || g.cookieValue !== expectedCookie) throw new Error("entry-gate HMAC parity failed");
             const pty = spawnPty("/bin/sh", ["-c", "echo bun-pty-ok"]);
             let out = "";
             await new Promise<void>((res, rej) => {

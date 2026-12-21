@@ -195,14 +195,19 @@ func (w *Watcher) Watch(ctx context.Context, onChange func()) {
 	backoff := time.Second
 
 	needsResync := false
+	var lastLogAt time.Time
 	for {
 		if ctx.Err() != nil {
 			return
 		}
 		started := time.Now()
-		connected, _ := w.streamEvents(ctx, endpoint, onChange, needsResync)
+		connected, streamErr := w.streamEvents(ctx, endpoint, onChange, needsResync)
 		if ctx.Err() != nil {
 			return
+		}
+		if streamErr != nil && time.Since(lastLogAt) >= 30*time.Second {
+			log.Printf("[docker] event stream error (will retry): %v", streamErr)
+			lastLogAt = time.Now()
 		}
 		// Any failed connect or dropped stream requires an immediate resync on the next successful connection
 		// (including recovering from a Docker outage at controller startup).
@@ -271,9 +276,29 @@ func (w *Watcher) streamEvents(ctx context.Context, endpoint string, onChange fu
 				continue
 			}
 		}
+		// Skip network connect/disconnect/create/destroy events on unrelated networks (e.g. ephemeral build networks)
+		// while still reacting to any network attached to the proxy or configured as docker/swarm default network.
+		if evt.Type == "network" {
+			netName := strings.TrimSpace(evt.Actor.Attributes["name"])
+			if netName != "" && !w.isRelevantNetworkEvent(netName) {
+				continue
+			}
+		}
 		onChange()
 	}
 	return true, scanner.Err()
+}
+
+func (w *Watcher) isRelevantNetworkEvent(name string) bool {
+	if name == w.defaultNetwork || name == w.dockerNetwork || name == w.swarmNetwork {
+		return true
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if len(w.lastProxyNets) == 0 {
+		return true
+	}
+	return w.lastProxyNets[name]
 }
 
 // Discover fetches current Docker containers & Swarm services and converts their labels into DynamicConfig.
@@ -555,8 +580,8 @@ func swarmServiceHasAllowedNetwork(svc swarmService, preferredNet string, explic
 	for _, na := range svc.Spec.TaskTemplate.Networks {
 		addRef(na.Target)
 	}
-	if len(attached) == 0 {
-		// Fail closed if Swarm returned no network attachments at all.
+	if len(attached) == 0 || len(proxyNets) == 0 {
+		// Fail closed if Swarm returned no network attachments or proxy networks are unknown.
 		return false
 	}
 	for _, ref := range attached {
@@ -569,13 +594,13 @@ func swarmServiceHasAllowedNetwork(svc swarmService, preferredNet string, explic
 		}
 		if explicitNet {
 			if name == preferredNet || ref == preferredNet {
-				if len(proxyNets) == 0 || proxyNets[name] {
+				if proxyNets[name] {
 					return true
 				}
 			}
 			continue
 		}
-		if len(proxyNets) == 0 || proxyNets[name] {
+		if proxyNets[name] {
 			return true
 		}
 	}
@@ -671,14 +696,15 @@ func (w *Watcher) resolveNetworkName(labels map[string]string, labelKey, fallbac
 // 3. Otherwise prefers defaultNetwork (`dokploy-network`), and falls back ONLY to non-internal networks
 //    shared with the proxy container (preserving Dokploy `isolatedDeployment` networks while isolating internal-only containers).
 func pickContainerIP(c dockerContainer, preferredNetwork string, explicitNetwork bool, internalNets, proxyNets map[string]bool) string {
+	// Fail closed if proxy network membership is empty/unknown.
+	if len(proxyNets) == 0 {
+		return ""
+	}
 	isAllowedNet := func(name string) bool {
 		if isSystemNonRoutableNetwork(name) || internalNets[name] {
 			return false
 		}
-		if len(proxyNets) > 0 && !proxyNets[name] {
-			return false
-		}
-		return true
+		return proxyNets[name]
 	}
 
 	netAddr := func(name string) string {
@@ -757,9 +783,11 @@ func ParseLabels(resourceName, targetHost string, defaultPort int, labels map[st
 
 	// Normalize label keys (preserve original value casing)
 	svcPorts := make(map[string]int)
+	svcInvalidPorts := make(map[string]string)
 	svcSchemes := make(map[string]string)
 	svcPassHost := make(map[string]bool)
 	svcSetPassHost := make(map[string]bool)
+	tcpSvcInvalidPorts := make(map[string]string)
 	svcTune := &config.ServiceTune{}
 	routerTune := &config.RouterTune{}
 
@@ -869,6 +897,8 @@ func ParseLabels(resourceName, targetHost string, defaultPort int, labels map[st
 				case "loadbalancer.server.port":
 					if p, err := strconv.Atoi(val); err == nil && p > 0 && p <= 65535 {
 						svcPorts[name] = p
+					} else if val != "" {
+						svcInvalidPorts[name] = val
 					}
 				case "loadbalancer.server.scheme":
 					lowScheme := strings.ToLower(strings.TrimSpace(val))
@@ -881,6 +911,10 @@ func ParseLabels(resourceName, targetHost string, defaultPort int, labels map[st
 				case "loadbalancer.passhostheader":
 					svcPassHost[name] = strings.EqualFold(val, "true")
 					svcSetPassHost[name] = true
+				case "loadbalancer.sticky.cookie":
+					if strings.EqualFold(val, "true") {
+						ensureSticky(svc)
+					}
 				case "loadbalancer.sticky.cookie.name":
 					ensureSticky(svc).Cookie.Name = val
 				case "loadbalancer.sticky.cookie.secure":
@@ -899,6 +933,21 @@ func ParseLabels(resourceName, targetHost string, defaultPort int, labels map[st
 					ensureHC(svc).Method = val
 				case "loadbalancer.healthcheck.hostname":
 					ensureHC(svc).Hostname = val
+				case "loadbalancer.healthcheck.port":
+					if p, err := strconv.Atoi(val); err == nil && p > 0 && p <= 65535 {
+						ensureHC(svc).Port = p
+					}
+				default:
+					if strings.HasPrefix(rest, "loadbalancer.healthcheck.headers.") && len(parts) >= 8 {
+						hdrName := strings.Join(parts[7:], ".")
+						if hdrName != "" {
+							hc := ensureHC(svc)
+							if hc.Headers == nil {
+								hc.Headers = make(map[string]string)
+							}
+							hc.Headers[hdrName] = val
+						}
+					}
 				}
 			case "middlewares":
 				applyMiddlewareLabel(doc, name, parts[4:], val, provider)
@@ -937,6 +986,10 @@ func ParseLabels(resourceName, targetHost string, defaultPort int, labels map[st
 						r.TLS = &config.TCPRouterTLS{}
 					}
 					r.TLS.CertResolver = val
+				default:
+					if strings.HasPrefix(rest, "tls.domains[") {
+						applyTCPRouterTLSDomainLabel(r, rest, val)
+					}
 				}
 			case "services":
 				rest := strings.ToLower(strings.Join(parts[4:], "."))
@@ -953,6 +1006,8 @@ func ParseLabels(resourceName, targetHost string, defaultPort int, labels map[st
 						svc.LoadBalancer.Servers = []config.TCPServer{{
 							Address: net.JoinHostPort(targetHost, strconv.Itoa(p)),
 						}}
+					} else if val != "" {
+						tcpSvcInvalidPorts[name] = val
 					}
 				}
 			}
@@ -985,7 +1040,11 @@ func ParseLabels(resourceName, targetHost string, defaultPort int, labels map[st
 			svc.LoadBalancer = &config.HTTPLoadBalancer{}
 		}
 		port := defaultPort
-		if p, ok := svcPorts[svcName]; ok {
+		invalidPort := false
+		if badPort, bad := svcInvalidPorts[svcName]; bad {
+			log.Printf("[docker] ignoring invalid loadbalancer.server.port %q on %s/%s", badPort, resourceName, svcName)
+			invalidPort = true
+		} else if p, ok := svcPorts[svcName]; ok {
 			port = p
 		}
 		scheme := "http"
@@ -998,7 +1057,7 @@ func ParseLabels(resourceName, targetHost string, defaultPort int, labels map[st
 				scheme = s
 			}
 		}
-		if len(svc.LoadBalancer.Servers) == 0 && !invalidScheme {
+		if len(svc.LoadBalancer.Servers) == 0 && !invalidScheme && !invalidPort {
 			svc.LoadBalancer.Servers = []config.HTTPServer{{
 				URL: fmt.Sprintf("%s://%s", scheme, net.JoinHostPort(targetHost, strconv.Itoa(port))),
 			}}
@@ -1033,16 +1092,32 @@ func ParseLabels(resourceName, targetHost string, defaultPort int, labels map[st
 		}
 	}
 
-	// Link TCP routers without explicit service name to the container's single TCP service.
+	// Ensure default TCP service exists if TCP routers omit explicit service (parity with HTTP routers).
+	if len(doc.TCP.Services) == 0 && len(doc.TCP.Routers) > 0 {
+		doc.TCP.Services[defaultSvcName] = &config.TCPService{
+			Provider: provider,
+			LoadBalancer: &config.TCPLoadBalancer{
+				Servers: []config.TCPServer{{
+					Address: net.JoinHostPort(targetHost, strconv.Itoa(defaultPort)),
+				}},
+			},
+		}
+	}
+	for tcpSvcName, badPort := range tcpSvcInvalidPorts {
+		log.Printf("[docker] ignoring invalid tcp loadbalancer.server.port %q on %s/%s", badPort, resourceName, tcpSvcName)
+	}
+	// Link TCP routers without explicit service name to the container's single/default TCP service.
+	var singleTCPSvc string
 	if len(doc.TCP.Services) == 1 {
-		var singleTCPSvc string
 		for k := range doc.TCP.Services {
 			singleTCPSvc = k
 		}
-		for _, tr := range doc.TCP.Routers {
-			if tr.Service == "" {
-				tr.Service = singleTCPSvc
-			}
+	} else {
+		singleTCPSvc = defaultSvcName
+	}
+	for _, tr := range doc.TCP.Routers {
+		if tr.Service == "" {
+			tr.Service = singleTCPSvc
 		}
 	}
 
@@ -1079,6 +1154,31 @@ func applyRouterTLSDomainLabel(r *config.HTTPRouter, rest, val string) {
 	}
 	if r.TLS == nil {
 		r.TLS = &config.RouterTLS{}
+	}
+	for len(r.TLS.Domains) <= idx {
+		r.TLS.Domains = append(r.TLS.Domains, config.TLSDomain{})
+	}
+	field := strings.TrimPrefix(rest[end+1:], ".")
+	switch field {
+	case "main":
+		r.TLS.Domains[idx].Main = val
+	case "sans":
+		r.TLS.Domains[idx].SANs = splitCSV(val)
+	}
+}
+
+func applyTCPRouterTLSDomainLabel(r *config.TCPRouter, rest, val string) {
+	start := strings.IndexByte(rest, '[')
+	end := strings.IndexByte(rest, ']')
+	if start < 0 || end <= start {
+		return
+	}
+	idx, err := strconv.Atoi(rest[start+1 : end])
+	if err != nil || idx < 0 || idx > 32 {
+		return
+	}
+	if r.TLS == nil {
+		r.TLS = &config.TCPRouterTLS{}
 	}
 	for len(r.TLS.Domains) <= idx {
 		r.TLS.Domains = append(r.TLS.Domains, config.TLSDomain{})

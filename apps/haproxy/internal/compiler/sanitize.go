@@ -239,7 +239,8 @@ func EscapeLogFormatValue(s string) (string, error) {
 	return sb.String(), nil
 }
 
-// EscapeLogFormatToken escapes an unquoted HAProxy log-format token so literal strings cannot inject %[...] or $ENV.
+// EscapeLogFormatToken escapes an unquoted HAProxy log-format token so literal strings cannot inject %[...].
+// Note: HAProxy only expands $ENV inside double-quoted strings; in unquoted words `\$` would stay literal.
 func EscapeLogFormatToken(s string) (string, error) {
 	if HasControlChars(s) {
 		return "", fmt.Errorf("value contains forbidden control characters")
@@ -247,7 +248,7 @@ func EscapeLogFormatToken(s string) (string, error) {
 	var sb strings.Builder
 	for i := 0; i < len(s); i++ {
 		switch s[i] {
-		case ' ', '\t', '#', '\\', '"', '\'', '$':
+		case ' ', '\t', '#', '\\', '"', '\'':
 			sb.WriteByte('\\')
 			sb.WriteByte(s[i])
 		case '%':
@@ -384,6 +385,46 @@ func ParseDurationSeconds(d string) int {
 	}
 }
 
+// ParseDurationMillis returns the duration in milliseconds with exact sub-second resolution.
+func ParseDurationMillis(d string) int {
+	d = strings.TrimSpace(d)
+	if !validDurationRe.MatchString(d) {
+		return 0
+	}
+	switch {
+	case strings.HasSuffix(d, "us"):
+		n, err := strconv.Atoi(strings.TrimSuffix(d, "us"))
+		if err != nil || n <= 0 {
+			return 0
+		}
+		if n < 1000 {
+			return 1
+		}
+		return (n + 999) / 1000
+	case strings.HasSuffix(d, "ms"):
+		n, err := strconv.Atoi(strings.TrimSuffix(d, "ms"))
+		if err != nil || n <= 0 {
+			return 0
+		}
+		return n
+	case strings.HasSuffix(d, "s"):
+		n, _ := strconv.Atoi(strings.TrimSuffix(d, "s"))
+		return n * 1000
+	case strings.HasSuffix(d, "m"):
+		n, _ := strconv.Atoi(strings.TrimSuffix(d, "m"))
+		return n * 60 * 1000
+	case strings.HasSuffix(d, "h"):
+		n, _ := strconv.Atoi(strings.TrimSuffix(d, "h"))
+		return n * 3600 * 1000
+	case strings.HasSuffix(d, "d"):
+		n, _ := strconv.Atoi(strings.TrimSuffix(d, "d"))
+		return n * 86400 * 1000
+	default:
+		n, _ := strconv.Atoi(d)
+		return n * 1000
+	}
+}
+
 func ValidateSNIName(s string) bool {
 	s = strings.ToLower(strings.TrimSpace(s))
 	if len(s) == 0 || len(s) > 253 {
@@ -473,7 +514,40 @@ func ValidateHostname(host string) bool {
 	if strings.Contains(host, ":") {
 		return net.ParseIP(host) != nil
 	}
+	trimmed := strings.TrimSuffix(host, ".")
+	if trimmed == "" || strings.Contains(trimmed, "..") {
+		return false
+	}
+	for _, label := range strings.Split(trimmed, ".") {
+		if len(label) == 0 || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' {
+			return false
+		}
+	}
 	return true
+}
+
+// FormatSSLHost validates and formats a Headers.SSLHost authority value (host, host:port, [ipv6], [ipv6]:port, or bare IPv6).
+func FormatSSLHost(raw string) (string, bool) {
+	s := strings.TrimSpace(raw)
+	if s == "" || HasControlChars(s) || strings.ContainsAny(s, " \t/?#") {
+		return "", false
+	}
+	if ip := net.ParseIP(s); ip != nil && strings.Contains(s, ":") {
+		return "[" + s + "]", true
+	}
+	if h, p, err := net.SplitHostPort(s); err == nil {
+		if !ValidatePortString(p) || !ValidateHostname(h) {
+			return "", false
+		}
+		if ip := net.ParseIP(h); ip != nil && strings.Contains(h, ":") {
+			return "[" + h + "]:" + p, true
+		}
+		return h + ":" + p, true
+	}
+	if !ValidateHostname(s) {
+		return "", false
+	}
+	return s, true
 }
 
 func ValidatePortString(p string) bool {
@@ -771,8 +845,16 @@ func ConvertGoReplacementToHAProxy(repl string) string {
 	return sb.String()
 }
 
-// ConvertAndEscapeRegexReplacement translates Go $1/${1} groups to HAProxy \1 while escaping %, $, literal \, and token chars.
+// ConvertAndEscapeRegexReplacement translates Go $1/${1} groups to HAProxy \1 while escaping %, literal \, and token chars.
+// Note: Unquoted HAProxy tokens preserve literal `$` verbatim (escaping as `\$` would emit a literal backslash).
+// Literal backslashes are doubled twice (`\\\\`) so HAProxy's config parser emits `\\` and the regex expander emits `\`.
 func ConvertAndEscapeRegexReplacement(goRepl string) (string, error) {
+	return ConvertAndShiftRegexReplacement(goRepl, 0, `\0`)
+}
+
+// ConvertAndShiftRegexReplacement converts Go replacement syntax ($1, ${1}, $$) into unquoted HAProxy
+// replace-path/replace-header syntax, shifting positive capture group indices by groupShift and mapping $0/${0} to zeroRepl.
+func ConvertAndShiftRegexReplacement(goRepl string, groupShift int, zeroRepl string) (string, error) {
 	if HasControlChars(goRepl) {
 		return "", fmt.Errorf("replacement contains forbidden control characters")
 	}
@@ -783,14 +865,30 @@ func ConvertAndEscapeRegexReplacement(goRepl string) (string, error) {
 		if c == '$' {
 			if i+1 < n {
 				if goRepl[i+1] == '$' {
-					sb.WriteString(`\$`)
+					sb.WriteByte('$')
 					i++
 					continue
 				}
 				if goRepl[i+1] >= '0' && goRepl[i+1] <= '9' {
-					sb.WriteByte('\\')
-					sb.WriteByte(goRepl[i+1])
-					i++
+					j := i + 1
+					for j < n && goRepl[j] >= '0' && goRepl[j] <= '9' {
+						j++
+					}
+					grp, err := strconv.Atoi(goRepl[i+1 : j])
+					if err != nil {
+						return "", fmt.Errorf("invalid capture group reference %q", goRepl[i:j])
+					}
+					if grp == 0 {
+						sb.WriteString(zeroRepl)
+					} else {
+						shifted := grp + groupShift
+						if shifted > 9 {
+							return "", fmt.Errorf("capture group $%d (shifted \\%d) exceeds HAProxy limit of 9", grp, shifted)
+						}
+						sb.WriteByte('\\')
+						sb.WriteString(strconv.Itoa(shifted))
+					}
+					i = j - 1
 					continue
 				}
 				if goRepl[i+1] == '{' {
@@ -805,21 +903,35 @@ func ConvertAndEscapeRegexReplacement(goRepl string) (string, error) {
 							}
 						}
 						if allDigits {
-							sb.WriteByte('\\')
-							sb.WriteString(inner)
+							grp, err := strconv.Atoi(inner)
+							if err != nil {
+								return "", fmt.Errorf("invalid capture group reference ${%s}", inner)
+							}
+							if grp == 0 {
+								sb.WriteString(zeroRepl)
+							} else {
+								shifted := grp + groupShift
+								if shifted > 9 {
+									return "", fmt.Errorf("capture group ${%s} (shifted \\%d) exceeds HAProxy limit of 9", inner, shifted)
+								}
+								sb.WriteByte('\\')
+								sb.WriteString(strconv.Itoa(shifted))
+							}
 							i += end + 2
 							continue
 						}
 					}
 				}
 			}
-			sb.WriteString(`\$`)
+			sb.WriteByte('$')
 			continue
 		}
 		switch c {
 		case '%':
 			sb.WriteString("%%")
-		case ' ', '\t', '#', '\\', '"', '\'':
+		case '\\':
+			sb.WriteString(`\\\\`)
+		case ' ', '\t', '#', '"', '\'':
 			sb.WriteByte('\\')
 			sb.WriteByte(c)
 		default:

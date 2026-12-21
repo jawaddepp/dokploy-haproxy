@@ -253,29 +253,33 @@ export const HaproxyTuningModal = ({ children, serverId }: Props) => {
 			toast.success(
 				"HAProxy tuning saved. The controller will validate it before applying.",
 			);
-			await refetchTuning();
-			// Wait past the controller's 250ms debounce so live status (& config if open) reflect the reload.
-			await new Promise<void>((resolve) => {
-				clearSaveTimer();
-				saveResolveRef.current = resolve;
-				saveTimerRef.current = setTimeout(() => {
-					saveTimerRef.current = null;
-					saveResolveRef.current = null;
-					resolve();
-				}, 600);
-			});
-			if (
-				!mountedRef.current ||
-				!isOpenRef.current ||
-				currentKeyRef.current !== saveKey
-			) {
-				return;
+			try {
+				await refetchTuning();
+				// Wait past the controller's 250ms debounce so live status (& config if open) reflect the reload.
+				await new Promise<void>((resolve) => {
+					clearSaveTimer();
+					saveResolveRef.current = resolve;
+					saveTimerRef.current = setTimeout(() => {
+						saveTimerRef.current = null;
+						saveResolveRef.current = null;
+						resolve();
+					}, 600);
+				});
+				if (
+					!mountedRef.current ||
+					!isOpenRef.current ||
+					currentKeyRef.current !== saveKey
+				) {
+					return;
+				}
+				const tasks: Promise<unknown>[] = [refetchStatus()];
+				if (activeTabRef.current === "config") {
+					tasks.push(refetchConfig());
+				}
+				await Promise.allSettled(tasks);
+			} catch {
+				// Tuning was already persisted; ignore transient post-save refresh failures.
 			}
-			const tasks: Promise<unknown>[] = [refetchStatus()];
-			if (activeTabRef.current === "config") {
-				tasks.push(refetchConfig());
-			}
-			await Promise.all(tasks);
 		} catch (error) {
 			if (mountedRef.current) {
 				toast.error(

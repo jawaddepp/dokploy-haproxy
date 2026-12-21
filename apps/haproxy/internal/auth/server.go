@@ -31,10 +31,15 @@ import (
 )
 
 const (
-	InternalTokenHeader     = "X-Dokploy-Internal-Token"
-	maxUsersFileBytes       = 1024 * 1024
-	maxBasicAuthPasswordLen = 256
-	maxForwardAuthDenyBody  = 8192
+	InternalTokenHeader       = "X-Dokploy-Internal-Token"
+	maxUsersFileBytes         = 1024 * 1024
+	maxBasicAuthPasswordLen   = 256
+	maxForwardAuthDenyBody    = 8192
+	maxForwardAuthDenyHeaders = 16
+	maxForwardAuthDenyHdrSize = 4096
+	maxBcryptCostTrusted      = 14
+	maxBcryptCostUntrusted    = 12
+	usersFileStampCacheTTL    = time.Second
 )
 
 type forwardAuthCtxKey struct{}
@@ -44,6 +49,10 @@ var (
 	validHeaderFieldRe = regexp.MustCompile(`^[A-Za-z0-9\-_]{1,128}$`)
 	// Dummy hashes matching each supported htpasswd family to equalize timing against username enumeration.
 	dummyBcryptHash = []byte("$2a$10$7EqJtq98hPqEX7fNZaFWoOhi5E2I7sH9A8vQ5nZ9lF1K3jX6e9G2S")
+	dummyBcryptMu   sync.RWMutex
+	dummyBcryptByCost = map[int][]byte{
+		10: []byte("$2a$10$7EqJtq98hPqEX7fNZaFWoOhi5E2I7sH9A8vQ5nZ9lF1K3jX6e9G2S"),
+	}
 	dummyAPR1Salt   = "Dokploy1"
 	hopByHopHeaders = map[string]bool{
 		"connection":               true,
@@ -95,8 +104,14 @@ var (
 	}
 	blockedMetadataNets = func() []*net.IPNet {
 		cidrs := []string{
+			"0.0.0.0/8",          // "This" network (often reaches localhost on Linux)
+			"240.0.0.0/4",        // Reserved/Class E & broadcast
 			"fd00:ec2::254/128",  // AWS IPv6 IMDS
 			"100.100.100.200/32", // Alibaba Cloud IMDS
+			"64:ff9b::/96",       // NAT64 well-known prefix (RFC 6052)
+			"64:ff9b:1::/48",     // NAT64 local-use prefix (RFC 8215)
+			"::ffff:0:0:0/96",    // IPv4-translated prefix (RFC 2765)
+			"fec0::/10",          // Deprecated IPv6 site-local
 		}
 		out := make([]*net.IPNet, 0, len(cidrs))
 		for _, c := range cidrs {
@@ -106,9 +121,21 @@ var (
 		}
 		return out
 	}()
-	cgnatNet = func() *net.IPNet {
-		_, n, _ := net.ParseCIDR("100.64.0.0/10")
-		return n
+	blockedPrivateExtraNets = func() []*net.IPNet {
+		cidrs := []string{
+			"100.64.0.0/10", // CGNAT (RFC 6598)
+			"192.0.0.0/24",  // IETF protocol assignments (RFC 6890)
+			"198.18.0.0/15", // Benchmarking (RFC 2544)
+			"100::/64",      // Discard-only IPv6 (RFC 6666)
+			"2002::/16",     // 6to4 relay prefix (RFC 3056)
+		}
+		out := make([]*net.IPNet, 0, len(cidrs))
+		for _, c := range cidrs {
+			if _, n, err := net.ParseCIDR(c); err == nil {
+				out = append(out, n)
+			}
+		}
+		return out
 	}()
 )
 
@@ -126,6 +153,11 @@ type cachedUsersFile struct {
 	lines       []string
 }
 
+type cachedUsersStamp struct {
+	stamp     string
+	expiresAt time.Time
+}
+
 type Server struct {
 	mu                      sync.RWMutex
 	acmeMu                  sync.RWMutex
@@ -134,6 +166,7 @@ type Server struct {
 	AllowedUsersDir         string
 	AllowLoopbackForTesting bool
 	basicAuths              map[string]*config.BasicAuthMW
+	basicAuthProviders      map[string]string
 	basicAuthsDigest        string
 	forwardAuths            map[string]*config.ForwardAuthMW
 	forwardAuthProviders    map[string]string
@@ -142,12 +175,13 @@ type Server struct {
 	errorsMWs               map[string]*config.ErrorsMW
 	acmeTokens              map[string]string
 	// Short-lived cache of verified (mwName + authHeaderHash) -> username to avoid bcrypt CPU DoS.
-	cache              map[string]cacheEntry
-	usersFileCache     map[string]cachedUsersFile
-	bcryptSem          chan struct{}
-	httpClient         *http.Client
-	insecureHTTPClient *http.Client
-	srv                *http.Server
+	cache               map[string]cacheEntry
+	usersFileCache      map[string]cachedUsersFile
+	usersFileStampCache map[string]cachedUsersStamp
+	bcryptSem           chan struct{}
+	httpClient          *http.Client
+	insecureHTTPClient  *http.Client
+	srv                 *http.Server
 }
 
 type cacheEntry struct {
@@ -178,15 +212,17 @@ func NewServerWithToken(addr, internalToken string) *Server {
 		internalToken:        internalToken,
 		AllowedUsersDir:      "/etc/dokploy/traefik/dynamic",
 		basicAuths:           make(map[string]*config.BasicAuthMW),
+		basicAuthProviders:   make(map[string]string),
 		forwardAuths:         make(map[string]*config.ForwardAuthMW),
 		forwardAuthProviders: make(map[string]string),
 		fwdRegexes:           make(map[string]*regexp.Regexp),
-		fwdRegexErrs:    make(map[string]error),
-		errorsMWs:       make(map[string]*config.ErrorsMW),
-		acmeTokens:      make(map[string]string),
-		cache:           make(map[string]cacheEntry),
-		usersFileCache:  make(map[string]cachedUsersFile),
-		bcryptSem:       make(chan struct{}, semSize),
+		fwdRegexErrs:         make(map[string]error),
+		errorsMWs:            make(map[string]*config.ErrorsMW),
+		acmeTokens:           make(map[string]string),
+		cache:                make(map[string]cacheEntry),
+		usersFileCache:       make(map[string]cachedUsersFile),
+		usersFileStampCache:  make(map[string]cachedUsersStamp),
+		bcryptSem:            make(chan struct{}, semSize),
 	}
 
 	safeDial := s.safeForwardAuthDialContext
@@ -284,8 +320,13 @@ func isBlockedForwardAuthIPForProvider(ip net.IP, allowLoopback, blockPrivate bo
 		return true
 	}
 	if blockPrivate && !allowLoopback {
-		if ip.IsPrivate() || (cgnatNet != nil && cgnatNet.Contains(ip)) {
+		if ip.IsPrivate() {
 			return true
+		}
+		for _, pnet := range blockedPrivateExtraNets {
+			if pnet.Contains(ip) {
+				return true
+			}
 		}
 	}
 	return false
@@ -293,6 +334,7 @@ func isBlockedForwardAuthIPForProvider(ip net.IP, allowLoopback, blockPrivate bo
 
 func (s *Server) UpdateMiddlewares(dyn *config.DynamicConfig) {
 	basic := make(map[string]*config.BasicAuthMW)
+	basicProv := make(map[string]string)
 	fwd := make(map[string]*config.ForwardAuthMW)
 	fwdProv := make(map[string]string)
 	fwdRx := make(map[string]*regexp.Regexp)
@@ -306,6 +348,7 @@ func (s *Server) UpdateMiddlewares(dyn *config.DynamicConfig) {
 			}
 			if mw.BasicAuth != nil {
 				basic[name] = mw.BasicAuth
+				basicProv[name] = mw.Provider
 			}
 			if mw.ForwardAuth != nil {
 				fwd[name] = mw.ForwardAuth
@@ -330,6 +373,7 @@ func (s *Server) UpdateMiddlewares(dyn *config.DynamicConfig) {
 
 	s.mu.Lock()
 	s.basicAuths = basic
+	s.basicAuthProviders = basicProv
 	s.forwardAuths = fwd
 	s.forwardAuthProviders = fwdProv
 	s.fwdRegexes = fwdRx
@@ -338,6 +382,7 @@ func (s *Server) UpdateMiddlewares(dyn *config.DynamicConfig) {
 	// Preserve BasicAuth cache across unrelated container/route reconciles; clear only when credentials actually change.
 	if digest != s.basicAuthsDigest {
 		s.cache = make(map[string]cacheEntry)
+		s.usersFileStampCache = make(map[string]cachedUsersStamp)
 		s.basicAuthsDigest = digest
 	}
 	// Prune cached usersFiles no longer referenced by any active middleware.
@@ -466,11 +511,16 @@ func (s *Server) handleBasicAuth(w http.ResponseWriter, r *http.Request) {
 	mwName := r.URL.Query().Get("mw")
 	s.mu.RLock()
 	mw := s.basicAuths[mwName]
+	mwProv := s.basicAuthProviders[mwName]
 	s.mu.RUnlock()
 
 	if mw == nil {
 		w.WriteHeader(http.StatusUnauthorized)
 		return
+	}
+	maxCost := maxBcryptCostTrusted
+	if mwProv == "docker" || mwProv == "swarm" {
+		maxCost = maxBcryptCostUntrusted
 	}
 
 	realm := sanitizeRealm(mw.Realm)
@@ -505,6 +555,7 @@ func (s *Server) handleBasicAuth(w http.ResponseWriter, r *http.Request) {
 	matched := false
 	userFound := false
 	hasBcrypt := false
+	bcryptDummyCost := bcrypt.DefaultCost
 	hasAPR1 := false
 	for _, entry := range entries {
 		idx := strings.IndexByte(entry, ':')
@@ -515,6 +566,9 @@ func (s *Server) handleBasicAuth(w http.ResponseWriter, r *http.Request) {
 		hash := strings.ReplaceAll(strings.TrimSpace(entry[idx+1:]), "$$", "$")
 		if strings.HasPrefix(hash, "$2a$") || strings.HasPrefix(hash, "$2b$") || strings.HasPrefix(hash, "$2y$") {
 			hasBcrypt = true
+			if c, cErr := bcrypt.Cost([]byte(hash)); cErr == nil && c >= bcrypt.MinCost && c <= maxCost {
+				bcryptDummyCost = c
+			}
 		} else if strings.HasPrefix(hash, "$apr1$") {
 			hasAPR1 = true
 		}
@@ -522,20 +576,20 @@ func (s *Server) handleBasicAuth(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		userFound = true
-		if verifyPasswordHash(hash, password) {
+		if verifyPasswordHashWithMaxCost(hash, password, maxCost) {
 			matched = true
 			break
 		}
 	}
 	if !userFound {
-		// Equalize response timing against username enumeration matching the configured hash family.
+		// Equalize response timing against username enumeration matching the configured hash family and bcrypt cost.
 		switch {
 		case hasBcrypt || (!hasAPR1 && len(entries) == 0):
 			pwBytes := []byte(password)
 			if len(pwBytes) > 72 {
 				pwBytes = pwBytes[:72]
 			}
-			_ = bcrypt.CompareHashAndPassword(dummyBcryptHash, pwBytes)
+			_ = bcrypt.CompareHashAndPassword(getDummyBcryptHash(bcryptDummyCost), pwBytes)
 		case hasAPR1:
 			_ = computeAPR1MD5(password, dummyAPR1Salt)
 		default:
@@ -574,8 +628,13 @@ func (s *Server) usersFileStamp(rawPath string) string {
 	if rawPath == "" {
 		return ""
 	}
+	now := time.Now()
 	s.mu.RLock()
 	baseDir := s.AllowedUsersDir
+	if cached, ok := s.usersFileStampCache[rawPath]; ok && now.Before(cached.expiresAt) {
+		s.mu.RUnlock()
+		return cached.stamp
+	}
 	s.mu.RUnlock()
 	if baseDir == "" {
 		return ""
@@ -592,11 +651,18 @@ func (s *Server) usersFileStamp(rawPath string) string {
 	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(os.PathSeparator)) {
 		return ""
 	}
-	fi, err := os.Stat(resolvedPath)
+	fi, err := os.Lstat(resolvedPath)
 	if err != nil || !fi.Mode().IsRegular() {
 		return ""
 	}
-	return fmt.Sprintf("%s:%d:%d", resolvedPath, fi.Size(), fi.ModTime().UnixNano())
+	stamp := fmt.Sprintf("%s:%d:%d", resolvedPath, fi.Size(), fi.ModTime().UnixNano())
+	s.mu.Lock()
+	if len(s.usersFileStampCache) >= 64 {
+		s.usersFileStampCache = make(map[string]cachedUsersStamp)
+	}
+	s.usersFileStampCache[rawPath] = cachedUsersStamp{stamp: stamp, expiresAt: now.Add(usersFileStampCacheTTL)}
+	s.mu.Unlock()
+	return stamp
 }
 
 func sanitizeRealm(realm string) string {
@@ -647,15 +713,15 @@ func (s *Server) readJailedUsersFile(rawPath string) []string {
 	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(os.PathSeparator)) {
 		return nil
 	}
-	fi, err := os.Stat(resolvedPath)
-	if err != nil || !fi.Mode().IsRegular() || fi.Size() > maxUsersFileBytes {
+	lfi, err := os.Lstat(resolvedPath)
+	if err != nil || !lfi.Mode().IsRegular() || lfi.Size() > maxUsersFileBytes {
 		return nil
 	}
 
 	s.mu.RLock()
 	cached, hit := s.usersFileCache[resolvedPath]
 	s.mu.RUnlock()
-	if hit && cached.size == fi.Size() && cached.modTimeNano == fi.ModTime().UnixNano() {
+	if hit && cached.size == lfi.Size() && cached.modTimeNano == lfi.ModTime().UnixNano() {
 		return cached.lines
 	}
 
@@ -665,6 +731,11 @@ func (s *Server) readJailedUsersFile(rawPath string) []string {
 	}
 	defer f.Close()
 
+	fi, err := f.Stat()
+	if err != nil || !fi.Mode().IsRegular() || !os.SameFile(lfi, fi) || fi.Size() > maxUsersFileBytes {
+		return nil
+	}
+
 	var lines []string
 	sc := bufio.NewScanner(io.LimitReader(f, maxUsersFileBytes))
 	for sc.Scan() {
@@ -672,6 +743,9 @@ func (s *Server) readJailedUsersFile(rawPath string) []string {
 		if line != "" && !strings.HasPrefix(line, "#") {
 			lines = append(lines, line)
 		}
+	}
+	if sc.Err() != nil {
+		return nil
 	}
 
 	s.mu.Lock()
@@ -690,12 +764,40 @@ func (s *Server) readJailedUsersFile(rawPath string) []string {
 	return lines
 }
 
+func getDummyBcryptHash(cost int) []byte {
+	if cost < bcrypt.MinCost || cost > maxBcryptCostTrusted {
+		cost = bcrypt.DefaultCost
+	}
+	dummyBcryptMu.RLock()
+	h, ok := dummyBcryptByCost[cost]
+	dummyBcryptMu.RUnlock()
+	if ok {
+		return h
+	}
+	generated, err := bcrypt.GenerateFromPassword([]byte("dokploy-dummy-timing-equalizer"), cost)
+	if err != nil {
+		return dummyBcryptHash
+	}
+	dummyBcryptMu.Lock()
+	dummyBcryptByCost[cost] = generated
+	dummyBcryptMu.Unlock()
+	return generated
+}
+
 func verifyPasswordHash(hash, password string) bool {
+	return verifyPasswordHashWithMaxCost(hash, password, maxBcryptCostTrusted)
+}
+
+func verifyPasswordHashWithMaxCost(hash, password string, maxCost int) bool {
 	hash = strings.TrimSpace(hash)
 	// Traefik YAML sometimes escapes $ as $$ in docker-compose labels
 	hash = strings.ReplaceAll(hash, "$$", "$")
 	switch {
 	case strings.HasPrefix(hash, "$2a$"), strings.HasPrefix(hash, "$2b$"), strings.HasPrefix(hash, "$2y$"):
+		cost, err := bcrypt.Cost([]byte(hash))
+		if err != nil || cost < bcrypt.MinCost || cost > maxCost {
+			return false
+		}
 		return bcrypt.CompareHashAndPassword([]byte(hash), []byte(password)) == nil
 	case strings.HasPrefix(hash, "$apr1$"):
 		return verifyAPR1MD5(hash, password)
@@ -862,10 +964,18 @@ func (s *Server) handleForwardAuth(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// Honor trustForwardHeader: when false, overwrite X-Forwarded-* with authoritative peer/listener values.
+	// Honor trustForwardHeader: when false, strip client-spoofable forwarding headers
+	// and overwrite X-Forwarded-* / X-Real-IP with authoritative peer/listener values.
 	if !mw.TrustForwardHeader {
+		req.Header.Del("Forwarded")
+		req.Header.Del("X-Forwarded-Port")
+		req.Header.Del("X-Forwarded-Prefix")
 		if v := r.Header.Get("X-Dokploy-Client-IP"); v != "" {
 			req.Header.Set("X-Forwarded-For", v)
+			req.Header.Set("X-Real-IP", v)
+		} else {
+			req.Header.Del("X-Forwarded-For")
+			req.Header.Del("X-Real-IP")
 		}
 		if v := r.Header.Get("X-Dokploy-Scheme"); v != "" {
 			req.Header.Set("X-Forwarded-Proto", v)
@@ -926,9 +1036,10 @@ func (s *Server) handleForwardAuth(w http.ResponseWriter, r *http.Request) {
 
 		// Copy ALL verified authResponseHeaders values back to HAProxy Lua with X-Copy-Back- prefix.
 		copied := make(map[string]bool)
-		for _, hdr := range mw.AuthResponseHeaders {
-			lh := strings.ToLower(strings.TrimSpace(hdr))
-			if lh == "" || copied[lh] || isFramingHeaderName(lh) {
+		for _, rawHdr := range mw.AuthResponseHeaders {
+			hdr := strings.TrimSpace(rawHdr)
+			lh := strings.ToLower(hdr)
+			if hdr == "" || copied[lh] || isFramingHeaderName(lh) || !validHeaderFieldRe.MatchString(hdr) {
 				continue
 			}
 			if vals := resp.Header.Values(hdr); len(vals) > 0 {
@@ -941,7 +1052,7 @@ func (s *Server) handleForwardAuth(w http.ResponseWriter, r *http.Request) {
 		if respRegex != nil {
 			for k, vals := range resp.Header {
 				lk := strings.ToLower(k)
-				if !copied[lk] && !isProtectedHeaderName(lk) && respRegex.MatchString(k) && len(vals) > 0 {
+				if !copied[lk] && !isProtectedHeaderName(lk) && validHeaderFieldRe.MatchString(k) && respRegex.MatchString(k) && len(vals) > 0 {
 					copied[lk] = true
 					for _, v := range vals {
 						w.Header().Add("X-Copy-Back-"+k, v)
@@ -958,7 +1069,7 @@ func (s *Server) handleForwardAuth(w http.ResponseWriter, r *http.Request) {
 		rewriteCode := http.StatusFound
 		shouldRedirect := true
 		if len(errMW.StatusRewrites) > 0 {
-			if c, ok := errMW.StatusRewrites[strconv.Itoa(resp.StatusCode)]; ok && c > 0 {
+			if c, ok := errMW.StatusRewrites[strconv.Itoa(resp.StatusCode)]; ok && c >= 100 && c <= 599 {
 				rewriteCode = c
 			} else {
 				// Preserve unmapped denial statuses (e.g. 403 Forbidden when only 401 is rewritten to 302).
@@ -977,17 +1088,36 @@ func (s *Server) handleForwardAuth(w http.ResponseWriter, r *http.Request) {
 			targetQuery := strings.ReplaceAll(errMW.Query, "{url}", url.QueryEscape(origURL))
 			targetQuery = strings.ReplaceAll(targetQuery, "{status}", strconv.Itoa(resp.StatusCode))
 
-			loc := fmt.Sprintf("%s://%s%s", targetURL.Scheme, targetURL.Host, targetQuery)
-			w.Header().Set("Location", loc)
+			if rewriteCode >= 300 && rewriteCode <= 308 {
+				var loc string
+				if strings.HasPrefix(targetQuery, "/") && !strings.HasPrefix(targetQuery, "//") && origHost != "" {
+					// Relative redirect path targets the public host rather than an internal Docker service hostname.
+					loc = fmt.Sprintf("%s://%s%s", origProto, origHost, targetQuery)
+				} else if strings.HasPrefix(targetQuery, "http://") || strings.HasPrefix(targetQuery, "https://") {
+					loc = targetQuery
+				} else {
+					loc = fmt.Sprintf("%s://%s%s", targetURL.Scheme, targetURL.Host, targetQuery)
+				}
+				w.Header().Set("Location", loc)
+			}
 			w.WriteHeader(rewriteCode)
 			return
 		}
 	}
 
-	// Pass through auth service denial response
+	// Pass through auth service denial response with strict header count and byte caps
+	// so large Set-Cookie/Location responses stay safely inside HAProxy's reply buffer.
+	hdrCount := 0
+	hdrBytes := 0
 	for _, h := range []string{"Content-Type", "Location", "Set-Cookie", "WWW-Authenticate"} {
 		for _, v := range resp.Header.Values(h) {
+			entryLen := len(h) + len(v) + 4
+			if hdrCount >= maxForwardAuthDenyHeaders || hdrBytes+entryLen > maxForwardAuthDenyHdrSize {
+				break
+			}
 			w.Header().Add(h, v)
+			hdrCount++
+			hdrBytes += entryLen
 		}
 	}
 	w.WriteHeader(resp.StatusCode)

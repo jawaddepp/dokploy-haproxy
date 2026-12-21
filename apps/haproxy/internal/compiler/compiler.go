@@ -310,9 +310,17 @@ func Compile(static *config.StaticConfig, dynamic *config.DynamicConfig, tuning 
 	var backendBlocks strings.Builder
 	compiledBackends := make(map[string]bool)
 
-	// Collect trusted @file Dokploy panel hosts globally across ALL entrypoints regardless of
-	// StealthEntryPath so untrusted docker/swarm routers can never hijack panel hosts on :80 or :443.
+	// Collect trusted @file Dokploy panel hosts and all other @file HTTP hosts globally across ALL
+	// entrypoints so untrusted docker/swarm routers can never hijack panel or @file-managed apps.
 	reservedPanelHosts := collectReservedPanelHosts(dynamic)
+	reservedFileHosts := collectReservedFileHosts(dynamic, reservedPanelHosts)
+	reservedAllFileHosts := make(map[string]bool, len(reservedPanelHosts)+len(reservedFileHosts))
+	for h := range reservedPanelHosts {
+		reservedAllFileHosts[h] = true
+	}
+	for h := range reservedFileHosts {
+		reservedAllFileHosts[h] = true
+	}
 
 	// ── Emit Frontends per EntryPoint ─────────────────────────────────
 	http3Enabled := tuning.HTTP3Enabled()
@@ -374,6 +382,7 @@ func Compile(static *config.StaticConfig, dynamic *config.DynamicConfig, tuning 
 		}
 
 		hasQUIC := false
+		altSvcPort := 0
 		// Suppress direct UDP QUIC whenever external TCP PROXY protocol is enabled (TrustedIPs or Insecure),
 		// because UDP QUIC does not carry PROXY headers. Internal SNI multiplexing keeps QUIC enabled.
 		allowQUIC := http3Enabled && ep.HTTP3 != nil && !extProxyEnabled
@@ -386,6 +395,7 @@ func Compile(static *config.StaticConfig, dynamic *config.DynamicConfig, tuning 
 				if advPort <= 0 {
 					advPort = portNum
 				}
+				altSvcPort = advPort
 				quicAddr := strings.Replace(bindAddr, "*:", "quic4@*:", 1)
 				if strings.HasPrefix(bindAddr, "[") {
 					quicAddr = "quic6@" + bindAddr
@@ -393,7 +403,6 @@ func Compile(static *config.StaticConfig, dynamic *config.DynamicConfig, tuning 
 					quicAddr = "quic4@" + quicAddr
 				}
 				fmt.Fprintf(&sb, "    bind %s ssl crt-list %s%s alpn h3 quic-cc-algo bbr http-hardening dokploy\n", quicAddr, opts.CrtListPath, strictSNIOpt)
-				fmt.Fprintf(&sb, "    http-response set-header alt-svc 'h3=\":%d\"; ma=2592000'\n", advPort)
 			}
 		} else {
 			fmt.Fprintf(&sb, "    bind %s%s%s http-hardening dokploy\n", httpBindAddr, tfoOpt, proxyOpt)
@@ -448,6 +457,8 @@ func Compile(static *config.StaticConfig, dynamic *config.DynamicConfig, tuning 
 				// Strip untrusted client forwarding headers; preserve upstream headers from trusted proxies.
 				sb.WriteString("    http-request del-header X-Forwarded-For if !trusted_fwd_proxy\n")
 				sb.WriteString("    http-request del-header Forwarded if !trusted_fwd_proxy\n")
+				sb.WriteString("    http-request del-header X-Forwarded-Prefix if !trusted_fwd_proxy\n")
+				sb.WriteString("    http-request del-header X-Replaced-Path if !trusted_fwd_proxy\n")
 				sb.WriteString("    http-request set-header X-Real-IP %[src] if !trusted_fwd_proxy\n")
 				sb.WriteString("    http-request set-header X-Real-IP %[src] if trusted_fwd_proxy !{ req.hdr(X-Real-IP) -m found }\n")
 				fmt.Fprintf(&sb, "    http-request set-header X-Forwarded-Proto %s if !trusted_fwd_proxy\n", protoVal)
@@ -460,6 +471,8 @@ func Compile(static *config.StaticConfig, dynamic *config.DynamicConfig, tuning 
 			} else {
 				// Invalid TrustedIPs fail closed to strict anti-spoofing mode.
 				sb.WriteString("    http-request del-header Forwarded\n")
+				sb.WriteString("    http-request del-header X-Forwarded-Prefix\n")
+				sb.WriteString("    http-request del-header X-Replaced-Path\n")
 				sb.WriteString("    http-request set-header X-Forwarded-For %[src]\n")
 				sb.WriteString("    http-request set-header X-Real-IP %[src]\n")
 				fmt.Fprintf(&sb, "    http-request set-header X-Forwarded-Proto %s\n", protoVal)
@@ -470,19 +483,13 @@ func Compile(static *config.StaticConfig, dynamic *config.DynamicConfig, tuning 
 			// Default secure fast path: set-header atomically strips all client-supplied occurrences
 			// before writing authoritative peer/listener values in a single C pass.
 			sb.WriteString("    http-request del-header Forwarded\n")
+			sb.WriteString("    http-request del-header X-Forwarded-Prefix\n")
+			sb.WriteString("    http-request del-header X-Replaced-Path\n")
 			sb.WriteString("    http-request set-header X-Forwarded-For %[src]\n")
 			sb.WriteString("    http-request set-header X-Real-IP %[src]\n")
 			fmt.Fprintf(&sb, "    http-request set-header X-Forwarded-Proto %s\n", protoVal)
 			sb.WriteString("    http-request set-header X-Forwarded-Host %[req.hdr(Host)]\n")
 			fmt.Fprintf(&sb, "    http-request set-header X-Forwarded-Port %s\n", portStr)
-		}
-
-		if tuning.SecurityHeadersEnabled() {
-			sb.WriteString("    http-response set-header X-Content-Type-Options nosniff unless { res.hdr(X-Content-Type-Options) -m found }\n")
-			sb.WriteString("    http-response set-header Referrer-Policy strict-origin-when-cross-origin unless { res.hdr(Referrer-Policy) -m found }\n")
-		}
-		if hsts := tuning.EffectiveHSTSMaxAge(); isHTTPS && hsts > 0 {
-			fmt.Fprintf(&sb, "    http-response set-header Strict-Transport-Security \"max-age=%d; includeSubDomains\" unless { res.hdr(Strict-Transport-Security) -m found }\n", hsts)
 		}
 
 		var acmeRule string
@@ -516,7 +523,7 @@ func Compile(static *config.StaticConfig, dynamic *config.DynamicConfig, tuning 
 					if red.Permanent != nil && !*red.Permanent {
 						code = 302
 					}
-					cond := "!{ ssl_fc } !is_acme_path"
+					cond := "!{ ssl_fc } !{ req.hdr(X-Forwarded-Proto) -i https } !is_acme_path"
 					emitRedirect := true
 					if opts.StealthDropUnmatched {
 						redirectHosts := collectNonPanelConfiguredHosts(static, dynamic)
@@ -525,9 +532,9 @@ func Compile(static *config.StaticConfig, dynamic *config.DynamicConfig, tuning 
 						} else {
 							writeChunkedHostACL(&sb, "is_ep_redirect_host", redirectHosts, 32)
 							if hasAcmeBackend {
-								cond = "!{ ssl_fc } !is_acme_path is_ep_redirect_host"
+								cond = "!{ ssl_fc } !{ req.hdr(X-Forwarded-Proto) -i https } !is_acme_path is_ep_redirect_host"
 							} else {
-								cond = "!{ ssl_fc } is_ep_redirect_host"
+								cond = "!{ ssl_fc } !{ req.hdr(X-Forwarded-Proto) -i https } is_ep_redirect_host"
 							}
 						}
 					}
@@ -552,8 +559,11 @@ func Compile(static *config.StaticConfig, dynamic *config.DynamicConfig, tuning 
 
 		plan := newRoutePlan()
 
-		// Always sort trusted @file panel routers ahead of untrusted docker/swarm routers so
-		// catch-all PathPrefix("/") from a container can never shadow the Dokploy panel.
+		// Always sort routers in 3 strict trust tiers:
+		// 0: trusted @file Dokploy panel routers
+		// 1: other trusted @file routers
+		// 2: untrusted docker/swarm routers
+		// This ensures no container label can ever shadow the Dokploy panel or any @file-managed app.
 		panelRouters := make(map[string]bool)
 		for _, sr := range epHTTP {
 			if sr.router.Provider != "" && sr.router.Provider != "file" {
@@ -567,13 +577,21 @@ func Compile(static *config.StaticConfig, dynamic *config.DynamicConfig, tuning 
 				panelRouters[sr.name] = true
 			}
 		}
-		if len(panelRouters) > 0 {
-			sort.SliceStable(epHTTP, func(i, j int) bool {
-				return panelRouters[epHTTP[i].name] && !panelRouters[epHTTP[j].name]
-			})
+		routerTrustTier := func(sr sortedRouter) int {
+			if panelRouters[sr.name] {
+				return 0
+			}
+			if sr.router.Provider == "" || sr.router.Provider == "file" {
+				return 1
+			}
+			return 2
 		}
+		sort.SliceStable(epHTTP, func(i, j int) bool {
+			return routerTrustTier(epHTTP[i]) < routerTrustTier(epHTTP[j])
+		})
 
 		usedReservedPanelGuard := false
+		usedReservedFileGuard := false
 		for idx, sr := range epHTTP {
 			// A router with explicit TLS config must never be served in plaintext on a non-TLS entrypoint.
 			if !isHTTPS && sr.router.TLS != nil {
@@ -597,8 +615,8 @@ func Compile(static *config.StaticConfig, dynamic *config.DynamicConfig, tuning 
 			var conds []string
 			var aclLines []string
 			if len(routes) > 0 {
-				if isUntrustedProvider && routesClaimReservedHost(routes, reservedPanelHosts) {
-					res.Warnings = append(res.Warnings, fmt.Sprintf("router %s (%s) skipped: cannot claim reserved Dokploy panel host", sr.name, sr.router.Provider))
+				if isUntrustedProvider && routesClaimReservedHost(routes, reservedAllFileHosts) {
+					res.Warnings = append(res.Warnings, fmt.Sprintf("router %s (%s) skipped: cannot claim reserved panel or @file host", sr.name, sr.router.Provider))
 					continue
 				}
 			} else {
@@ -607,21 +625,28 @@ func Compile(static *config.StaticConfig, dynamic *config.DynamicConfig, tuning 
 					res.Warnings = append(res.Warnings, fmt.Sprintf("router %s DNF error: %v", sr.name, err))
 					continue
 				}
-				if isUntrustedProvider && clausesClaimReservedHost(clauses, reservedPanelHosts) {
-					res.Warnings = append(res.Warnings, fmt.Sprintf("router %s (%s) skipped: cannot claim reserved Dokploy panel host", sr.name, sr.router.Provider))
+				if isUntrustedProvider && clausesClaimReservedHost(clauses, reservedAllFileHosts) {
+					res.Warnings = append(res.Warnings, fmt.Sprintf("router %s (%s) skipped: cannot claim reserved panel or @file host", sr.name, sr.router.Provider))
 					continue
 				}
 				if routes = literalRoutes(clauses); len(routes) > 0 {
-					if isUntrustedProvider && routesClaimReservedHost(routes, reservedPanelHosts) {
-						res.Warnings = append(res.Warnings, fmt.Sprintf("router %s (%s) skipped: cannot claim reserved Dokploy panel host", sr.name, sr.router.Provider))
+					if isUntrustedProvider && routesClaimReservedHost(routes, reservedAllFileHosts) {
+						res.Warnings = append(res.Warnings, fmt.Sprintf("router %s (%s) skipped: cannot claim reserved panel or @file host", sr.name, sr.router.Provider))
 						continue
 					}
 				} else {
-					extraGuard := ""
-					if isUntrustedProvider && len(reservedPanelHosts) > 0 && clausesNeedPanelHostGuard(clauses) {
-						extraGuard = "!__reserved_panel_host"
-						usedReservedPanelGuard = true
+					var guards []string
+					if isUntrustedProvider && clausesNeedPanelHostGuard(clauses) {
+						if len(reservedPanelHosts) > 0 {
+							guards = append(guards, "!__reserved_panel_host")
+							usedReservedPanelGuard = true
+						}
+						if len(reservedFileHosts) > 0 {
+							guards = append(guards, "!__reserved_file_host")
+							usedReservedFileGuard = true
+						}
 					}
+					extraGuard := strings.Join(guards, " ")
 					conds, aclLines, err = buildACLCondition(fmt.Sprintf("r%d", idx), clauses, false, true, extraGuard)
 					if err != nil {
 						res.Warnings = append(res.Warnings, fmt.Sprintf("router %s ACL error: %v", sr.name, err))
@@ -656,6 +681,28 @@ func Compile(static *config.StaticConfig, dynamic *config.DynamicConfig, tuning 
 			}
 			sort.Strings(resHosts)
 			writeChunkedHostACL(&sb, "__reserved_panel_host", resHosts, 32)
+		}
+		if usedReservedFileGuard {
+			var resHosts []string
+			for h := range reservedFileHosts {
+				if tok, err := EscapeToken(h); err == nil && tok != "" {
+					resHosts = append(resHosts, tok)
+				}
+			}
+			sort.Strings(resHosts)
+			writeChunkedHostACL(&sb, "__reserved_file_host", resHosts, 32)
+		}
+		// Emit frontend http-response rules after all frontend http-request rules (and before use_backend)
+		// to maintain strict HAProxy directive ordering with zero warnings.
+		if altSvcPort > 0 {
+			fmt.Fprintf(&sb, "    http-response set-header alt-svc 'h3=\":%d\"; ma=2592000'\n", altSvcPort)
+		}
+		if tuning.SecurityHeadersEnabled() {
+			sb.WriteString("    http-response set-header X-Content-Type-Options nosniff unless { res.hdr(X-Content-Type-Options) -m found }\n")
+			sb.WriteString("    http-response set-header Referrer-Policy strict-origin-when-cross-origin unless { res.hdr(Referrer-Policy) -m found }\n")
+		}
+		if hsts := tuning.EffectiveHSTSMaxAge(); isHTTPS && hsts > 0 {
+			fmt.Fprintf(&sb, "    http-response set-header Strict-Transport-Security \"max-age=%d; includeSubDomains\" unless { res.hdr(Strict-Transport-Security) -m found }\n", hsts)
 		}
 		plan.write(&sb, acmeRule, strings.TrimRight(opts.MapsDir, "/")+"/"+feID, res)
 		sb.WriteString("    default_backend be_default_404\n\n")
@@ -887,13 +934,15 @@ func compileHTTPBackend(
 	}
 
 	// Determine stick-table sizing (strictest ceiling across router + entrypoint/router middlewares).
-	// Stick-table is declared once at backend top, while tracking/rejection runs in middleware declaration order
-	// (e.g. after any preceding IPAllowList) so blocked IPs cannot churn stick-table entries.
+	// Stick-table is declared once at backend top, while tracking starts at the first rate/inFlight
+	// middleware and each middleware enforces its own ceiling in exact declaration order.
 	needsRateStick := false
 	ratePeriod := "10s"
 	rateLimitMax := 0
 	inFlightMax := 0
 	nativeRate := false
+	nativeRateLimit := 0
+	mergedDistinctPeriods := false
 
 	applyStricterRate := func(maxReq int, period string) {
 		if maxReq <= 0 {
@@ -905,16 +954,20 @@ func compileHTTPBackend(
 			ratePeriod = period
 			return
 		}
-		curSec := ParseDurationSeconds(ratePeriod)
-		if curSec <= 0 {
-			curSec = 1
+		curMs := ParseDurationMillis(ratePeriod)
+		if curMs <= 0 {
+			curMs = 1000
 		}
-		newSec := ParseDurationSeconds(period)
-		if newSec <= 0 {
-			newSec = 1
+		newMs := ParseDurationMillis(period)
+		if newMs <= 0 {
+			newMs = 1000
 		}
-		// Keep whichever ceiling permits fewer requests per second (strictest limit wins).
-		if float64(maxReq)/float64(newSec) < float64(rateLimitMax)/float64(curSec) {
+		if curMs != newMs && !mergedDistinctPeriods {
+			mergedDistinctPeriods = true
+			res.Warnings = append(res.Warnings, fmt.Sprintf("router %s merges multiple rateLimit periods (%s vs %s); applying strictest rate ceiling", routerName, ratePeriod, period))
+		}
+		// Keep whichever ceiling permits fewer requests per millisecond (strictest limit wins).
+		if float64(maxReq)/float64(newMs) < float64(rateLimitMax)/float64(curMs) {
 			rateLimitMax = maxReq
 			ratePeriod = period
 		}
@@ -922,18 +975,15 @@ func compileHTTPBackend(
 
 	if rt.HAProxy != nil && rt.HAProxy.RateLimitRate > 0 {
 		nativeRate = true
+		nativeRateLimit = rt.HAProxy.RateLimitRate
 		p := "10s"
 		if rt.HAProxy.RateLimitPeriod != "" {
 			p = SanitizePositiveDuration(rt.HAProxy.RateLimitPeriod, "10s")
 		}
 		applyStricterRate(rt.HAProxy.RateLimitRate, p)
 	}
-	firstRateMWIdx := -1
-	for i, item := range resolvedMWs {
+	for _, item := range resolvedMWs {
 		if item.mw.RateLimit != nil && (item.mw.RateLimit.Average > 0 || item.mw.RateLimit.Burst > 0) {
-			if firstRateMWIdx < 0 {
-				firstRateMWIdx = i
-			}
 			lim := item.mw.RateLimit.Average
 			if lim <= 0 {
 				lim = item.mw.RateLimit.Burst
@@ -945,31 +995,8 @@ func compileHTTPBackend(
 			applyStricterRate(lim, p)
 		}
 		if item.mw.InFlightReq != nil && item.mw.InFlightReq.Amount > 0 {
-			if firstRateMWIdx < 0 {
-				firstRateMWIdx = i
-			}
 			if inFlightMax == 0 || item.mw.InFlightReq.Amount < inFlightMax {
 				inFlightMax = item.mw.InFlightReq.Amount
-			}
-		}
-	}
-	emitStickEnforce := func() {
-		if !needsRateStick && inFlightMax == 0 {
-			return
-		}
-		sb.WriteString("    http-request track-sc0 src,ipmask(32,64)\n")
-		if needsRateStick {
-			if opts.StealthDropUnmatched {
-				fmt.Fprintf(sb, "    http-request silent-drop if { sc_http_req_rate(0) gt %d }\n", rateLimitMax)
-			} else {
-				fmt.Fprintf(sb, "    http-request return status 429 content-type text/plain string \"429 Too Many Requests\\n\" if { sc_http_req_rate(0) gt %d }\n", rateLimitMax)
-			}
-		}
-		if inFlightMax > 0 {
-			if opts.StealthDropUnmatched {
-				fmt.Fprintf(sb, "    http-request silent-drop if { sc_conn_cur(0) gt %d }\n", inFlightMax)
-			} else {
-				fmt.Fprintf(sb, "    http-request return status 429 content-type text/plain string \"429 Too Many Requests\\n\" if { sc_conn_cur(0) gt %d }\n", inFlightMax)
 			}
 		}
 	}
@@ -1001,21 +1028,34 @@ func compileHTTPBackend(
 		}
 	}
 
-	stickEmitted := false
-	if nativeRate && firstRateMWIdx < 0 {
-		emitStickEnforce()
-		stickEmitted = true
-	}
-	// Emit middlewares in exact declaration order (injecting stick-table enforcement at the first rate/inFlight middleware).
-	for i, item := range resolvedMWs {
-		if !stickEmitted && (needsRateStick || inFlightMax > 0) && i == firstRateMWIdx {
-			emitStickEnforce()
-			stickEmitted = true
+	trackEmitted := false
+	ensureTrackSC0 := func() {
+		if !trackEmitted {
+			sb.WriteString("    http-request track-sc0 src,ipmask(32,64)\n")
+			trackEmitted = true
 		}
-		emitMiddlewareDirectives(sb, item.name, item.mw, attachedErrorsName, opts, res)
 	}
-	if !stickEmitted && (needsRateStick || inFlightMax > 0) {
-		emitStickEnforce()
+	// Matched application backends always return standard HTTP 429 on explicit rateLimit / inFlightReq
+	// rules (even when Edge Ghost Mode silently drops unmatched probes at the edge).
+	if nativeRate {
+		ensureTrackSC0()
+		fmt.Fprintf(sb, "    http-request return status 429 content-type text/plain string \"429 Too Many Requests\\n\" if { sc_http_req_rate(0) gt %d }\n", nativeRateLimit)
+	}
+	// Emit middlewares in exact declaration order, including per-middleware rateLimit/inFlightReq checks.
+	rateEnforced := false
+	for _, item := range resolvedMWs {
+		if item.mw.RateLimit != nil && (item.mw.RateLimit.Average > 0 || item.mw.RateLimit.Burst > 0) {
+			ensureTrackSC0()
+			if !rateEnforced {
+				fmt.Fprintf(sb, "    http-request return status 429 content-type text/plain string \"429 Too Many Requests\\n\" if { sc_http_req_rate(0) gt %d }\n", rateLimitMax)
+				rateEnforced = true
+			}
+		}
+		if item.mw.InFlightReq != nil && item.mw.InFlightReq.Amount > 0 {
+			ensureTrackSC0()
+			fmt.Fprintf(sb, "    http-request return status 429 content-type text/plain string \"429 Too Many Requests\\n\" if { sc_conn_cur(0) gt %d }\n", item.mw.InFlightReq.Amount)
+		}
+		emitMiddlewareDirectives(sb, item.name, item.mw, attachedErrorsName, tuning, opts, res)
 	}
 
 	if isInternalSvc {
@@ -1060,7 +1100,7 @@ func compileHTTPBackend(
 			return a
 		}
 		for _, ws := range svc.Weighted.Services {
-			_, targetSvc, ok := config.ResolveRef(dynamic.HTTP.Services, ws.Name, svc.Provider)
+			_, targetSvc, ok := config.ResolveServiceRef(dynamic.HTTP.Services, ws.Name, svc.Provider)
 			if !ok || targetSvc.LoadBalancer == nil {
 				continue
 			}
@@ -1182,7 +1222,7 @@ func compileHTTPBackend(
 			sb.WriteString("    no option redispatch\n")
 			if stickyCookieName != "" {
 				for _, idx := range eligible {
-					fmt.Fprintf(sb, "    http-request set-var(txn.srv) int(%d) if { req.cook(%s) -m str -- s%d } { srv_is_up(s%d) }\n", idx, stickyCookieName, idx, idx)
+					fmt.Fprintf(sb, "    http-request set-var(txn.srv) int(%d) if !{ var(txn.srv) -m found } { req.cook(%s) -m str -- s%d } { srv_is_up(s%d) }\n", idx, stickyCookieName, idx, idx)
 				}
 			}
 			fmt.Fprintf(sb, "    http-request set-var(txn.rr) rand(%d) unless { var(txn.srv) -m found }\n", n)
@@ -1231,6 +1271,9 @@ func compileHTTPBackend(
 			checkCmd := fmt.Sprintf("    http-check send meth %s uri %s ver HTTP/1.1", method, pathTok)
 			hostHdr := hc.Hostname
 			if hostHdr == "" {
+				if passHostNeedsCheck {
+					res.Warnings = append(res.Warnings, fmt.Sprintf("service %s uses passHostHeader=false with distinct server hosts and HTTP healthCheck without healthCheck.hostname; all servers will be health-checked with Host %q", svcKey, servers[0].host))
+				}
 				hostHdr = servers[0].host
 				if strings.Contains(hostHdr, ":") && !strings.HasPrefix(hostHdr, "[") {
 					hostHdr = "[" + hostHdr + "]"
@@ -1307,6 +1350,8 @@ func compileHTTPBackend(
 			}
 			if svc.HAProxy == nil || !strings.EqualFold(svc.HAProxy.Proto, "h2") {
 				line += " alpn h2,http/1.1"
+			} else {
+				line += " alpn h2"
 			}
 		}
 		if srv.scheme == "h2c" || (svc.HAProxy != nil && strings.EqualFold(svc.HAProxy.Proto, "h2")) {
@@ -1354,14 +1399,34 @@ type resolvedMiddleware struct {
 	mw   *config.HTTPMiddleware
 }
 
+const (
+	maxMiddlewareChainDepth    = 16
+	maxExpandedMiddlewareCount = 64
+)
+
 func expandMiddlewares(names []string, defaultProvider string, dynamic *config.DynamicConfig, res *CompileResult) []resolvedMiddleware {
 	var out []resolvedMiddleware
 	inStack := make(map[string]bool)
+	limitWarned := false
 
-	var expand func(list []string, prov string)
-	expand = func(list []string, prov string) {
+	var expand func(list []string, prov string, depth int)
+	expand = func(list []string, prov string, depth int) {
+		if depth > maxMiddlewareChainDepth {
+			if !limitWarned {
+				limitWarned = true
+				res.Warnings = append(res.Warnings, fmt.Sprintf("middleware chain nesting exceeded max depth (%d); truncating", maxMiddlewareChainDepth))
+			}
+			return
+		}
 		for _, ref := range list {
-			key, mw, ok := config.ResolveRef(dynamic.HTTP.Middlewares, ref, prov)
+			if len(out) >= maxExpandedMiddlewareCount {
+				if !limitWarned {
+					limitWarned = true
+					res.Warnings = append(res.Warnings, fmt.Sprintf("middleware expansion exceeded limit (%d); truncating", maxExpandedMiddlewareCount))
+				}
+				return
+			}
+			key, mw, ok := config.ResolveMiddlewareRef(dynamic.HTTP.Middlewares, ref, prov)
 			if !ok || mw == nil {
 				res.Warnings = append(res.Warnings, fmt.Sprintf("middleware %q not found", ref))
 				continue
@@ -1372,7 +1437,7 @@ func expandMiddlewares(names []string, defaultProvider string, dynamic *config.D
 					continue
 				}
 				inStack[key] = true
-				expand(mw.Chain.Middlewares, mw.Provider)
+				expand(mw.Chain.Middlewares, mw.Provider, depth+1)
 				delete(inStack, key)
 				continue
 			}
@@ -1380,8 +1445,134 @@ func expandMiddlewares(names []string, defaultProvider string, dynamic *config.D
 		}
 	}
 
-	expand(names, defaultProvider)
+	expand(names, defaultProvider, 0)
 	return out
+}
+
+// isFullAnchoredRegex returns true when rawRx is anchored at both start (^) and end ($)
+// with no top-level unparenthesized alternation `|`.
+func isFullAnchoredRegex(rawRx string) bool {
+	if len(rawRx) < 2 || rawRx[0] != '^' || rawRx[len(rawRx)-1] != '$' {
+		return false
+	}
+	// Ensure trailing `$` is not escaped by an odd number of preceding backslashes.
+	bs := 0
+	for i := len(rawRx) - 2; i >= 0 && rawRx[i] == '\\'; i-- {
+		bs++
+	}
+	if bs%2 == 1 {
+		return false
+	}
+	depth := 0
+	inClass := false
+	classStart := -1
+	for i := 0; i < len(rawRx); i++ {
+		c := rawRx[i]
+		if c == '\\' && i+1 < len(rawRx) {
+			i++
+			continue
+		}
+		if inClass {
+			if c == ']' && i > classStart+1 && !(i == classStart+2 && rawRx[classStart+1] == '^') {
+				inClass = false
+				classStart = -1
+			}
+			continue
+		}
+		switch c {
+		case '[':
+			inClass = true
+			classStart = i
+		case '(':
+			depth++
+		case ')':
+			if depth > 0 {
+				depth--
+			}
+		case '|':
+			if depth == 0 {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func replacementUsesGroupZero(repl string) bool {
+	for i := 0; i < len(repl); i++ {
+		if repl[i] != '$' || i+1 >= len(repl) {
+			continue
+		}
+		if repl[i+1] == '$' {
+			i++
+			continue
+		}
+		if repl[i+1] == '0' && (i+2 >= len(repl) || repl[i+2] < '0' || repl[i+2] > '9') {
+			return true
+		}
+		if repl[i+1] == '{' {
+			if end := strings.IndexByte(repl[i+2:], '}'); end > 0 {
+				inner := repl[i+2 : i+2+end]
+				if inner == "0" {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+// compileSubstringRegexReplacement adapts Go/Traefik substring regex replacement semantics to HAProxy's
+// full-string `replace-header` / `replace-path` directives by wrapping unanchored patterns in
+// `^(.*?)(?:<rawRx>)(.*)$` and shifting user capture references accordingly.
+func compileSubstringRegexReplacement(mwName, kind, rawRx, rawRepl string, res *CompileResult) (rxTok, rpTok string, ok bool) {
+	rx, rxErr := regexp.Compile(rawRx)
+	if rxErr != nil {
+		res.Warnings = append(res.Warnings, fmt.Sprintf("middleware %s %s skipped: invalid regex: %v", mwName, kind, rxErr))
+		return "", "", false
+	}
+	if isFullAnchoredRegex(rawRx) {
+		var err1, err2 error
+		rxTok, err1 = EscapeToken(rawRx)
+		rpTok, err2 = ConvertAndEscapeRegexReplacement(rawRepl)
+		if err1 != nil || err2 != nil || rxTok == "" {
+			res.Warnings = append(res.Warnings, fmt.Sprintf("middleware %s %s skipped: %v %v", mwName, kind, err1, err2))
+			return "", "", false
+		}
+		return rxTok, rpTok, true
+	}
+
+	numGroups := rx.NumSubexp()
+	usesZero := replacementUsesGroupZero(rawRepl)
+	var wrappedRx, shiftedRepl string
+	var err1, err2 error
+	switch {
+	case !usesZero && numGroups <= 7:
+		wrappedRx = "^(.*?)(?:" + rawRx + ")(.*)$"
+		rxTok, err1 = EscapeToken(wrappedRx)
+		shiftedRepl, err2 = ConvertAndShiftRegexReplacement(rawRepl, 1, `\0`)
+		if err1 == nil && err2 == nil {
+			rpTok = `\1` + shiftedRepl + `\` + strconv.Itoa(numGroups+2)
+			return rxTok, rpTok, true
+		}
+	case usesZero && numGroups <= 6:
+		wrappedRx = "^(.*?)(" + rawRx + ")(.*)$"
+		rxTok, err1 = EscapeToken(wrappedRx)
+		shiftedRepl, err2 = ConvertAndShiftRegexReplacement(rawRepl, 2, `\2`)
+		if err1 == nil && err2 == nil {
+			rpTok = `\1` + shiftedRepl + `\` + strconv.Itoa(numGroups+3)
+			return rxTok, rpTok, true
+		}
+	default:
+		res.Warnings = append(res.Warnings, fmt.Sprintf("middleware %s %s has %d capture groups (exceeds substring-wrap budget); matching full string directly", mwName, kind, numGroups))
+		rxTok, err1 = EscapeToken(rawRx)
+		rpTok, err2 = ConvertAndEscapeRegexReplacement(rawRepl)
+		if err1 == nil && err2 == nil && rxTok != "" {
+			return rxTok, rpTok, true
+		}
+	}
+	res.Warnings = append(res.Warnings, fmt.Sprintf("middleware %s %s skipped: unsupported regex or replacement", mwName, kind))
+	return "", "", false
 }
 
 func emitMiddlewareDirectives(
@@ -1389,6 +1580,7 @@ func emitMiddlewareDirectives(
 	mwName string,
 	mw *config.HTTPMiddleware,
 	attachedErrorsName string,
+	tuning config.TuningConfig,
 	opts Options,
 	res *CompileResult,
 ) {
@@ -1420,24 +1612,20 @@ func emitMiddlewareDirectives(
 		}
 		if strings.TrimSpace(rr.Replacement) == "" {
 			res.Warnings = append(res.Warnings, fmt.Sprintf("middleware %s redirectRegex skipped: empty replacement", mwName))
-		} else if _, rxErr := regexp.Compile(rr.Regex); rxErr != nil {
-			res.Warnings = append(res.Warnings, fmt.Sprintf("middleware %s redirectRegex skipped: invalid regex: %v", mwName, rxErr))
-		} else {
-			rxTok, err1 := EscapeToken(rr.Regex)
-			rpTok, err2 := ConvertAndEscapeRegexReplacement(rr.Replacement)
-			if err1 == nil && err2 == nil && rxTok != "" && rpTok != "" {
-				// Pure-C PCRE2 redirectRegex via scratch header with immediate cleanup and self-redirect loop guard.
-				sb.WriteString("    http-request unset-var(txn.redir_new)\n")
-				sb.WriteString("    http-request del-header X-Dokploy-Redir\n")
-				sb.WriteString("    http-request set-var-fmt(txn.full_url) \"%[var(txn.scheme)]://%[req.hdr(Host)]%[pathq]\"\n")
-				fmt.Fprintf(sb, "    http-request set-header X-Dokploy-Redir \"%%[var(txn.full_url)]\" if { var(txn.full_url) -m reg -- %s }\n", rxTok)
-				fmt.Fprintf(sb, "    http-request replace-header X-Dokploy-Redir %s %s if { req.hdr(X-Dokploy-Redir) -m found }\n", rxTok, rpTok)
-				sb.WriteString("    http-request set-var(txn.redir_new) req.hdr(X-Dokploy-Redir) if { req.hdr(X-Dokploy-Redir) -m found }\n")
-				sb.WriteString("    http-request del-header X-Dokploy-Redir\n")
-				fmt.Fprintf(sb, "    http-request redirect location %%[var(txn.redir_new)] code %d if { var(txn.redir_new) -m found } !{ var(txn.redir_new),strcmp(txn.full_url) eq 0 }\n", code)
-			} else {
-				res.Warnings = append(res.Warnings, fmt.Sprintf("middleware %s redirectRegex skipped: unsupported characters", mwName))
-			}
+		} else if matchRxTok, errMatch := EscapeToken(rr.Regex); errMatch != nil || matchRxTok == "" {
+			res.Warnings = append(res.Warnings, fmt.Sprintf("middleware %s redirectRegex skipped: unsupported regex characters", mwName))
+		} else if replRxTok, rpTok, ok := compileSubstringRegexReplacement(mwName, "redirectRegex", rr.Regex, rr.Replacement, res); ok && rpTok != "" {
+			// Pure-C PCRE2 redirectRegex via scratch header with immediate cleanup and self-redirect loop guard.
+			// Use req.fhdr(X-Dokploy-Redir) (full header, not comma-delimited req.hdr) so URLs containing commas
+			// cannot be truncated into an open redirect.
+			sb.WriteString("    http-request unset-var(txn.redir_new)\n")
+			sb.WriteString("    http-request del-header X-Dokploy-Redir\n")
+			sb.WriteString("    http-request set-var-fmt(txn.full_url) \"%[var(txn.scheme)]://%[req.hdr(Host)]%[pathq]\"\n")
+			fmt.Fprintf(sb, "    http-request set-header X-Dokploy-Redir \"%%[var(txn.full_url)]\" if { var(txn.full_url) -m reg -- %s }\n", matchRxTok)
+			fmt.Fprintf(sb, "    http-request replace-header X-Dokploy-Redir %s %s if { req.hdr(X-Dokploy-Redir) -m found }\n", replRxTok, rpTok)
+			sb.WriteString("    http-request set-var(txn.redir_new) req.fhdr(X-Dokploy-Redir) if { req.hdr(X-Dokploy-Redir) -m found }\n")
+			sb.WriteString("    http-request del-header X-Dokploy-Redir\n")
+			fmt.Fprintf(sb, "    http-request redirect location %%[var(txn.redir_new)] code %d if { var(txn.redir_new) -m found } !{ var(txn.redir_new),strcmp(txn.full_url) eq 0 }\n", code)
 		}
 	}
 
@@ -1457,7 +1645,20 @@ func emitMiddlewareDirectives(
 		if len(valid) > 0 {
 			// Chunk into 32-CIDR ACL lines so >56 CIDRs never exceed HAProxy's 64-arg line limit.
 			aclName := SafeID("ipallow", mwName)
-			writeSourceACL(sb, aclName, "src", valid)
+			ipSample := "src"
+			if ipCfg.IPStrategy != nil {
+				if ipCfg.IPStrategy.Depth > 0 {
+					depth := ipCfg.IPStrategy.Depth
+					if depth > 16 {
+						depth = 16
+					}
+					ipSample = fmt.Sprintf("req.hdr_ip(X-Forwarded-For,-%d)", depth)
+				}
+				if len(ipCfg.IPStrategy.ExcludedIPs) > 0 {
+					res.Warnings = append(res.Warnings, fmt.Sprintf("middleware %s ipAllowList.ipStrategy.excludedIPs is not supported in HAProxy; configure entryPoints.forwardedHeaders.trustedIPs or ipStrategy.depth instead", mwName))
+				}
+			}
+			writeSourceACL(sb, aclName, ipSample, valid)
 			fmt.Fprintf(sb, "    http-request deny deny_status 403 unless %s\n", aclName)
 		} else {
 			// Fail-closed: an ipAllowList with empty/invalid sourceRange denies all traffic instead of failing open.
@@ -1568,7 +1769,7 @@ func emitMiddlewareDirectives(
 			for idx, rxTok := range validRx {
 				fmt.Fprintf(sb, "    http-request replace-path %s /\\1 if { var(txn.%s) -m int eq %d }\n", rxTok, sprVar, idx+1)
 			}
-			fmt.Fprintf(sb, "    http-request replace-path ^//+(.*) /\\1 if { var(txn.%s) -m found }\n", sprVar)
+			fmt.Fprintf(sb, "    http-request replace-path ^//(.*) /\\1 if { var(txn.%s) -m found }\n", sprVar)
 		}
 	}
 
@@ -1589,17 +1790,11 @@ func emitMiddlewareDirectives(
 	}
 
 	if mw.ReplacePathRegex != nil && mw.ReplacePathRegex.Regex != "" {
-		if _, rxErr := regexp.Compile(mw.ReplacePathRegex.Regex); rxErr != nil {
-			res.Warnings = append(res.Warnings, fmt.Sprintf("middleware %s replacePathRegex skipped: invalid regex: %v", mwName, rxErr))
-		} else {
-			rxTok, err1 := EscapeToken(mw.ReplacePathRegex.Regex)
-			rpTok, err2 := ConvertAndEscapeRegexReplacement(mw.ReplacePathRegex.Replacement)
-			if err1 == nil && err2 == nil && rxTok != "" {
-				if rpTok == "" {
-					rpTok = `""`
-				}
-				fmt.Fprintf(sb, "    http-request replace-path %s %s\n", rxTok, rpTok)
+		if rxTok, rpTok, ok := compileSubstringRegexReplacement(mwName, "replacePathRegex", mw.ReplacePathRegex.Regex, mw.ReplacePathRegex.Replacement, res); ok {
+			if rpTok == "" {
+				rpTok = `""`
 			}
+			fmt.Fprintf(sb, "    http-request replace-path %s %s\n", rxTok, rpTok)
 		}
 	}
 
@@ -1632,8 +1827,10 @@ func emitMiddlewareDirectives(
 			}
 		}
 		if len(allowedTypes) == 0 {
-			// All default MIME types were excluded; do not omit compression type (which would inherit everything).
-			sb.WriteString("    compression type application/x-dokploy-no-compress\n")
+			// Only emit compression type override when defaults enabled compression (otherwise HAProxy warns about type without algo).
+			if tuning.CompressionEnabled() {
+				sb.WriteString("    compression type application/x-dokploy-no-compress\n")
+			}
 		} else {
 			minBytes := mw.Compress.MinResponseBodyBytes
 			if minBytes <= 0 {
@@ -1667,9 +1864,14 @@ func emitHeadersMiddleware(sb *strings.Builder, mwName string, h *config.Headers
 		if h.SSLTemporaryRedirect {
 			code = 302
 		}
-		if h.SSLHost != "" && ValidateHostname(h.SSLHost) {
-			if hostTok, err := EscapeLogFormatToken(strings.TrimSpace(h.SSLHost)); err == nil && hostTok != "" {
-				fmt.Fprintf(sb, "    http-request redirect location https://%s%%[pathq] code %d if !{ ssl_fc } !{ req.hdr(X-Forwarded-Proto) -i https }\n", hostTok, code)
+		if h.SSLHost != "" {
+			if sslAuthority, ok := FormatSSLHost(h.SSLHost); ok {
+				if hostTok, err := EscapeLogFormatToken(sslAuthority); err == nil && hostTok != "" {
+					fmt.Fprintf(sb, "    http-request redirect location https://%s%%[pathq] code %d if !{ ssl_fc } !{ req.hdr(X-Forwarded-Proto) -i https }\n", hostTok, code)
+				}
+			} else {
+				res.Warnings = append(res.Warnings, fmt.Sprintf("middleware %s headers.sslHost %q is invalid; falling back to request host", mwName, h.SSLHost))
+				fmt.Fprintf(sb, "    http-request redirect scheme https code %d if !{ ssl_fc } !{ req.hdr(X-Forwarded-Proto) -i https }\n", code)
 			}
 		} else {
 			fmt.Fprintf(sb, "    http-request redirect scheme https code %d if !{ ssl_fc } !{ req.hdr(X-Forwarded-Proto) -i https }\n", code)
@@ -1679,6 +1881,11 @@ func emitHeadersMiddleware(sb *strings.Builder, mwName string, h *config.Headers
 	reqKeys := sortedKeys(h.CustomRequestHeaders)
 	for _, k := range reqKeys {
 		if !ValidateHeaderName(k) {
+			continue
+		}
+		lk := strings.ToLower(k)
+		if lk == "content-length" || lk == "transfer-encoding" {
+			res.Warnings = append(res.Warnings, fmt.Sprintf("middleware %s customRequestHeaders cannot modify framing header %q", mwName, k))
 			continue
 		}
 		v := h.CustomRequestHeaders[k]
@@ -1822,6 +2029,11 @@ func emitHeadersMiddleware(sb *strings.Builder, mwName string, h *config.Headers
 		}
 
 		// Short-circuit CORS preflight OPTIONS requests when origin is allowed.
+		allowCreds := h.AccessControlAllowCredentials
+		if allowCreds && hasWildcard {
+			allowCreds = false
+			res.Warnings = append(res.Warnings, fmt.Sprintf("middleware %s CORS suppressed Access-Control-Allow-Credentials because Access-Control-Allow-Origin is '*'", mwName))
+		}
 		if allowOriginVal != "" {
 			var preflight strings.Builder
 			fmt.Fprintf(&preflight, "    http-request return status 200 hdr Access-Control-Allow-Origin %s", allowOriginVal)
@@ -1835,7 +2047,7 @@ func emitHeadersMiddleware(sb *strings.Builder, mwName string, h *config.Headers
 					fmt.Fprintf(&preflight, " hdr Access-Control-Allow-Headers %s", esc)
 				}
 			}
-			if h.AccessControlAllowCredentials {
+			if allowCreds {
 				preflight.WriteString(" hdr Access-Control-Allow-Credentials true")
 			}
 			if h.AccessControlMaxAge > 0 {
@@ -1868,7 +2080,7 @@ func emitHeadersMiddleware(sb *strings.Builder, mwName string, h *config.Headers
 					fmt.Fprintf(sb, "    http-response set-header Access-Control-Expose-Headers %s%s\n", esc, originGuard)
 				}
 			}
-			if h.AccessControlAllowCredentials {
+			if allowCreds {
 				fmt.Fprintf(sb, "    http-response set-header Access-Control-Allow-Credentials true%s\n", originGuard)
 			}
 			if h.AccessControlMaxAge > 0 {
@@ -1942,6 +2154,10 @@ func writeTCPFrontend(
 
 	hasDefault := false
 	for idx, tr := range routers {
+		if terminatesTLS && tr.router.TLS != nil && tr.router.TLS.Passthrough {
+			res.Warnings = append(res.Warnings, fmt.Sprintf("tcp router %s skipped on entrypoint %s: tls.passthrough cannot share a pure TCP entrypoint that also terminates TLS", tr.name, epName))
+			continue
+		}
 		node, err := rule.Parse(tr.router.Rule)
 		if err != nil {
 			res.Warnings = append(res.Warnings, fmt.Sprintf("tcp router %s invalid rule: %v", tr.name, err))
@@ -2232,7 +2448,7 @@ func matcherToHAProxyACL(m *rule.Node, isTCP, terminatedTLS bool) ([]string, boo
 			}
 			vals = append(vals, tok)
 		}
-		return chunkACLValues("req.hdr(host),host_only,lower -m str -- ", vals), false, nil
+		return chunkACLValues(hostSample+" -m str -- ", vals), false, nil
 
 	case "hostregexp":
 		if len(m.Args) == 0 {
@@ -2253,7 +2469,7 @@ func matcherToHAProxyACL(m *rule.Node, isTCP, terminatedTLS bool) ([]string, boo
 			}
 			vals = append(vals, tok)
 		}
-		return chunkACLValues("req.hdr(host),host_only,lower -m reg -i -- ", vals), false, nil
+		return chunkACLValues(hostSample+" -m reg -i -- ", vals), false, nil
 
 	case "hostsni":
 		if len(m.Args) == 0 {
@@ -2272,9 +2488,9 @@ func matcherToHAProxyACL(m *rule.Node, isTCP, terminatedTLS bool) ([]string, boo
 			vals = append(vals, tok)
 		}
 		if terminatedTLS {
-			return chunkACLValues("ssl_fc_sni -i -- ", vals), false, nil
+			return chunkACLValues(`ssl_fc_sni,lower,regsub(\\.+$,) -m str -- `, vals), false, nil
 		}
-		return chunkACLValues("req.ssl_sni -i -- ", vals), false, nil
+		return chunkACLValues(`req.ssl_sni,lower,regsub(\\.+$,) -m str -- `, vals), false, nil
 
 	case "hostsniregexp":
 		if len(m.Args) == 0 {
@@ -2296,9 +2512,9 @@ func matcherToHAProxyACL(m *rule.Node, isTCP, terminatedTLS bool) ([]string, boo
 			vals = append(vals, tok)
 		}
 		if terminatedTLS {
-			return chunkACLValues("ssl_fc_sni -m reg -i -- ", vals), false, nil
+			return chunkACLValues(`ssl_fc_sni,lower,regsub(\\.+$,) -m reg -i -- `, vals), false, nil
 		}
-		return chunkACLValues("req.ssl_sni -m reg -i -- ", vals), false, nil
+		return chunkACLValues(`req.ssl_sni,lower,regsub(\\.+$,) -m reg -i -- `, vals), false, nil
 
 	case "pathprefix":
 		if len(m.Args) == 0 {
@@ -2963,17 +3179,13 @@ func writeChunkedHostACL(sb *strings.Builder, aclName string, hosts []string, ch
 	if chunkSize <= 0 {
 		chunkSize = 32
 	}
-	fetchExpr := "req.hdr(host),host_only,lower"
-	if aclName == "__reserved_panel_host" {
-		// Strip trailing FQDN dots so `Host: panel.example.com.` cannot bypass panel isolation or Ghost Mode.
-		fetchExpr = "req.hdr(host),host_only,lower,regsub([.]+$,)"
-	}
+	// Uniformly strip trailing FQDN dots across all host ACLs so `Host: example.com.` matches identically.
 	for i := 0; i < len(hosts); i += chunkSize {
 		end := i + chunkSize
 		if end > len(hosts) {
 			end = len(hosts)
 		}
-		fmt.Fprintf(sb, "    acl %s %s -m str -- %s\n", aclName, fetchExpr, strings.Join(hosts[i:end], " "))
+		fmt.Fprintf(sb, "    acl %s %s -m str -- %s\n", aclName, hostSample, strings.Join(hosts[i:end], " "))
 	}
 }
 
@@ -2994,34 +3206,72 @@ func extractExternalProxyProtocol(ep *config.EntryPoint) (enabled bool, trustedI
 	return len(trustedIPs) > 0, trustedIPs, invalidIPs
 }
 
-func collectReservedFileSNIs(dynamic *config.DynamicConfig, reservedPanelHosts map[string]bool) map[string]bool {
-	reservedFileSNIs := make(map[string]bool, len(reservedPanelHosts))
+type reservedSNISet struct {
+	exact            map[string]bool
+	wildcardSuffixes []string
+}
+
+func (r reservedSNISet) matches(host string) bool {
+	if r.exact[host] {
+		return true
+	}
+	for _, sfx := range r.wildcardSuffixes {
+		if strings.HasSuffix(host, sfx) && len(host) > len(sfx) {
+			return true
+		}
+	}
+	return false
+}
+
+func collectReservedFileSNIs(dynamic *config.DynamicConfig, reservedPanelHosts map[string]bool) reservedSNISet {
+	out := reservedSNISet{
+		exact: make(map[string]bool, len(reservedPanelHosts)),
+	}
+	seenSuffix := make(map[string]bool)
 	for h := range reservedPanelHosts {
-		reservedFileSNIs[h] = true
+		out.exact[h] = true
+	}
+	addDomainPattern := func(raw string) {
+		s := strings.TrimSpace(raw)
+		if s == "" || s == "*" {
+			return
+		}
+		if strings.HasPrefix(s, "*.") {
+			base := NormalizeHostASCII(strings.TrimPrefix(s, "*."))
+			if base != "" && base != "*" {
+				out.exact[base] = true
+				sfx := "." + base
+				if !seenSuffix[sfx] {
+					seenSuffix[sfx] = true
+					out.wildcardSuffixes = append(out.wildcardSuffixes, sfx)
+				}
+			}
+			return
+		}
+		if norm := NormalizeHostASCII(s); norm != "" && norm != "*" {
+			out.exact[norm] = true
+		}
 	}
 	addTLSDomains := func(domains []config.TLSDomain) {
 		for _, d := range domains {
-			if norm := NormalizeHostASCII(strings.TrimPrefix(strings.TrimSpace(d.Main), "*.")); norm != "" && norm != "*" {
-				reservedFileSNIs[norm] = true
-			}
+			addDomainPattern(d.Main)
 			for _, san := range d.SANs {
-				if norm := NormalizeHostASCII(strings.TrimPrefix(strings.TrimSpace(san), "*.")); norm != "" && norm != "*" {
-					reservedFileSNIs[norm] = true
-				}
+				addDomainPattern(san)
 			}
 		}
 	}
 	if dynamic != nil && dynamic.HTTP != nil {
 		for _, rt := range dynamic.HTTP.Routers {
-			if rt != nil && (rt.Provider == "" || rt.Provider == "file") {
-				for _, h := range rule.ExtractHosts(rt.Rule) {
-					if norm := NormalizeHostASCII(h); norm != "" {
-						reservedFileSNIs[norm] = true
-					}
-				}
-				if rt.TLS != nil {
-					addTLSDomains(rt.TLS.Domains)
-				}
+			if rt == nil {
+				continue
+			}
+			// Reserve ALL configured HTTP router hosts (both @file and docker/swarm) so an untrusted
+			// TCP SNI passthrough container cannot steal TLS handshakes meant for any HTTP application.
+			for _, h := range rule.ExtractHosts(rt.Rule) {
+				addDomainPattern(h)
+			}
+			if rt.TLS != nil && (rt.Provider == "" || rt.Provider == "file") {
+				addTLSDomains(rt.TLS.Domains)
 			}
 		}
 	}
@@ -3029,9 +3279,7 @@ func collectReservedFileSNIs(dynamic *config.DynamicConfig, reservedPanelHosts m
 		for _, rt := range dynamic.TCP.Routers {
 			if rt != nil && (rt.Provider == "" || rt.Provider == "file") {
 				for _, h := range rule.ExtractHosts(rt.Rule) {
-					if norm := NormalizeHostASCII(h); norm != "" && norm != "*" {
-						reservedFileSNIs[norm] = true
-					}
+					addDomainPattern(h)
 				}
 				if rt.TLS != nil {
 					addTLSDomains(rt.TLS.Domains)
@@ -3039,11 +3287,12 @@ func collectReservedFileSNIs(dynamic *config.DynamicConfig, reservedPanelHosts m
 			}
 		}
 	}
-	return reservedFileSNIs
+	sort.Strings(out.wildcardSuffixes)
+	return out
 }
 
 func hasValidPassthroughTCPRouters(routers []sortedTCPRouter, dynamic *config.DynamicConfig, reservedPanelHosts map[string]bool) bool {
-	var reservedFileSNIs map[string]bool
+	var reservedFileSNIs *reservedSNISet
 	for _, tr := range routers {
 		if tr.router == nil || tr.router.TLS == nil || !tr.router.TLS.Passthrough {
 			continue
@@ -3060,13 +3309,32 @@ func hasValidPassthroughTCPRouters(routers []sortedTCPRouter, dynamic *config.Dy
 			continue
 		}
 		if reservedFileSNIs == nil {
-			reservedFileSNIs = collectReservedFileSNIs(dynamic, reservedPanelHosts)
+			s := collectReservedFileSNIs(dynamic, reservedPanelHosts)
+			reservedFileSNIs = &s
 		}
-		if validateUntrustedSNIPassthrough(clauses, reservedFileSNIs) == "" {
+		if validateUntrustedSNIPassthrough(clauses, *reservedFileSNIs) == "" {
 			return true
 		}
 	}
 	return false
+}
+
+func collectReservedFileHosts(dynamic *config.DynamicConfig, reservedPanelHosts map[string]bool) map[string]bool {
+	reserved := make(map[string]bool)
+	if dynamic == nil || dynamic.HTTP == nil {
+		return reserved
+	}
+	for _, rt := range dynamic.HTTP.Routers {
+		if rt == nil || (rt.Provider != "" && rt.Provider != "file") {
+			continue
+		}
+		for _, h := range rule.ExtractHosts(rt.Rule) {
+			if norm := NormalizeHostASCII(h); norm != "" && !reservedPanelHosts[norm] {
+				reserved[norm] = true
+			}
+		}
+	}
+	return reserved
 }
 
 func collectReservedPanelHosts(dynamic *config.DynamicConfig) map[string]bool {
@@ -3194,7 +3462,7 @@ func clausesClaimReservedHost(clauses []rule.Clause, reserved map[string]bool) b
 	return false
 }
 
-func validateUntrustedSNIPassthrough(clauses []rule.Clause, reservedSNIs map[string]bool) string {
+func validateUntrustedSNIPassthrough(clauses []rule.Clause, reservedSNIs reservedSNISet) string {
 	if len(clauses) == 0 {
 		return "empty TCP passthrough rule"
 	}
@@ -3216,8 +3484,8 @@ func validateUntrustedSNIPassthrough(clauses []rule.Clause, reservedSNIs map[str
 						if norm == "" || norm == "*" {
 							return "wildcard HostSNI(*) is not permitted from docker/swarm provider"
 						}
-						if reservedSNIs[norm] {
-							return fmt.Sprintf("cannot claim reserved @file or panel SNI %q", norm)
+						if reservedSNIs.matches(norm) {
+							return fmt.Sprintf("cannot claim reserved HTTP, @file, or panel SNI %q", norm)
 						}
 					}
 					hasPositiveHostSNI = true

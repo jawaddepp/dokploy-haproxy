@@ -13,8 +13,10 @@ import { canAccessDockerOverWss, isServiceContainerName } from "./authorize";
 import { findServiceAppName } from "./container-ownership";
 import { hasPlanOverWss, isSignInBlockedOverWss } from "./plan";
 import {
+	auditWssConnection,
 	handleWssConnection,
 	isAllowedWssOrigin,
+	isUpgradeHandled,
 	markUpgradeHandled,
 	parseWssRequestUrl,
 	rejectUpgrade,
@@ -83,6 +85,9 @@ export const setupDockerStatsMonitoringSocketServer = (
 	});
 
 	server.on("upgrade", (req, socket, head) => {
+		if (isUpgradeHandled(socket) || socket.destroyed) {
+			return;
+		}
 		const url = parseWssRequestUrl(req);
 		if (!url) {
 			rejectUpgrade(socket, 400, "Bad Request");
@@ -95,6 +100,9 @@ export const setupDockerStatsMonitoringSocketServer = (
 		}
 		if (pathname === "/listen-docker-stats-monitoring") {
 			markUpgradeHandled(socket);
+			if (socket.listenerCount("error") === 0) {
+				socket.on("error", () => {});
+			}
 			if (!isAllowedWssOrigin(req)) {
 				rejectUpgrade(socket, 403, "Forbidden");
 				return;
@@ -126,6 +134,7 @@ export const setupDockerStatsMonitoringSocketServer = (
 		const appType = rawAppType as AppType;
 		const serviceId = url.searchParams.get("serviceId");
 		const { user, session } = await validateRequest(req);
+		auditWssConnection(ws, req, { user, session });
 		if (!(await hasPlanOverWss(user, session))) {
 			ws.close(4003, "Subscribe to a plan to use Dokploy");
 			return;
@@ -256,7 +265,7 @@ const subscribeStatsTopic = (
 					let payload: string;
 					if (meta.appName === "dokploy" && !meta.serviceId) {
 						const stat = await getHostSystemStats();
-						const data = await recordAdvancedStats(stat, meta.appName);
+						const data = await recordAdvancedStats(stat, meta.appName, true);
 						payload = JSON.stringify({ data });
 					} else {
 						const filter = {
@@ -273,7 +282,7 @@ const subscribeStatsTopic = (
 								],
 							}),
 							...(meta.appType === "docker-compose" && {
-								name: [meta.appName],
+								name: [`^/${meta.appName}$`],
 								...(meta.serviceAppName && {
 									label: [`com.docker.compose.project=${meta.serviceAppName}`],
 								}),
@@ -284,7 +293,12 @@ const subscribeStatsTopic = (
 							filters: JSON.stringify(filter),
 						});
 
-						const container = containers[0];
+						const container =
+							meta.appType === "docker-compose"
+								? containers.find(
+										(c) => !c.Names || c.Names.includes(`/${meta.appName}`),
+									)
+								: containers[0];
 						if (container?.State !== "running") {
 							const remoteNode = await findRemoteSwarmNode(
 								meta.appName,
@@ -298,7 +312,9 @@ const subscribeStatsTopic = (
 								: "Container not running";
 							for (const client of newTopic.subscribers) {
 								if (client.readyState === client.OPEN) {
-									client.close(4000, reason);
+									try {
+										client.close(4000, reason);
+									} catch {}
 								}
 							}
 							return;
@@ -312,7 +328,7 @@ const subscribeStatsTopic = (
 							return;
 						}
 						const stat = JSON.parse(stdout);
-						const data = await recordAdvancedStats(stat, meta.appName);
+						const data = await recordAdvancedStats(stat, meta.appName, false);
 						payload = JSON.stringify({ data });
 					}
 
@@ -329,7 +345,9 @@ const subscribeStatsTopic = (
 						error instanceof Error ? error.message : String(error ?? "error");
 					for (const client of newTopic.subscribers) {
 						if (client.readyState === client.OPEN) {
-							client.close(4000, `Error: ${msg}`.slice(0, 123));
+							try {
+								client.close(4000, `Error: ${msg}`.slice(0, 123));
+							} catch {}
 						}
 					}
 				} finally {

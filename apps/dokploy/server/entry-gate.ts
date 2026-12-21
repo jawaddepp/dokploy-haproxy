@@ -168,21 +168,37 @@ const isWebhookBypass = (
 };
 
 const isLoopbackHealthBypass = (
+	req: http.IncomingMessage,
 	isLoopback: boolean,
 	pathname: string,
 ): boolean => {
 	if (!isLoopback) return false;
+	// Never bypass the stealth gate if the request arrived via a local reverse proxy forwarding remote traffic.
+	if (
+		req.headers["x-forwarded-for"] ||
+		req.headers.forwarded ||
+		req.headers["cf-connecting-ip"]
+	) {
+		return false;
+	}
 	return pathname === "/api/health" || pathname === "/api/trpc/settings.health";
 };
 
-const sendStealthNotFound = (res: http.ServerResponse) => {
+const sendStealthNotFound = (
+	req: http.IncomingMessage,
+	res: http.ServerResponse,
+) => {
 	res.writeHead(404, {
 		"Content-Type": "text/plain; charset=utf-8",
 		"Content-Length": "9",
 		"Cache-Control": "no-store",
 		"X-Robots-Tag": "noindex, nofollow",
 	});
-	res.end("Not Found");
+	if ((req.method ?? "GET").toUpperCase() === "HEAD") {
+		res.end();
+	} else {
+		res.end("Not Found");
+	}
 };
 
 export const createEntryGate = (options: {
@@ -238,7 +254,7 @@ export const createEntryGate = (options: {
 				safeEqual(pathname, expectedPathSlash);
 			if (matchesEntry) {
 				if (method !== "GET" && method !== "HEAD") {
-					sendStealthNotFound(res);
+					sendStealthNotFound(req, res);
 					return true;
 				}
 				const secureAttr = isHttpsRequest(req.headers["x-forwarded-proto"])
@@ -256,7 +272,7 @@ export const createEntryGate = (options: {
 				return true;
 			}
 
-			if (isLoopbackHealthBypass(isLoopback, pathname)) {
+			if (isLoopbackHealthBypass(req, isLoopback, pathname)) {
 				return false;
 			}
 
@@ -268,7 +284,7 @@ export const createEntryGate = (options: {
 				return false;
 			}
 
-			sendStealthNotFound(res);
+			sendStealthNotFound(req, res);
 			return true;
 		},
 		isUpgradeAllowed: (req) => hasValidCookie(req),
@@ -293,6 +309,9 @@ export const installEntryGateOnUpgrade = (
 			const socket = args[1] as Duplex | undefined;
 			if (!req || !gate.isUpgradeAllowed(req)) {
 				if (socket && !socket.destroyed) {
+					if (socket.listenerCount("error") === 0) {
+						socket.on("error", () => {});
+					}
 					const payload =
 						"HTTP/1.1 404 Not Found\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: 9\r\nConnection: close\r\n\r\nNot Found";
 					if (socket.writable) {

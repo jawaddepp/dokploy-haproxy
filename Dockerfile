@@ -22,8 +22,10 @@ RUN --mount=type=cache,id=pnpm,target=/pnpm/store \
 RUN cd /prod/app/node_modules/.pnpm && rm -rf \
     next@* @next+* prisma@* @prisma+* effect@* typescript@* @typescript+* \
     @electric-sql+pglite@* better-sqlite3@* sharp@* @img+* rolldown@* @rolldown+* drizzle-kit@* \
-    bcrypt@* node-pty@* cpu-features@* \
-    && rm -rf /prod/app/node_modules/bcrypt /prod/app/node_modules/node-pty /prod/app/node_modules/cpu-features
+    bcrypt@* node-pty@* cpu-features@* nan@* \
+    ssh2@*/node_modules/ssh2/lib/protocol/crypto/build \
+    && rm -rf /prod/app/node_modules/bcrypt /prod/app/node_modules/node-pty /prod/app/node_modules/cpu-features /prod/app/node_modules/nan \
+    && find /prod/app/node_modules -name '*.node' -delete
 
 # Pure Bun production runtime — zero Node.js / V8 / pnpm / tsx / C++ addons.
 FROM oven/bun:1.5.0-slim AS dokploy
@@ -32,13 +34,15 @@ ENV NODE_ENV=production
 ENV DEBIAN_FRONTEND=noninteractive
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    ca-certificates tini procps curl unzip zip apache2-utils iproute2 rsync git git-lfs openssh-client \
+    ca-certificates tzdata tini procps curl unzip zip apache2-utils iproute2 rsync git git-lfs openssh-client \
     && git lfs install \
     && rm -rf /var/lib/apt/lists/*
 
 # Dokploy drives the host's Docker through the mounted socket: the CLI and its plugins are enough, no engine.
+ARG DOCKER_APT_GPG_SHA256=1500c1f56fa9e26b9b8f42452a553675796ade0807cdce11975eb98170b3a570
 RUN install -m 0755 -d /etc/apt/keyrings \
     && curl -fsSL https://download.docker.com/linux/debian/gpg -o /etc/apt/keyrings/docker.asc \
+    && echo "${DOCKER_APT_GPG_SHA256}  /etc/apt/keyrings/docker.asc" | sha256sum -c - \
     && chmod a+r /etc/apt/keyrings/docker.asc \
     && . /etc/os-release \
     && echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/debian ${VERSION_CODENAME} stable" > /etc/apt/sources.list.d/docker.list \
@@ -98,9 +102,9 @@ LABEL org.opencontainers.image.title="dokploy-haproxy-panel" \
 EXPOSE 3000
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=60s --retries=5 \
-  CMD sh -c 'curl -fs --max-time 4 "http://127.0.0.1:${PORT:-3000}/api/trpc/settings.health" >/dev/null' || exit 1
+  CMD ["sh", "-c", "curl -fs --max-time 4 \"http://127.0.0.1:${PORT:-3000}/api/trpc/settings.health\" >/dev/null"]
 
-# tini reaps HEALTHCHECK child processes cleanly as PID 1.
-ENTRYPOINT ["/usr/bin/tini", "--"]
+# tini -g reaps child processes and forwards signals to the entire process group as PID 1.
+ENTRYPOINT ["/usr/bin/tini", "-g", "--"]
 
 CMD ["sh", "-c", "bun dist-server/wait-for-postgres.mjs && bun dist-server/migration.mjs && exec bun dist-server/server.mjs"]

@@ -14,7 +14,57 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
-const maxConfigFileBytes = 4 * 1024 * 1024
+const (
+	maxConfigFileBytes = 4 * 1024 * 1024
+	maxYAMLNodes       = 50000
+	maxYAMLDepth       = 32
+	maxYAMLAliases     = 64
+)
+
+// unmarshalYAMLBounded decodes YAML with strict structural limits on node count,
+// nesting depth, and alias count to prevent billion-laughs YAML DoS attacks.
+func unmarshalYAMLBounded(raw []byte, dst any) error {
+	var root yaml.Node
+	if err := yaml.Unmarshal(raw, &root); err != nil {
+		return err
+	}
+	if root.Kind == 0 {
+		return nil
+	}
+	nodes := 0
+	aliases := 0
+	var walk func(n *yaml.Node, depth int) error
+	walk = func(n *yaml.Node, depth int) error {
+		if n == nil {
+			return nil
+		}
+		if depth > maxYAMLDepth {
+			return fmt.Errorf("YAML nesting depth exceeds limit (%d)", maxYAMLDepth)
+		}
+		nodes++
+		if nodes > maxYAMLNodes {
+			return fmt.Errorf("YAML node count exceeds limit (%d)", maxYAMLNodes)
+		}
+		if n.Kind == yaml.AliasNode {
+			aliases++
+			if aliases > maxYAMLAliases {
+				return fmt.Errorf("YAML alias count exceeds limit (%d)", maxYAMLAliases)
+			}
+			// Do not follow n.Alias recursively here; alias expansion count is bounded above.
+			return nil
+		}
+		for _, child := range n.Content {
+			if err := walk(child, depth+1); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	if err := walk(&root, 0); err != nil {
+		return err
+	}
+	return root.Decode(dst)
+}
 
 type cachedDynamicFile struct {
 	identity string
@@ -97,10 +147,25 @@ func LoadStaticConfigGuarded(path string, hadPrevious bool) (*StaticConfig, erro
 
 	raw, _, err := readRegularFileBounded(path, maxConfigFileBytes)
 	if err != nil {
-		if os.IsNotExist(err) {
-			return cfg, nil
+		if os.IsNotExist(err) && hadPrevious {
+			for attempt := 0; attempt < 2; attempt++ {
+				time.Sleep(50 * time.Millisecond)
+				if retryRaw, _, retryErr := readRegularFileBounded(path, maxConfigFileBytes); retryErr == nil {
+					raw = retryRaw
+					err = nil
+					break
+				}
+			}
 		}
-		return nil, fmt.Errorf("read static config %s: %w", path, err)
+		if err != nil {
+			if os.IsNotExist(err) {
+				if hadPrevious {
+					return nil, fmt.Errorf("static config %s temporarily missing (retaining previous configuration)", path)
+				}
+				return cfg, nil
+			}
+			return nil, fmt.Errorf("read static config %s: %w", path, err)
+		}
 	}
 
 	if len(strings.TrimSpace(string(raw))) == 0 {
@@ -122,7 +187,7 @@ func LoadStaticConfigGuarded(path string, hadPrevious bool) (*StaticConfig, erro
 	}
 
 	parsed := &StaticConfig{}
-	if err := yaml.Unmarshal(raw, parsed); err != nil {
+	if err := unmarshalYAMLBounded(raw, parsed); err != nil {
 		return nil, fmt.Errorf("parse static config %s: %w", path, err)
 	}
 
@@ -144,10 +209,22 @@ func LoadTuningConfig(path string) (*TuningConfig, error) {
 func LoadTuningConfigGuarded(path string, hadPrevious bool) (*TuningConfig, error) {
 	raw, _, err := readRegularFileBounded(path, maxConfigFileBytes)
 	if err != nil {
-		if os.IsNotExist(err) {
-			return nil, nil
+		if os.IsNotExist(err) && hadPrevious {
+			for attempt := 0; attempt < 2; attempt++ {
+				time.Sleep(50 * time.Millisecond)
+				if retryRaw, _, retryErr := readRegularFileBounded(path, maxConfigFileBytes); retryErr == nil {
+					raw = retryRaw
+					err = nil
+					break
+				}
+			}
 		}
-		return nil, fmt.Errorf("read tuning config %s: %w", path, err)
+		if err != nil {
+			if os.IsNotExist(err) {
+				return nil, nil
+			}
+			return nil, fmt.Errorf("read tuning config %s: %w", path, err)
+		}
 	}
 	if len(strings.TrimSpace(string(raw))) == 0 {
 		if hadPrevious {
@@ -167,7 +244,7 @@ func LoadTuningConfigGuarded(path string, hadPrevious bool) (*TuningConfig, erro
 		}
 	}
 	var tuning TuningConfig
-	if err := yaml.Unmarshal(raw, &tuning); err != nil {
+	if err := unmarshalYAMLBounded(raw, &tuning); err != nil {
 		return nil, fmt.Errorf("parse tuning config %s: %w", path, err)
 	}
 	if err := tuning.ValidateLimits(); err != nil {
@@ -250,16 +327,26 @@ func LoadDynamicDir(dir string) *LoadResult {
 			continue
 		}
 		if len(strings.TrimSpace(string(raw))) == 0 {
-			// Guard against non-atomic truncate-then-write: if this file previously held valid routes,
-			// wait briefly and re-read once before treating it as intentionally empty.
+			// Guard against non-atomic truncate-then-write (e.g. SFTP/editor write): retry up to 3x50ms
+			// if this file previously held valid routes, and retain the last-known-good routes if it stays blank.
 			if hit && !cached.empty {
-				time.Sleep(50 * time.Millisecond)
-				if retryRaw, retryFi, retryErr := readRegularFileBounded(cleanPath, maxConfigFileBytes); retryErr == nil && len(strings.TrimSpace(string(retryRaw))) > 0 {
-					raw, fi = retryRaw, retryFi
+				for attempt := 0; attempt < 3; attempt++ {
+					time.Sleep(50 * time.Millisecond)
+					if retryRaw, retryFi, retryErr := readRegularFileBounded(cleanPath, maxConfigFileBytes); retryErr == nil && len(strings.TrimSpace(string(retryRaw))) > 0 {
+						raw, fi = retryRaw, retryFi
+						break
+					}
 				}
 			}
 		}
 		if len(strings.TrimSpace(string(raw))) == 0 {
+			if hit && !cached.empty {
+				res.Errors = append(res.Errors, fmt.Sprintf("empty %s: unexpectedly blank (retaining previous routes)", f))
+				res.Files = append(res.Files, f)
+				docCopy := cached.doc
+				MergeDynamic(res.Dynamic, &docCopy, "file")
+				continue
+			}
 			dynamicCacheMu.Lock()
 			dynamicCache[cleanPath] = cachedDynamicFile{
 				identity: FileIdentity(fi),
@@ -269,7 +356,7 @@ func LoadDynamicDir(dir string) *LoadResult {
 			continue
 		}
 		var doc DynamicConfig
-		if parseErr := yaml.Unmarshal(raw, &doc); parseErr != nil {
+		if parseErr := unmarshalYAMLBounded(raw, &doc); parseErr != nil {
 			res.Errors = append(res.Errors, fmt.Sprintf("parse %s: %v", f, parseErr))
 			// Retain last-known-good routes for this file so a malformed/partial write never drops live traffic to 404.
 			if hit && !cached.empty {
@@ -507,8 +594,8 @@ func mergeTCPServers(existing, incoming []TCPServer) []TCPServer {
 	return out
 }
 
-// ResolveRef resolves a possibly unqualified service/middleware reference within a router's provider scope,
-// falling back to @file and any matching bare name for 100% Traefik compatibility.
+// ResolveRef resolves a possibly unqualified service/middleware reference within a router's provider scope.
+// Trusted @file callers NEVER fall back to untrusted @docker or @swarm items.
 func ResolveRef[T any](items map[string]T, ref, defaultProvider string) (string, T, bool) {
 	var zero T
 	if ref == "" {
@@ -532,7 +619,11 @@ func ResolveRef[T any](items map[string]T, ref, defaultProvider string) (string,
 	if v, ok := items[ref]; ok {
 		return ref, v, true
 	}
-	// Deterministic fallback across providers
+	// Trusted @file callers must never silently resolve unqualified names into untrusted @docker/@swarm providers.
+	if !isUntrustedProvider(defaultProvider) {
+		return "", zero, false
+	}
+	// Deterministic fallback across non-file providers only when caller is already untrusted
 	keys := make([]string, 0, len(items))
 	prefix := ref + "@"
 	for k := range items {
@@ -543,6 +634,52 @@ func ResolveRef[T any](items map[string]T, ref, defaultProvider string) (string,
 	sort.Strings(keys)
 	if len(keys) > 0 {
 		return keys[0], items[keys[0]], true
+	}
+	return "", zero, false
+}
+
+// ResolveMiddlewareRef resolves a middleware reference while enforcing strict trust-boundary isolation:
+// - Trusted @file routers/chains only resolve @file (or explicitly qualified) middlewares, never implicit @docker/@swarm.
+// - Untrusted docker/swarm routers/chains may resolve middlewares in their own provider or shared @file middlewares,
+//   never cross-untrusted providers (e.g. docker cannot steal swarm middleware or vice versa).
+func ResolveMiddlewareRef[T any](items map[string]T, ref, defaultProvider string) (string, T, bool) {
+	var zero T
+	if ref == "" {
+		return "", zero, false
+	}
+	if isUntrustedProvider(defaultProvider) {
+		if strings.Contains(ref, "@") {
+			parts := strings.SplitN(ref, "@", 2)
+			if parts[1] != defaultProvider && parts[1] != "file" {
+				return "", zero, false
+			}
+			if v, ok := items[ref]; ok {
+				return ref, v, true
+			}
+			return "", zero, false
+		}
+		if v, ok := items[ref+"@"+defaultProvider]; ok {
+			return ref + "@" + defaultProvider, v, true
+		}
+		if v, ok := items[ref+"@file"]; ok {
+			return ref + "@file", v, true
+		}
+		if v, ok := items[ref]; ok {
+			return ref, v, true
+		}
+		return "", zero, false
+	}
+	if strings.Contains(ref, "@") {
+		if v, ok := items[ref]; ok {
+			return ref, v, true
+		}
+		return "", zero, false
+	}
+	if v, ok := items[ref+"@file"]; ok {
+		return ref + "@file", v, true
+	}
+	if v, ok := items[ref]; ok {
+		return ref, v, true
 	}
 	return "", zero, false
 }

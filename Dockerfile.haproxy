@@ -1,3 +1,4 @@
+# syntax=docker/dockerfile:1
 ARG HAPROXY_VERSION=3.5.1
 
 FROM --platform=$BUILDPLATFORM golang:1.27.5-alpine AS builder
@@ -17,6 +18,7 @@ RUN --mount=type=cache,target=/go/pkg/mod \
     -o /out/dokploy-haproxy-ctrl ./cmd/dokploy-haproxy-ctrl
 
 FROM haproxy:${HAPROXY_VERSION}-alpine AS runtime
+# syntax=docker/dockerfile:1
 ARG HAPROXY_VERSION=3.5.1
 USER root
 

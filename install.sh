@@ -44,29 +44,59 @@ command_exists() {
 
 rand_hex() {
     bytes="${1:-32}"
+    expected_len=$((bytes * 2))
+    out=""
     if command_exists openssl; then
-        openssl rand -hex "$bytes"
+        out="$(openssl rand -hex "$bytes" 2>/dev/null | tr -dc '0-9a-fA-F' | head -c "$expected_len" || true)"
     elif [ -r /dev/urandom ]; then
-        od -An -tx1 -N "$bytes" /dev/urandom | tr -d ' \n'
+        out="$(od -An -tx1 -N "$bytes" /dev/urandom 2>/dev/null | tr -dc '0-9a-fA-F' | head -c "$expected_len" || true)"
     else
         fail "Neither openssl nor /dev/urandom is available to generate secure secrets."
     fi
+    if [ "$(printf '%s' "$out" | wc -c | tr -d ' ')" -ne "$expected_len" ]; then
+        fail "Failed to generate ${bytes} random bytes of entropy."
+    fi
+    printf '%s\n' "$out"
 }
 
 rand_magic_path() {
-    if command_exists openssl; then
-        openssl rand -base64 36 | tr -dc 'A-Za-z0-9' | head -c 24
-    elif [ -r /dev/urandom ]; then
-        LC_ALL=C tr -dc 'A-Za-z0-9' </dev/urandom | head -c 24
-    else
-        fail "Cannot generate random magic entry path."
-    fi
+    attempt=0
+    while [ "$attempt" -lt 5 ]; do
+        if command_exists openssl; then
+            out="$(openssl rand -base64 48 2>/dev/null | LC_ALL=C tr -dc 'A-Za-z0-9' | head -c 24 || true)"
+        elif [ -r /dev/urandom ]; then
+            out="$(dd if=/dev/urandom bs=256 count=1 2>/dev/null | LC_ALL=C tr -dc 'A-Za-z0-9' | head -c 24 || true)"
+        else
+            fail "Cannot generate random magic entry path."
+        fi
+        if [ "$(printf '%s' "$out" | wc -c | tr -d ' ')" -eq 24 ]; then
+            printf '%s' "$out"
+            return 0
+        fi
+        attempt=$((attempt + 1))
+    done
+    fail "Failed to generate a 24-character random magic entry path."
 }
 
-normalize_and_validate_entry_path() {
+has_crlf() {
+    val="$1"
+    nl="$(printf '\n_')"
+    nl="${nl%_}"
+    cr="$(printf '\r')"
+    case "$val" in
+        *"$nl"*|*"$cr"*) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+normalize_and_validate_entry_path() (
     raw="$1"
-    cleaned="$(printf '%s' "$raw" | sed 's:^/*::; s:/*$::')"
+    if has_crlf "$raw"; then
+        fail "DOKPLOY_ENTRY_PATH must not contain newline or carriage-return characters."
+    fi
     LC_ALL=C
+    export LC_ALL
+    cleaned="$(printf '%s' "$raw" | sed 's:^/*::; s:/*$::')"
     case "$cleaned" in
         *[!A-Za-z0-9._~-]*|"")
             fail "DOKPLOY_ENTRY_PATH must contain only [A-Za-z0-9._~-] characters (no slashes or spaces)."
@@ -76,86 +106,215 @@ normalize_and_validate_entry_path() {
     if [ "$len" -lt 8 ] || [ "$len" -gt 128 ]; then
         fail "DOKPLOY_ENTRY_PATH must be between 8 and 128 characters long (got ${len})."
     fi
-    lower="$(printf '%s' "$cleaned" | LC_ALL=C tr '[:upper:]' '[:lower:]')"
+    lower="$(printf '%s' "$cleaned" | tr '[:upper:]' '[:lower:]')"
     case "$lower" in
         api|assets|dashboard|register|login|logout|swagger|invitation|accept-invitation|reset-password|send-reset-password|sign-in-requirement|ownership-transfer|drawer-logs|docker-container-logs|docker-container-terminal|docker-stats|terminal|listen-deployment|sandbox-exec|.well-known)
             fail "DOKPLOY_ENTRY_PATH '${cleaned}' is a reserved route name. Choose another value."
             ;;
     esac
     printf '%s' "$cleaned"
+)
+
+is_valid_port() {
+    val="$1"
+    [ -n "$val" ] || return 1
+    has_crlf "$val" && return 1
+    printf '%s\n' "$val" | awk 'NR==1 && $0 ~ /^[1-9][0-9]*$/ && $0+0 <= 65535 { ok=1 } NR>1 { ok=0 } END { exit !ok }'
+}
+
+is_valid_ipv4() {
+    val="$1"
+    [ -n "$val" ] || return 1
+    has_crlf "$val" && return 1
+    printf '%s\n' "$val" | awk -F. '
+        NR==1 && NF==4 {
+            ok = 1
+            for (i = 1; i <= 4; i++) {
+                if ($i !~ /^(0|[1-9][0-9]*)$/ || $i+0 > 255) ok = 0
+            }
+        }
+        NR>1 { ok = 0 }
+        END { exit !ok }
+    '
+}
+
+is_valid_ipv6() {
+    val="$1"
+    [ -n "$val" ] || return 1
+    has_crlf "$val" && return 1
+    printf '%s\n' "$val" | awk '
+        function valid_v4(s,    a, n, i) {
+            n = split(s, a, ".")
+            if (n != 4) return 0
+            for (i = 1; i <= 4; i++) {
+                if (a[i] !~ /^(0|[1-9][0-9]*)$/ || a[i]+0 > 255) return 0
+            }
+            return 1
+        }
+        function valid_hextet(h) {
+            return (h ~ /^[0-9a-fA-F]{1,4}$/)
+        }
+        NR==1 {
+            s = $0
+            if (s !~ /^[0-9a-fA-F:.]+$/ || index(s, ":::") > 0 || index(s, ":") == 0) { ok = 0; next }
+            if (s == "::") { ok = 1; next }
+            if ((substr(s, 1, 1) == ":" && substr(s, 1, 2) != "::") ||
+                (substr(s, length(s), 1) == ":" && substr(s, length(s)-1, 2) != "::")) {
+                ok = 0; next
+            }
+            pos = index(s, "::")
+            has_dc = 0
+            if (pos > 0) {
+                has_dc = 1
+                left = substr(s, 1, pos - 1)
+                right = substr(s, pos + 2)
+                if (index(right, "::") > 0 || index(left, ".") > 0) { ok = 0; next }
+            } else {
+                left = s
+                right = ""
+            }
+            groups = 0
+            ok = 1
+            if (left != "") {
+                nl = split(left, la, ":")
+                for (i = 1; i <= nl; i++) {
+                    if (i == nl && !has_dc && index(la[i], ".") > 0) {
+                        if (!valid_v4(la[i])) { ok = 0; break }
+                        groups += 2
+                    } else if (valid_hextet(la[i])) {
+                        groups += 1
+                    } else {
+                        ok = 0; break
+                    }
+                }
+            }
+            if (ok && right != "") {
+                nr = split(right, ra, ":")
+                for (i = 1; i <= nr; i++) {
+                    if (i == nr && index(ra[i], ".") > 0) {
+                        if (!valid_v4(ra[i])) { ok = 0; break }
+                        groups += 2
+                    } else if (valid_hextet(ra[i])) {
+                        groups += 1
+                    } else {
+                        ok = 0; break
+                    }
+                }
+            }
+            if (ok) {
+                if (has_dc) {
+                    if (groups >= 8) ok = 0
+                } else {
+                    if (groups != 8) ok = 0
+                }
+            }
+        }
+        NR>1 { ok = 0 }
+        END { exit !ok }
+    '
 }
 
 is_valid_ip() {
-    val="$1"
-    if [ -z "$val" ]; then
-        return 1
-    fi
-    # Reject embedded CR/LF so multiline input can never fool line-oriented validators.
-    nl="$(printf '\n_')"
-    nl="${nl%_}"
-    cr="$(printf '\r')"
-    case "$val" in
-        *"$nl"*|*"$cr"*) return 1 ;;
-    esac
-    # Strict IPv4 validation (four 0..255 octets)
-    if printf '%s\n' "$val" | awk -F. 'NF==4 { for(i=1;i<=4;i++){ if($i !~ /^[0-9]+$/ || $i+0 < 0 || $i+0 > 255) exit 1 } exit 0 } { exit 1 }'; then
-        return 0
-    fi
-    # Strict IPv6 literal validation (hex digits + colons, at least one hex digit, no ":::", at most one "::")
-    case "$val" in
-        *:*:*)
-            case "$val" in
-                *[!0-9a-fA-F:]*|*:::*) return 1 ;;
-                *[0-9a-fA-F]*)
-                    # Reject more than one "::" compression group
-                    rest="${val#*::}"
-                    if [ "$rest" != "$val" ]; then
-                        case "$rest" in
-                            *::*) return 1 ;;
-                        esac
-                    fi
-                    return 0
-                    ;;
-                *) return 1 ;;
-            esac
-            ;;
-    esac
-    return 1
+    is_valid_ipv4 "$1" || is_valid_ipv6 "$1"
 }
+
+is_valid_iface() (
+    val="$1"
+    [ -n "$val" ] || exit 1
+    has_crlf "$val" && exit 1
+    LC_ALL=C
+    export LC_ALL
+    case "$val" in
+        -*|*[!A-Za-z0-9._-]*) exit 1 ;;
+        [A-Za-z0-9]*)
+            len="$(printf '%s' "$val" | wc -c | tr -d ' ')"
+            [ "$len" -ge 1 ] && [ "$len" -le 15 ] && exit 0
+            exit 1
+            ;;
+        *) exit 1 ;;
+    esac
+)
 
 is_valid_advertise_addr() {
     val="$1"
-    if [ -z "$val" ]; then
-        return 1
-    fi
+    [ -n "$val" ] || return 1
+    has_crlf "$val" && return 1
+    case "$val" in
+        -*) return 1 ;;
+    esac
     if is_valid_ip "$val"; then
         return 0
     fi
-    # Accept [ipv6]:port or ipv4:port forms supported by docker swarm init
+    # Accept [ipv6]:port, ipv4:port, or iface:port forms supported by docker swarm init
     case "$val" in
         \[*\]:*)
             ip_part="${val#\[}"
             ip_part="${ip_part%\]:*}"
             port_part="${val##*\]:}"
-            if is_valid_ip "$ip_part" && printf '%s\n' "$port_part" | awk '$0 ~ /^[0-9]+$/ && $0+0 >= 1 && $0+0 <= 65535 { exit 0 } { exit 1 }'; then
-                return 0
-            fi
-            return 1
+            is_valid_ipv6 "$ip_part" && is_valid_port "$port_part"
+            return $?
             ;;
         *:*)
-            ip_part="${val%:*}"
+            host_part="${val%:*}"
             port_part="${val##*:}"
-            if is_valid_ip "$ip_part" && printf '%s\n' "$port_part" | awk '$0 ~ /^[0-9]+$/ && $0+0 >= 1 && $0+0 <= 65535 { exit 0 } { exit 1 }'; then
+            if is_valid_port "$port_part" && (is_valid_ipv4 "$host_part" || is_valid_iface "$host_part"); then
                 return 0
             fi
             return 1
             ;;
     esac
     # Accept Linux network interface names (e.g. eth0, ens3, wg0)
-    case "$val" in
-        *[!A-Za-z0-9._:-]*) return 1 ;;
-        *) return 0 ;;
-    esac
+    is_valid_iface "$val"
+}
+
+format_preserved_ports() {
+    awk -F'|' '
+        NF == 3 {
+            hip = $1
+            hport = $2
+            tproto = $3
+            if (hport !~ /^[1-9][0-9]*$/ || hport+0 > 65535) next
+            if (tproto == "80/tcp" || tproto == "443/tcp" || tproto == "443/udp") next
+            split(tproto, tp, "/")
+            proto = (tp[2] != "" ? tp[2] : "tcp")
+            if ((hport == "80" && proto == "tcp") || (hport == "443" && (proto == "tcp" || proto == "udp"))) next
+            if (hip == "" || hip == "0.0.0.0" || hip == "::") {
+                spec = hport ":" tproto
+            } else if (index(hip, ":") > 0 && substr(hip, 1, 1) != "[") {
+                spec = "[" hip "]:" hport ":" tproto
+            } else {
+                spec = hip ":" hport ":" tproto
+            }
+            if (!seen[spec]++) print spec
+        }
+    '
+}
+
+filter_preserved_env() {
+    base_env_file="$1"
+    awk -v RS="$(printf '\036')" '
+        FNR == NR {
+            if (length($0) > 0) base[$0] = 1
+            next
+        }
+        length($0) == 0 { next }
+        {
+            if ($0 in base) next
+            eq = index($0, "=")
+            if (eq <= 1) next
+            key = substr($0, 1, eq - 1)
+            if (key == "PATH" || key == "DOKPLOY_ENTRY_ALLOW_WEBHOOKS" ||
+                key == "HAPROXY_VERSION" || key == "HAPROXY_SHA256" ||
+                key == "HAPROXY_URL" || key == "HAPROXY_UID" || key == "HAPROXY_GID") {
+                next
+            }
+            if (index($0, "\n") > 0 || index($0, "\r") > 0) {
+                printf "Skipping multiline proxy env var '\''%s'\'' (not supported by --env-file); re-apply via Dokploy UI if needed.\n", key > "/dev/stderr"
+                next
+            }
+            if (!seen_key[key]++) print $0
+        }
+    ' "$base_env_file" -
 }
 
 detect_private_ip() {
@@ -359,6 +518,19 @@ pull_or_build_images() {
 }
 
 main() {
+    ENTRY_STAGE_FILE=""
+    ENTRY_YML_TMP=""
+    PRESERVED_PROXY_ENV_FILE=""
+    BASE_PROXY_ENV_FILE=""
+    cleanup_main() {
+        [ -n "${ENTRY_STAGE_FILE:-}" ] && rm -f "$ENTRY_STAGE_FILE"
+        [ -n "${ENTRY_YML_TMP:-}" ] && rm -f "$ENTRY_YML_TMP"
+        [ -n "${PRESERVED_PROXY_ENV_FILE:-}" ] && rm -f "$PRESERVED_PROXY_ENV_FILE"
+        [ -n "${BASE_PROXY_ENV_FILE:-}" ] && rm -f "$BASE_PROXY_ENV_FILE"
+    }
+    trap cleanup_main EXIT
+    trap 'exit 1' HUP INT TERM
+
     if [ "$(id -u)" -ne 0 ]; then
         fail "This installer must be run as root (use: curl -sSL ... | sudo sh)."
     fi
@@ -403,7 +575,13 @@ main() {
     else
         PRIVATE_IP="$(detect_private_ip)"
     fi
-    PUBLIC_IP="${PUBLIC_IP:-$(detect_public_ip)}"
+    if [ -n "${PUBLIC_IP:-}" ]; then
+        if ! is_valid_ip "$PUBLIC_IP"; then
+            fail "Invalid PUBLIC_IP ('${PUBLIC_IP}'). Provide a valid IPv4 or IPv6 address."
+        fi
+    else
+        PUBLIC_IP="$(detect_public_ip)"
+    fi
     ADVERTISE_ADDR="${ADVERTISE_ADDR:-${PRIVATE_IP:-${PUBLIC_IP}}}"
     if ! is_valid_advertise_addr "$ADVERTISE_ADDR"; then
         fail "Could not detect a valid advertise address ('${ADVERTISE_ADDR}'). Re-run with ADVERTISE_ADDR=<your-server-ip>."
@@ -419,13 +597,34 @@ main() {
     fi
 
     REQ_NOFILE="${HAPROXY_NOFILE:-1048576}"
-    if ! printf '%s\n' "$REQ_NOFILE" | awk '$0 ~ /^[0-9]+$/ { exit 0 } { exit 1 }'; then
+    if has_crlf "$REQ_NOFILE" || ! printf '%s\n' "$REQ_NOFILE" | awk 'NR==1 && $0 ~ /^[0-9]+$/ { ok=1 } NR>1 { ok=0 } END { exit !ok }'; then
         fail "HAPROXY_NOFILE must be a non-negative integer (got '${REQ_NOFILE}')."
     fi
 
+    # Detect active existing proxy source (standalone or Swarm, HAProxy or legacy Traefik) to preserve operator settings.
+    PREV_PROXY_KIND=""
+    PREV_PROXY_NAME=""
+    if docker container inspect dokploy-haproxy >/dev/null 2>&1; then
+        PREV_PROXY_KIND="container"
+        PREV_PROXY_NAME="dokploy-haproxy"
+    elif docker container inspect dokploy-traefik >/dev/null 2>&1; then
+        PREV_PROXY_KIND="container"
+        PREV_PROXY_NAME="dokploy-traefik"
+    elif docker service inspect dokploy-haproxy >/dev/null 2>&1; then
+        PREV_PROXY_KIND="service"
+        PREV_PROXY_NAME="dokploy-haproxy"
+    elif docker service inspect dokploy-traefik >/dev/null 2>&1; then
+        PREV_PROXY_KIND="service"
+        PREV_PROXY_NAME="dokploy-traefik"
+    fi
+
     # Preserve existing DOKPLOY_ENTRY_ALLOW_WEBHOOKS from live proxy when not explicitly overridden in env.
-    if [ -z "${DOKPLOY_ENTRY_ALLOW_WEBHOOKS+x}" ] && docker container inspect dokploy-haproxy >/dev/null 2>&1; then
-        prev_wh="$(docker container inspect --format '{{range .Config.Env}}{{println .}}{{end}}' dokploy-haproxy 2>/dev/null | awk -F= '$1=="DOKPLOY_ENTRY_ALLOW_WEBHOOKS"{print $2; exit}' || true)"
+    if [ -z "${DOKPLOY_ENTRY_ALLOW_WEBHOOKS+x}" ] && [ -n "$PREV_PROXY_NAME" ]; then
+        if [ "$PREV_PROXY_KIND" = "container" ]; then
+            prev_wh="$(docker container inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$PREV_PROXY_NAME" 2>/dev/null | awk -F= '$1=="DOKPLOY_ENTRY_ALLOW_WEBHOOKS"{print $2; exit}' || true)"
+        else
+            prev_wh="$(docker service inspect --format '{{range .Spec.TaskTemplate.ContainerSpec.Env}}{{println .}}{{end}}' "$PREV_PROXY_NAME" 2>/dev/null | awk -F= '$1=="DOKPLOY_ENTRY_ALLOW_WEBHOOKS"{print $2; exit}' || true)"
+        fi
         if [ -n "$prev_wh" ]; then
             DOKPLOY_ENTRY_ALLOW_WEBHOOKS="$prev_wh"
         fi
@@ -528,6 +727,8 @@ with open(p, "w") as f:
             else
                 fail "${PG_PASS_FILE} is missing while dokploy-postgres is running. Restore ${PG_PASS_FILE} (or ensure dokploy-postgres is running to recover it) and re-run."
             fi
+        elif docker secret inspect dokploy_postgres_password >/dev/null 2>&1 || docker volume inspect dokploy-postgres >/dev/null 2>&1; then
+            fail "${PG_PASS_FILE} is missing while an existing dokploy-postgres volume or secret is present. Refusing to generate a mismatched password that would break database access. Restore ${PG_PASS_FILE} and re-run."
         else
             (umask 077 && rand_hex 24 > "$PG_PASS_FILE")
             chmod 600 "$PG_PASS_FILE"
@@ -536,20 +737,20 @@ with open(p, "w") as f:
     chmod 600 "$PG_PASS_FILE"
 
     if [ ! -s "$AUTH_SECRET_FILE" ]; then
-        if docker secret inspect dokploy_better_auth_secret >/dev/null 2>&1; then
-            # Never generate a mismatched auth secret while Swarm holds dokploy_better_auth_secret (would cause Edge Ghost Mode cookie lockout).
-            dokploy_cid="$(docker ps --filter "name=^/?dokploy\." -q 2>/dev/null | head -n 1 || true)"
-            recovered_auth=""
-            if [ -n "$dokploy_cid" ]; then
-                recovered_auth="$(docker exec "$dokploy_cid" cat /run/secrets/dokploy_better_auth_secret 2>/dev/null | tr -d '\r\n' || true)"
-            fi
-            if [ -n "$recovered_auth" ]; then
-                (umask 077 && printf '%s\n' "$recovered_auth" > "$AUTH_SECRET_FILE")
-                chmod 600 "$AUTH_SECRET_FILE"
-                ok "Recovered existing auth secret from running dokploy container into ${AUTH_SECRET_FILE}."
-            else
-                fail "${AUTH_SECRET_FILE} is missing while Docker secret 'dokploy_better_auth_secret' already exists. Refusing to generate a mismatched secret that would break Ghost Mode. Restore ${AUTH_SECRET_FILE} or remove the stale secret after stopping dokploy."
-            fi
+        recovered_auth=""
+        dokploy_cid="$(docker ps --filter "name=^/?dokploy\." -q 2>/dev/null | head -n 1 || true)"
+        if [ -n "$dokploy_cid" ]; then
+            recovered_auth="$(docker exec "$dokploy_cid" sh -c 'cat /run/secrets/dokploy_better_auth_secret 2>/dev/null || printf "%s" "${BETTER_AUTH_SECRET:-}"' 2>/dev/null | tr -d '\r\n' || true)"
+        fi
+        if [ -z "$recovered_auth" ] && docker service inspect dokploy >/dev/null 2>&1; then
+            recovered_auth="$(docker service inspect --format '{{range .Spec.TaskTemplate.ContainerSpec.Env}}{{println .}}{{end}}' dokploy 2>/dev/null | awk -F= '$1=="BETTER_AUTH_SECRET"{sub(/^BETTER_AUTH_SECRET=/,""); print; exit}' | tr -d '\r\n' || true)"
+        fi
+        if [ -n "$recovered_auth" ]; then
+            (umask 077 && printf '%s\n' "$recovered_auth" > "$AUTH_SECRET_FILE")
+            chmod 600 "$AUTH_SECRET_FILE"
+            ok "Recovered existing auth secret into ${AUTH_SECRET_FILE}."
+        elif docker secret inspect dokploy_better_auth_secret >/dev/null 2>&1; then
+            fail "${AUTH_SECRET_FILE} is missing while Docker secret 'dokploy_better_auth_secret' already exists. Refusing to generate a mismatched secret that would break Ghost Mode. Restore ${AUTH_SECRET_FILE} or remove the stale secret after stopping dokploy."
         else
             (umask 077 && rand_hex 32 > "$AUTH_SECRET_FILE")
             chmod 600 "$AUTH_SECRET_FILE"
@@ -559,9 +760,6 @@ with open(p, "w") as f:
 
     ENTRY_PATH_CHANGED=0
     ENTRY_PATH_GENERATED=0
-    ENTRY_STAGE_FILE=""
-    trap 'if [ -n "${ENTRY_STAGE_FILE:-}" ]; then rm -f "$ENTRY_STAGE_FILE"; fi' EXIT
-    trap 'exit 1' HUP INT TERM
     if [ -n "${DOKPLOY_ENTRY_PATH:-}" ]; then
         MAGIC_PATH="$(normalize_and_validate_entry_path "$DOKPLOY_ENTRY_PATH")"
         if [ -s "$ENTRY_PATH_FILE" ]; then
@@ -586,6 +784,15 @@ with open(p, "w") as f:
         chmod 600 "$ENTRY_PATH_FILE"
         MAGIC_PATH="$(normalize_and_validate_entry_path "$(tr -d '\r\n' < "$ENTRY_PATH_FILE")")"
         ok "Reusing existing fixed secret entry path from ${ENTRY_PATH_FILE}."
+        # Detect out-of-band edits to /etc/dokploy/entry-path vs the currently mounted Swarm secret.
+        dokploy_cid="$(docker ps --filter "name=^/?dokploy\." -q 2>/dev/null | head -n 1 || true)"
+        if [ -n "$dokploy_cid" ]; then
+            live_secret_path="$(docker exec "$dokploy_cid" cat /run/secrets/dokploy_entry_path 2>/dev/null | tr -d '\r\n' || true)"
+            if [ -n "$live_secret_path" ] && [ "$live_secret_path" != "$MAGIC_PATH" ]; then
+                warn "Detected drift between ${ENTRY_PATH_FILE} and Swarm secret dokploy_entry_path; rotating secret to match file."
+                ENTRY_PATH_CHANGED=1
+            fi
+        fi
     else
         MAGIC_PATH="$(rand_magic_path)"
         ENTRY_PATH_CHANGED=1
@@ -642,14 +849,17 @@ http:
 EOF
     fi
 
-    # Route direct server IP traffic on port 80 to Dokploy, where the Stealth Entry Gate
-    # returns 404 for every path except /<MAGIC_PATH>. Hosted project domains are unaffected.
+    # Route direct server IP traffic on port 80 through HAProxy's Edge Ghost Mode,
+    # which silently drops unauthorized requests with 0 bytes and forwards only /<MAGIC_PATH>
+    # or sessions carrying the signed gate cookie to Dokploy. Hosted project domains are unaffected.
     ENTRY_RULE="Host(\`$(format_host_literal "$PUBLIC_IP")\`)"
     if [ -n "$PRIVATE_IP" ] && [ "$PRIVATE_IP" != "$PUBLIC_IP" ]; then
         ENTRY_RULE="${ENTRY_RULE} || Host(\`$(format_host_literal "$PRIVATE_IP")\`)"
     fi
 
-    cat > "${DYNAMIC_DIR}/dokploy-entry.yml" <<EOF
+    ENTRY_YML_TMP="$(mktemp "${DYNAMIC_DIR}/dokploy-entry.yml.XXXXXX")"
+    cat > "$ENTRY_YML_TMP" <<EOF
+# managed-by: dokploy-haproxy-installer
 http:
   routers:
     dokploy-ip-entry:
@@ -665,6 +875,9 @@ http:
         servers:
           - url: "http://dokploy:3000"
 EOF
+    chmod 644 "$ENTRY_YML_TMP"
+    mv -f "$ENTRY_YML_TMP" "${DYNAMIC_DIR}/dokploy-entry.yml"
+    ENTRY_YML_TMP=""
 
     # 4. Pull (or fallback-build) images and preflight container limits BEFORE rotating secrets or removing live services
     pull_or_build_images
@@ -675,7 +888,7 @@ EOF
     probe_target="$REQ_NOFILE"
     if [ "$probe_target" -gt 0 ] 2>/dev/null; then
         nr_open="$(cat /proc/sys/fs/nr_open 2>/dev/null || true)"
-        if printf '%s\n' "$nr_open" | awk '$0 ~ /^[0-9]+$/ && $0+0 > 0 { exit 0 } { exit 1 }'; then
+        if ! has_crlf "$nr_open" && printf '%s\n' "$nr_open" | awk 'NR==1 && $0 ~ /^[0-9]+$/ && $0+0 > 0 { ok=1 } NR>1 { ok=0 } END { exit !ok }'; then
             if [ "$probe_target" -gt "$nr_open" ] 2>/dev/null; then
                 probe_target="$nr_open"
             fi
@@ -707,17 +920,32 @@ EOF
     fi
 
     # Capture any user-configured proxy env vars & extra published ports (e.g. :8080 dashboard, ACME DNS credentials)
-    # BEFORE recreating dokploy-haproxy so idempotent re-runs never discard operator settings.
-    PRESERVED_PROXY_ENV_FILE=""
+    # BEFORE recreating dokploy-haproxy so idempotent re-runs & Traefik migrations never discard operator settings.
     PRESERVED_PROXY_PORTS=""
-    if docker container inspect dokploy-haproxy >/dev/null 2>&1; then
+    if [ -n "$PREV_PROXY_NAME" ]; then
         PRESERVED_PROXY_ENV_FILE="$(umask 077 && mktemp /tmp/dokploy-proxy-env.XXXXXX)"
-        docker container inspect --format '{{range .Config.Env}}{{println .}}{{end}}' dokploy-haproxy 2>/dev/null | \
-            awk -F= 'NF && $1!="PATH" && $1!="DOKPLOY_ENTRY_ALLOW_WEBHOOKS" && $1!="HAPROXY_VERSION" && $1!="HAPROXY_SHA256" && $1!="HAPROXY_URL" && $1!="HAPROXY_UID" && $1!="HAPROXY_GID" { print }' > "$PRESERVED_PROXY_ENV_FILE" || true
-        PRESERVED_PROXY_PORTS="$(docker container inspect --format '{{range $p, $conf := .HostConfig.PortBindings}}{{range $conf}}{{if .HostPort}}{{.HostPort}}:{{$p}} {{end}}{{end}}{{end}}' dokploy-haproxy 2>/dev/null | \
-            tr ' ' '\n' | awk 'NF && $0!="80:80/tcp" && $0!="443:443/tcp" && $0!="443:443/udp" && !seen[$0]++' || true)"
+        BASE_PROXY_ENV_FILE="$(umask 077 && mktemp /tmp/dokploy-proxy-base-env.XXXXXX)"
+        RS_CHAR="$(printf '\036')"
+        if [ "$PREV_PROXY_KIND" = "container" ]; then
+            old_img="$(docker container inspect --format '{{.Image}}' "$PREV_PROXY_NAME" 2>/dev/null || true)"
+            if [ -n "$old_img" ]; then
+                docker image inspect --format "{{range .Config.Env}}{{.}}${RS_CHAR}{{end}}" "$old_img" > "$BASE_PROXY_ENV_FILE" 2>/dev/null || true
+            fi
+            docker container inspect --format "{{range .Config.Env}}{{.}}${RS_CHAR}{{end}}" "$PREV_PROXY_NAME" 2>/dev/null | \
+                filter_preserved_env "$BASE_PROXY_ENV_FILE" > "$PRESERVED_PROXY_ENV_FILE" || true
+            PRESERVED_PROXY_PORTS="$(docker container inspect --format '{{range $p, $conf := .HostConfig.PortBindings}}{{range $conf}}{{if .HostPort}}{{.HostIp}}|{{.HostPort}}|{{$p}}{{"\n"}}{{end}}{{end}}{{end}}' "$PREV_PROXY_NAME" 2>/dev/null | \
+                format_preserved_ports || true)"
+        else
+            old_img="$(docker service inspect --format '{{.Spec.TaskTemplate.ContainerSpec.Image}}' "$PREV_PROXY_NAME" 2>/dev/null || true)"
+            if [ -n "$old_img" ]; then
+                docker image inspect --format "{{range .Config.Env}}{{.}}${RS_CHAR}{{end}}" "$old_img" > "$BASE_PROXY_ENV_FILE" 2>/dev/null || true
+            fi
+            docker service inspect --format "{{range .Spec.TaskTemplate.ContainerSpec.Env}}{{.}}${RS_CHAR}{{end}}" "$PREV_PROXY_NAME" 2>/dev/null | \
+                filter_preserved_env "$BASE_PROXY_ENV_FILE" > "$PRESERVED_PROXY_ENV_FILE" || true
+            PRESERVED_PROXY_PORTS="$(docker service inspect --format '{{range .Spec.EndpointSpec.Ports}}{{if .PublishedPort}}|{{.PublishedPort}}|{{.TargetPort}}/{{if .Protocol}}{{.Protocol}}{{else}}tcp{{end}}{{"\n"}}{{end}}{{end}}' "$PREV_PROXY_NAME" 2>/dev/null | \
+                format_preserved_ports || true)"
+        fi
     fi
-    trap 'if [ -n "${ENTRY_STAGE_FILE:-}" ]; then rm -f "$ENTRY_STAGE_FILE"; fi; if [ -n "${PRESERVED_PROXY_ENV_FILE:-}" ]; then rm -f "$PRESERVED_PROXY_ENV_FILE"; fi' EXIT
 
     # Build validated docker run argument list cleanly via POSIX positional parameters (preserves spaces in port range).
     set -- \
@@ -739,9 +967,15 @@ EOF
         set -- --env-file "$PRESERVED_PROXY_ENV_FILE" "$@"
     fi
     if [ -n "$PRESERVED_PROXY_PORTS" ]; then
+        old_ifs="$IFS"
+        nl="$(printf '\n_')"
+        IFS="${nl%_}"
+        set -f
         for port_spec in $PRESERVED_PROXY_PORTS; do
-            set -- -p "$port_spec" "$@"
+            [ -n "$port_spec" ] && set -- -p "$port_spec" "$@"
         done
+        set +f
+        IFS="$old_ifs"
     fi
     if [ -n "$PROBE_NOFILE" ]; then
         set -- --ulimit "nofile=${PROBE_NOFILE}:${PROBE_NOFILE}" "$@"
@@ -823,23 +1057,27 @@ EOF
         ok "dokploy-postgres service already running."
     fi
 
-    # 7. Deploy HAProxy 3.5 standalone reverse proxy (ports 80/443/443udp), preserving extra user networks
-    DOKPLOY_NET_ID="$(docker network inspect --format '{{.Id}}' dokploy-network 2>/dev/null || true)"
-    EXTRA_PROXY_NETS=""
+    # 7. Deploy HAProxy 3.5 standalone reverse proxy (ports 80/443/443udp), preserving extra user networks with rollback
+    SYSTEM_NET_IDS=""
+    for sys_net in dokploy-network ingress docker_gwbridge bridge host none; do
+        sys_id="$(docker network inspect --format '{{.Id}}' "$sys_net" 2>/dev/null || true)"
+        [ -n "$sys_id" ] && SYSTEM_NET_IDS="${SYSTEM_NET_IDS} ${sys_id}"
+    done
+    RAW_EXTRA_NETS=""
     SWARM_PROXY_REMOVED=0
     if docker service inspect dokploy-traefik >/dev/null 2>&1; then
-        EXTRA_PROXY_NETS="${EXTRA_PROXY_NETS} $(docker service inspect --format '{{range .Spec.TaskTemplate.Networks}}{{.Target}} {{end}}' dokploy-traefik 2>/dev/null || true)"
+        RAW_EXTRA_NETS="${RAW_EXTRA_NETS} $(docker service inspect --format '{{range .Spec.TaskTemplate.Networks}}{{.Target}} {{end}}' dokploy-traefik 2>/dev/null || true)"
         for cid in $(docker ps --filter "name=^/?dokploy-traefik\." -q 2>/dev/null || true); do
-            EXTRA_PROXY_NETS="${EXTRA_PROXY_NETS} $(docker inspect --format '{{range $k, $v := .NetworkSettings.Networks}}{{$k}} {{end}}' "$cid" 2>/dev/null || true)"
+            RAW_EXTRA_NETS="${RAW_EXTRA_NETS} $(docker inspect --format '{{range $k, $v := .NetworkSettings.Networks}}{{$k}} {{end}}' "$cid" 2>/dev/null || true)"
         done
         log "Removing legacy dokploy-traefik Swarm service..."
         docker service rm dokploy-traefik >/dev/null 2>&1 || true
         SWARM_PROXY_REMOVED=1
     fi
     if docker service inspect dokploy-haproxy >/dev/null 2>&1; then
-        EXTRA_PROXY_NETS="${EXTRA_PROXY_NETS} $(docker service inspect --format '{{range .Spec.TaskTemplate.Networks}}{{.Target}} {{end}}' dokploy-haproxy 2>/dev/null || true)"
+        RAW_EXTRA_NETS="${RAW_EXTRA_NETS} $(docker service inspect --format '{{range .Spec.TaskTemplate.Networks}}{{.Target}} {{end}}' dokploy-haproxy 2>/dev/null || true)"
         for cid in $(docker ps --filter "name=^/?dokploy-haproxy\." -q 2>/dev/null || true); do
-            EXTRA_PROXY_NETS="${EXTRA_PROXY_NETS} $(docker inspect --format '{{range $k, $v := .NetworkSettings.Networks}}{{$k}} {{end}}' "$cid" 2>/dev/null || true)"
+            RAW_EXTRA_NETS="${RAW_EXTRA_NETS} $(docker inspect --format '{{range $k, $v := .NetworkSettings.Networks}}{{$k}} {{end}}' "$cid" 2>/dev/null || true)"
         done
         log "Removing existing dokploy-haproxy Swarm service..."
         docker service rm dokploy-haproxy >/dev/null 2>&1 || true
@@ -856,23 +1094,64 @@ EOF
         done
     fi
     if docker ps -a --format '{{.Names}}' | grep -qx 'dokploy-traefik'; then
-        EXTRA_PROXY_NETS="${EXTRA_PROXY_NETS} $(docker inspect --format '{{range $k, $v := .NetworkSettings.Networks}}{{if ne $k "dokploy-network"}}{{$k}} {{end}}{{end}}' dokploy-traefik 2>/dev/null || true)"
+        RAW_EXTRA_NETS="${RAW_EXTRA_NETS} $(docker inspect --format '{{range $k, $v := .NetworkSettings.Networks}}{{if ne $k "dokploy-network"}}{{$k}} {{end}}{{end}}' dokploy-traefik 2>/dev/null || true)"
         log "Removing legacy dokploy-traefik container..."
         docker rm -f dokploy-traefik >/dev/null 2>&1 || true
     fi
+    PROXY_PREV_RENAMED=0
     if docker ps -a --format '{{.Names}}' | grep -qx 'dokploy-haproxy'; then
         # Preserve any additional user project networks attached to the standalone proxy before recreating it.
-        EXTRA_PROXY_NETS="${EXTRA_PROXY_NETS} $(docker inspect --format '{{range $k, $v := .NetworkSettings.Networks}}{{if ne $k "dokploy-network"}}{{$k}} {{end}}{{end}}' dokploy-haproxy 2>/dev/null || true)"
-        log "Recreating dokploy-haproxy container with ${HAPROXY_IMAGE_FULL}..."
-        docker rm -f dokploy-haproxy >/dev/null 2>&1 || true
+        RAW_EXTRA_NETS="${RAW_EXTRA_NETS} $(docker inspect --format '{{range $k, $v := .NetworkSettings.Networks}}{{if ne $k "dokploy-network"}}{{$k}} {{end}}{{end}}' dokploy-haproxy 2>/dev/null || true)"
+        log "Recreating dokploy-haproxy container with ${HAPROXY_IMAGE_FULL} (keeping previous for rollback)..."
+        docker rm -f dokploy-haproxy-previous >/dev/null 2>&1 || true
+        docker stop dokploy-haproxy >/dev/null 2>&1 || true
+        if docker rename dokploy-haproxy dokploy-haproxy-previous >/dev/null 2>&1; then
+            PROXY_PREV_RENAMED=1
+        else
+            docker rm -f dokploy-haproxy >/dev/null 2>&1 || true
+        fi
     fi
-    EXTRA_PROXY_NETS="$(printf '%s\n' $EXTRA_PROXY_NETS | awk -v skip_id="$DOKPLOY_NET_ID" 'NF && $0 != "dokploy-network" && $0 != skip_id && $0 != "ingress" && $0 != "docker_gwbridge" && $0 != "bridge" && $0 != "host" && $0 != "none" && !seen[$0]++')"
+
+    # Deduplicate extra networks by canonical network ID so name+ID references are never attached twice.
+    EXTRA_PROXY_NETS=""
+    SEEN_NET_IDS=" ${SYSTEM_NET_IDS} "
+    set -f
+    for cand_net in $RAW_EXTRA_NETS; do
+        case "$cand_net" in
+            ""|dokploy-network|ingress|docker_gwbridge|bridge|host|none) continue ;;
+        esac
+        canon_id="$(docker network inspect --format '{{.Id}}' "$cand_net" 2>/dev/null || true)"
+        [ -n "$canon_id" ] || continue
+        case "$SEEN_NET_IDS" in
+            *" ${canon_id} "*) continue ;;
+        esac
+        SEEN_NET_IDS="${SEEN_NET_IDS}${canon_id} "
+        if [ -z "$EXTRA_PROXY_NETS" ]; then
+            EXTRA_PROXY_NETS="$cand_net"
+        else
+            EXTRA_PROXY_NETS="${EXTRA_PROXY_NETS}
+${cand_net}"
+        fi
+    done
+    set +f
 
     log "Starting dokploy-haproxy (HAProxy 3.5 with Edge Ghost Mode)..."
-    docker run -d "$@" "$HAPROXY_IMAGE_FULL" >/dev/null
+    if ! docker run -d "$@" "$HAPROXY_IMAGE_FULL" >/dev/null; then
+        if [ "$PROXY_PREV_RENAMED" -eq 1 ]; then
+            warn "New dokploy-haproxy failed to start; restoring previous container..."
+            docker rm -f dokploy-haproxy >/dev/null 2>&1 || true
+            docker rename dokploy-haproxy-previous dokploy-haproxy >/dev/null 2>&1 || true
+            docker start dokploy-haproxy >/dev/null 2>&1 || true
+        fi
+        fail "Failed to start dokploy-haproxy (${HAPROXY_IMAGE_FULL})."
+    fi
+    if [ "$PROXY_PREV_RENAMED" -eq 1 ]; then
+        docker rm -f dokploy-haproxy-previous >/dev/null 2>&1 || true
+    fi
 
     if [ -n "$EXTRA_PROXY_NETS" ]; then
-        for net_name in $EXTRA_PROXY_NETS; do
+        printf '%s\n' "$EXTRA_PROXY_NETS" | while IFS= read -r net_name; do
+            [ -n "$net_name" ] || continue
             log "Re-attaching preserved network '${net_name}' to dokploy-haproxy..."
             docker network connect "$net_name" dokploy-haproxy >/dev/null 2>&1 || warn "Could not re-attach network '${net_name}'."
         done
@@ -882,7 +1161,14 @@ EOF
     if docker service inspect dokploy >/dev/null 2>&1; then
         log "Updating existing dokploy service to ${DOKPLOY_IMAGE}..."
         docker service rm dokploy >/dev/null 2>&1 || true
-        sleep 2
+        dw=0
+        while [ "$dw" -lt 25 ]; do
+            if ! docker ps --format '{{.Names}}' 2>/dev/null | grep -Eq '^dokploy\.'; then
+                break
+            fi
+            dw=$((dw + 1))
+            sleep 1
+        done
     fi
 
     DOKPLOY_IMAGE_EFFECTIVE_REPO="$(strip_image_ref "$DOKPLOY_IMAGE")"
@@ -905,7 +1191,7 @@ EOF
         --env DOKPLOY_PRIVATE_IP="${PRIVATE_IP}" \
         --env DOKPLOY_PROXY_ENGINE=haproxy \
         --env HAPROXY_IMAGE_FULL="${HAPROXY_IMAGE_FULL}" \
-        --env HAPROXY_NOFILE="${REQ_NOFILE}" \
+        --env HAPROXY_NOFILE="${PROBE_NOFILE:-0}" \
         --env DOKPLOY_SKIP_SYSCTL="${DOKPLOY_SKIP_SYSCTL:-0}" \
         --env DOKPLOY_IMAGE="${DOKPLOY_IMAGE_EFFECTIVE_REPO}" \
         --env POSTGRES_PASSWORD_FILE=/run/secrets/dokploy_postgres_password \

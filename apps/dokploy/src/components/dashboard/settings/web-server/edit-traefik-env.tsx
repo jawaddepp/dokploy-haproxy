@@ -41,9 +41,14 @@ export const EditTraefikEnv = ({ children, serverId }: Props) => {
 	const [isOpen, setIsOpen] = useState(false);
 	const [canEdit, setCanEdit] = useState(true);
 
-	const { data } = api.settings.readTraefikEnv.useQuery({
-		serverId,
-	});
+	const { data } = api.settings.readTraefikEnv.useQuery(
+		{
+			serverId,
+		},
+		{
+			enabled: isOpen,
+		},
+	);
 
 	const { mutateAsync, isPending, error, isError } =
 		api.settings.writeTraefikEnv.useMutation();
@@ -65,9 +70,9 @@ export const EditTraefikEnv = ({ children, serverId }: Props) => {
 	});
 
 	useEffect(() => {
-		if (data) {
+		if (data !== undefined) {
 			form.reset({
-				env: data || "",
+				env: data,
 			});
 		}
 	}, [form, form.reset, data]);
@@ -93,6 +98,7 @@ export const EditTraefikEnv = ({ children, serverId }: Props) => {
 				(e.ctrlKey || e.metaKey) &&
 				e.code === "KeyS" &&
 				!isPending &&
+				!isHealthCheckExecuting &&
 				!canEdit
 			) {
 				e.preventDefault();
@@ -104,7 +110,7 @@ export const EditTraefikEnv = ({ children, serverId }: Props) => {
 		return () => {
 			document.removeEventListener("keydown", handleKeyDown);
 		};
-	}, [isOpen, form, onSubmit, isPending, canEdit]);
+	}, [isOpen, form, onSubmit, isPending, isHealthCheckExecuting, canEdit]);
 
 	return (
 		<Dialog open={isOpen} onOpenChange={setIsOpen}>

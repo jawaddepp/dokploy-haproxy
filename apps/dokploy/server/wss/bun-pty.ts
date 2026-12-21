@@ -72,6 +72,14 @@ export const spawnPty = (
 		let exited = false;
 		let terminalClosed = false;
 		let exitResult: { exitCode: number } | null = null;
+		let forceKillTimer: ReturnType<typeof setTimeout> | null = null;
+
+		const clearForceKillTimer = () => {
+			if (forceKillTimer) {
+				clearTimeout(forceKillTimer);
+				forceKillTimer = null;
+			}
+		};
 
 		const closeTerminal = () => {
 			if (terminalClosed) return;
@@ -120,6 +128,7 @@ export const spawnPty = (
 				const tail = decoder.decode();
 				if (tail) emitData(tail);
 				exited = true;
+				clearForceKillTimer();
 				closeTerminal();
 				exitResult = { exitCode: typeof exitCode === "number" ? exitCode : 0 };
 				for (const listener of exitListeners) {
@@ -128,6 +137,7 @@ export const spawnPty = (
 			})
 			.catch(() => {
 				exited = true;
+				clearForceKillTimer();
 				closeTerminal();
 				exitResult = { exitCode: 1 };
 				for (const listener of exitListeners) {
@@ -175,6 +185,18 @@ export const spawnPty = (
 					proc.kill(signal);
 				} catch {
 					// Ignore already-exited subprocess.
+				}
+				if (signal !== "SIGKILL" && !forceKillTimer) {
+					forceKillTimer = setTimeout(() => {
+						forceKillTimer = null;
+						if (exited) return;
+						try {
+							proc.kill("SIGKILL");
+						} catch {
+							// Ignore already-exited subprocess.
+						}
+					}, 2000);
+					forceKillTimer.unref?.();
 				}
 			},
 		};

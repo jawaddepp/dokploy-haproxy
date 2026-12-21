@@ -15,6 +15,7 @@ import {
 	DialogFooter,
 	DialogHeader,
 	DialogTitle,
+	DialogTrigger,
 } from "~/components/ui/dialog";
 import {
 	Form,
@@ -43,8 +44,16 @@ interface Props {
 }
 
 const PortSchema = z.object({
-	targetPort: z.number().min(1, "Target port is required"),
-	publishedPort: z.number().min(1, "Published port is required"),
+	targetPort: z
+		.number()
+		.int("Target port must be a whole number")
+		.min(1, "Target port must be between 1 and 65535")
+		.max(65535, "Target port must be between 1 and 65535"),
+	publishedPort: z
+		.number()
+		.int("Published port must be a whole number")
+		.min(1, "Published port must be between 1 and 65535")
+		.max(65535, "Published port must be between 1 and 65535"),
 	protocol: z.enum(["tcp", "udp", "sctp"]),
 });
 
@@ -70,9 +79,14 @@ export const ManageTraefikPorts = ({ children, serverId }: Props) => {
 	});
 
 	const { data: currentPorts, refetch: refetchPorts } =
-		api.settings.getTraefikPorts.useQuery({
-			serverId,
-		});
+		api.settings.getTraefikPorts.useQuery(
+			{
+				serverId,
+			},
+			{
+				enabled: open,
+			},
+		);
 
 	const { mutateAsync: updatePorts, isPending } =
 		api.settings.updateTraefikPorts.useMutation();
@@ -119,36 +133,34 @@ export const ManageTraefikPorts = ({ children, serverId }: Props) => {
 	};
 
 	return (
-		<>
-			<button type="button" onClick={() => setOpen(true)}>
-				{children}
-			</button>
-			<Dialog open={open} onOpenChange={setOpen}>
-				<DialogContent className="sm:max-w-3xl">
-					<DialogHeader>
-						<DialogTitle className="flex items-center gap-2 text-xl">
-							Additional Port Mappings
-						</DialogTitle>
-						<DialogDescription className="text-base w-full">
-							<div className="flex items-center justify-between">
-								<div className="flex flex-col gap-1">
-									Add or remove additional ports for HAProxy
-									<span className="text-sm text-muted-foreground">
-										{fields.length} port mapping{fields.length !== 1 ? "s" : ""}{" "}
-										configured
-									</span>
-								</div>
-								<Button
-									onClick={handleAddPort}
-									variant="default"
-									className="gap-2"
-								>
-									<Plus className="h-4 w-4" />
-									Add Mapping
-								</Button>
+		<Dialog open={open} onOpenChange={setOpen}>
+			<DialogTrigger asChild>{children}</DialogTrigger>
+			<DialogContent className="sm:max-w-3xl">
+				<DialogHeader>
+					<DialogTitle className="flex items-center gap-2 text-xl">
+						Additional Port Mappings
+					</DialogTitle>
+					<DialogDescription className="text-base w-full">
+						<div className="flex items-center justify-between">
+							<div className="flex flex-col gap-1">
+								Add or remove additional ports for HAProxy
+								<span className="text-sm text-muted-foreground">
+									{fields.length} port mapping{fields.length !== 1 ? "s" : ""}{" "}
+									configured
+								</span>
 							</div>
-						</DialogDescription>
-					</DialogHeader>
+							<Button
+								type="button"
+								onClick={handleAddPort}
+								variant="default"
+								className="gap-2"
+							>
+								<Plus className="h-4 w-4" />
+								Add Mapping
+							</Button>
+						</div>
+					</DialogDescription>
+				</DialogHeader>
 
 					<Form {...form}>
 						<form onSubmit={form.handleSubmit(onSubmit)} className="space-y-6">
@@ -265,6 +277,7 @@ export const ManageTraefikPorts = ({ children, serverId }: Props) => {
 
 														<div className="flex items-end">
 															<Button
+																type="button"
 																onClick={() => remove(index)}
 																variant="ghost"
 																size="icon"
@@ -328,7 +341,6 @@ export const ManageTraefikPorts = ({ children, serverId }: Props) => {
 					</Form>
 				</DialogContent>
 			</Dialog>
-		</>
 	);
 };
 
