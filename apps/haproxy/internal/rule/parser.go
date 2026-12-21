@@ -583,10 +583,31 @@ func matchPOSIXBracketExpr(pattern string, i int) (int, bool) {
 		return 0, false
 	}
 	closing := string([]byte{kind, ']'})
-	if off := strings.Index(pattern[i+2:], closing); off >= 0 {
-		return i + 2 + off + 1, true
+	off := strings.Index(pattern[i+2:], closing)
+	if off <= 0 {
+		return 0, false
 	}
-	return 0, false
+	body := pattern[i+2 : i+2+off]
+	// Never jump across an outer character-class boundary `]` or nested `[`.
+	if strings.ContainsAny(body, "[]") {
+		return 0, false
+	}
+	if kind == ':' {
+		start := 0
+		if body[0] == '^' {
+			start = 1
+		}
+		if start >= len(body) {
+			return 0, false
+		}
+		for k := start; k < len(body); k++ {
+			ch := body[k]
+			if (ch < 'a' || ch > 'z') && (ch < 'A' || ch > 'Z') {
+				return 0, false
+			}
+		}
+	}
+	return i + 2 + off + 1, true
 }
 
 // isLiteralLeadingClassClose reports whether pattern[i] == ']' is a literal ']'

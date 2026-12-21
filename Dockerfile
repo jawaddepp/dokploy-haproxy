@@ -34,7 +34,7 @@ ENV NODE_ENV=production
 ENV DEBIAN_FRONTEND=noninteractive
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    ca-certificates tzdata tini procps curl unzip zip apache2-utils iproute2 rsync git git-lfs openssh-client \
+    ca-certificates tzdata tini procps curl unzip zip iproute2 rsync git git-lfs openssh-client \
     && git lfs install \
     && rm -rf /var/lib/apt/lists/*
 

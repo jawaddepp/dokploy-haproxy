@@ -33,6 +33,7 @@ func unmarshalYAMLBounded(raw []byte, dst any) error {
 	}
 	nodes := 0
 	aliases := 0
+	visiting := make(map[*yaml.Node]bool)
 	var walk func(n *yaml.Node, depth int) error
 	walk = func(n *yaml.Node, depth int) error {
 		if n == nil {
@@ -50,8 +51,16 @@ func unmarshalYAMLBounded(raw []byte, dst any) error {
 			if aliases > maxYAMLAliases {
 				return fmt.Errorf("YAML alias count exceeds limit (%d)", maxYAMLAliases)
 			}
-			// Do not follow n.Alias recursively here; alias expansion count is bounded above.
-			return nil
+			if n.Alias == nil {
+				return nil
+			}
+			if visiting[n.Alias] {
+				return fmt.Errorf("cyclic YAML alias detected")
+			}
+			visiting[n.Alias] = true
+			err := walk(n.Alias, depth+1)
+			delete(visiting, n.Alias)
+			return err
 		}
 		for _, child := range n.Content {
 			if err := walk(child, depth+1); err != nil {

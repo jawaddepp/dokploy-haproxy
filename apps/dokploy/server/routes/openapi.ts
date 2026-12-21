@@ -1,4 +1,5 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
+import { Transform } from "node:stream";
 import {
 	emitAuditEvent,
 	OPENAPI_MAX_JSON_BODY_SIZE,
@@ -110,38 +111,91 @@ export default async function handler(
 		return;
 	}
 
-	let streamedBytes = 0;
-	let limitTripped = false;
-	const onData = (chunk: Buffer | string) => {
-		streamedBytes += Buffer.isBuffer(chunk)
-			? chunk.byteLength
-			: Buffer.byteLength(chunk);
-		if (streamedBytes > limit && !limitTripped) {
-			limitTripped = true;
-			req.off("data", onData);
-			auditRejected(req, 413, canonicalPath, result);
-			if (!res.headersSent) {
-				res.setHeader("Connection", "close");
-				sendJson(res, 413, { message: "Payload too large" });
-			}
-			const timer = setTimeout(() => {
-				if (!req.destroyed) req.destroy();
-			}, 100);
-			timer.unref?.();
-		}
-	};
-	if (isMultipart) {
-		req.on("data", onData);
-	}
-
 	const { search } = new URL(req.url ?? "/", "http://localhost");
 	// The OpenAPI router matches procedures on paths relative to /api.
 	req.url = `/${encodedProcedurePath}${search}`;
-	try {
+
+	if (!isMultipart) {
 		await openApiHandler(req, res);
-	} finally {
-		if (isMultipart) {
-			req.off("data", onData);
+		return;
+	}
+
+	// Enforce streaming upload byte limit via a Transform stream piped from req so we never
+	// switch req into flowing mode before the multipart parser attaches its listeners.
+	let streamedBytes = 0;
+	let limitTripped = false;
+	const limiter = new Transform({
+		transform(chunk, _encoding, callback) {
+			const size = Buffer.isBuffer(chunk)
+				? chunk.byteLength
+				: Buffer.byteLength(chunk);
+			streamedBytes += size;
+			if (streamedBytes > limit) {
+				if (!limitTripped) {
+					limitTripped = true;
+					req.unpipe(limiter);
+					req.pause();
+					auditRejected(req, 413, canonicalPath, result);
+					if (!res.headersSent) {
+						res.writeHead(413, {
+							"content-type": "application/json; charset=utf-8",
+							connection: "close",
+						});
+						res.once("finish", () => {
+							if (!req.destroyed) req.destroy();
+						});
+						res.end(JSON.stringify({ message: "Payload too large" }));
+						const timer = setTimeout(() => {
+							if (!req.destroyed) req.destroy();
+						}, 100);
+						timer.unref?.();
+					} else if (!req.destroyed) {
+						req.destroy();
+					}
+				}
+				callback(new Error("Payload too large"));
+				return;
+			}
+			callback(null, chunk);
+		},
+	});
+	const onReqError = (err: Error) => {
+		if (!limiter.destroyed) limiter.destroy(err);
+	};
+	const onReqAborted = () => {
+		if (!limiter.destroyed) limiter.destroy();
+	};
+	req.once("error", onReqError);
+	req.once("aborted", onReqAborted);
+	req.pipe(limiter);
+
+	const boundedReq = new Proxy(limiter as unknown as IncomingMessage, {
+		get(target, prop) {
+			if (prop in target) {
+				const value = Reflect.get(target, prop);
+				return typeof value === "function" ? value.bind(target) : value;
+			}
+			const value = Reflect.get(req, prop);
+			return typeof value === "function" ? value.bind(req) : value;
+		},
+		set(target, prop, value) {
+			if (prop in target) {
+				return Reflect.set(target, prop, value);
+			}
+			return Reflect.set(req, prop, value);
+		},
+	});
+
+	try {
+		await openApiHandler(boundedReq, res);
+	} catch (error) {
+		if (!limitTripped) {
+			throw error;
 		}
+	} finally {
+		req.off("error", onReqError);
+		req.off("aborted", onReqAborted);
+		req.unpipe(limiter);
+		if (!limiter.destroyed) limiter.destroy();
 	}
 }

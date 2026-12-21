@@ -148,6 +148,20 @@ expected_env="$(printf 'GOMAXPROCS=4\nCF_DNS_API_TOKEN=tok#123')"
 test "$env_out" = "$expected_env"
 grep -q "Skipping multiline proxy env var 'MULTI'" "$tmpdir/env.err"
 
+# Verify filter_preserved_env works when base.env is 0 bytes (e.g. old image already pruned from local cache).
+: > "$tmpdir/empty.env"
+env_empty_base="$(printf 'CF_DNS_API_TOKEN=tok#999%sAWS_REGION=eu-central-1%s' "$rs" "$rs" | filter_preserved_env "$tmpdir/empty.env")"
+expected_empty_base="$(printf 'CF_DNS_API_TOKEN=tok#999\nAWS_REGION=eu-central-1')"
+test "$env_empty_base" = "$expected_empty_base"
+
+# Verify cleanup_main exits 0 under set -eu when temp variables are empty, and preserves non-zero failure status.
+awk '/cleanup_main\(\)/,/^    \}/ { print }' "$root/install.sh" > "$tmpdir/cleanup.sh"
+sh -eu -c '. "$1"; ENTRY_STAGE_FILE=""; ENTRY_YML_TMP=""; PRESERVED_PROXY_ENV_FILE=""; BASE_PROXY_ENV_FILE=""; trap cleanup_main EXIT' -- "$tmpdir/cleanup.sh"
+if sh -eu -c '. "$1"; ENTRY_STAGE_FILE=""; ENTRY_YML_TMP=""; PRESERVED_PROXY_ENV_FILE=""; BASE_PROXY_ENV_FILE=""; trap cleanup_main EXIT; exit 1' -- "$tmpdir/cleanup.sh"; then
+    echo "cleanup_main masked non-zero exit status" >&2
+    exit 1
+fi
+
 # Verify rand_hex & rand_magic_path produce exact lengths.
 command_exists() { command -v "$1" >/dev/null 2>&1; }
 test "$(rand_hex 16 | tr -d '\n' | wc -c | tr -d ' ')" -eq 32

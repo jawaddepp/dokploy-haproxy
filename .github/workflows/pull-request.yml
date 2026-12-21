@@ -31,10 +31,14 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - run: pnpm ${{ matrix.job }}
       - if: matrix.job == 'test'
-        name: Smoke-test native Bun 1.5 APIs (password, HMAC parity, entry-gate, static, ssh2, PTY)
+        name: Smoke-test native Bun 1.5 APIs (password, HMAC parity, entry-gate, static GC, ssh2, PTY)
         run: |
           docker run --rm -v "$PWD:/work" -w /work/apps/dokploy oven/bun:1.5.0-slim bun -e '
             import { createHmac } from "node:crypto";
+            import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+            import http from "node:http";
+            import { tmpdir } from "node:os";
+            import path from "node:path";
             import { Client } from "ssh2";
             import { hashPassword, verifyPassword } from "../../packages/server/src/lib/password.ts";
             import { createEntryGate } from "./server/entry-gate.ts";
@@ -50,6 +54,26 @@ jobs:
             const g = createEntryGate({ entryPath: "smokeTestPath99", secret: "test-secret" });
             const expectedCookie = createHmac("sha256", "test-secret").update("dokploy-entry-gate:v1:smokeTestPath99").digest("base64url");
             if (!g.enabled || g.cookieValue !== expectedCookie) throw new Error("entry-gate HMAC parity failed");
+            const staticDir = mkdtempSync(path.join(tmpdir(), "bun-static-smoke-"));
+            try {
+              const payload = "A".repeat(384 * 1024);
+              writeFileSync(path.join(staticDir, "big.js"), payload);
+              const handler = createStaticHandler(staticDir);
+              const srv = http.createServer((req, res) => { void handler(req, res, new URL(req.url ?? "/", "http://127.0.0.1")).then((ok) => { if (!ok) { res.statusCode = 404; res.end(); } }); });
+              await new Promise<void>((res) => srv.listen(0, "127.0.0.1", res));
+              const addr = srv.address();
+              if (!addr || typeof addr === "string") throw new Error("bad server address");
+              for (let i = 0; i < 6; i++) {
+                const resp = await fetch(`http://127.0.0.1:${addr.port}/big.js`);
+                if (resp.status !== 200) throw new Error(`static status ${resp.status}`);
+                const body = await resp.text();
+                if (body.length !== payload.length) throw new Error("static body length mismatch");
+                Bun.gc(true);
+              }
+              await new Promise<void>((res) => srv.close(() => res()));
+            } finally {
+              rmSync(staticDir, { recursive: true, force: true });
+            }
             const pty = spawnPty("/bin/sh", ["-c", "echo bun-pty-ok"]);
             let out = "";
             await new Promise<void>((res, rej) => {
@@ -75,6 +99,7 @@ jobs:
         run: |
           sh -n install.sh
           bash -n scripts/build-haproxy.sh
+          shellcheck -S warning install.sh scripts/build-haproxy.sh apps/haproxy/scripts/network_test.sh
           sh apps/haproxy/scripts/network_test.sh
 
       - name: Run Go vet, unit tests, and HAProxy 3.5.1 -dW validation

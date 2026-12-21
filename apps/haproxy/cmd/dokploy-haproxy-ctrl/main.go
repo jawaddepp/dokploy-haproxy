@@ -64,6 +64,7 @@ type controller struct {
 }
 
 func (c *controller) HAProxyStatus() haproxy.StatusSnapshot { return c.haproxyMgr.Status() }
+func (c *controller) HAProxyVersion() string                { return c.haproxyMgr.Version() }
 func (c *controller) Ready() (bool, string)                 { return c.haproxyMgr.Ready() }
 func (c *controller) CurrentConfig() (string, error)        { return c.haproxyMgr.ReadCurrentConfig() }
 func (c *controller) CertSummary() api.CertSummary          { return c.acmeMgr.Summary() }
@@ -154,14 +155,21 @@ func (c *controller) setWarnings(warnings []string) {
 }
 
 func (c *controller) reconcile(ctx context.Context) {
+	if ctx.Err() != nil {
+		return
+	}
 	var warnings []string
 
 	c.mu.RLock()
 	hadPrevStatic := c.lastGoodStatic != nil
 	hadPrevTuning := c.lastGoodFileTuning != nil
+	prevDyn := c.currentDyn
 	c.mu.RUnlock()
 
 	staticCfg, staticErr := config.LoadStaticConfigGuarded(c.staticPath, hadPrevStatic)
+	if ctx.Err() != nil {
+		return
+	}
 	if staticErr != nil {
 		log.Printf("[ctrl] static config error: %v", staticErr)
 		warnings = append(warnings, staticErr.Error())
@@ -248,6 +256,9 @@ func (c *controller) reconcile(ctx context.Context) {
 	}
 
 	// Update access log output file & dynamically ignore its path in filesystem watchers
+	if ctx.Err() != nil {
+		return
+	}
 	accessLogPath := ""
 	if staticCfg.AccessLog != nil {
 		accessLogPath = strings.TrimSpace(staticCfg.AccessLog.FilePath)
@@ -258,10 +269,6 @@ func (c *controller) reconcile(ctx context.Context) {
 	if err := c.logSink.SetOutputFile(accessLogPath); err != nil {
 		warnings = append(warnings, "access log error: "+err.Error())
 	}
-
-	// Jail BasicAuth UsersFile strictly within the configured dynamic directory and update auth middlewares
-	c.authSrv.SetAllowedUsersDir(dynDir)
-	c.authSrv.UpdateMiddlewares(merged)
 
 	// Sync custom & ACME certificates + crt-list.txt
 	certsChanged, certErr := c.acmeMgr.SyncStaticAndCustom(staticCfg, merged)
@@ -275,6 +282,10 @@ func (c *controller) reconcile(ctx context.Context) {
 	}
 	needCertReload := c.pendingCertReload
 	c.mu.Unlock()
+
+	if ctx.Err() != nil {
+		return
+	}
 
 	// Load optional Edge Ghost Mode / Stealth Entry Gate credentials from host-mounted secret files.
 	stealthPath, stealthCookie, stealthDrop, stealthWebhooks := loadStealthGateConfig()
@@ -312,16 +323,30 @@ func (c *controller) reconcile(ctx context.Context) {
 	}
 	warnings = append(warnings, compiled.Warnings...)
 
+	if ctx.Err() != nil {
+		return
+	}
+
+	// Jail BasicAuth UsersFile strictly within the configured dynamic directory.
+	// Publish the union of previous + new auth middlewares BEFORE HAProxy reloads so in-flight
+	// connections on the draining worker never fail with 503 during SIGUSR2; prune/commit or roll back after Apply.
+	c.authSrv.SetAllowedUsersDir(dynDir)
+	c.authSrv.UpdateMiddlewares(mergeAuthMiddlewareUnion(prevDyn, merged))
+
 	transientErr := staticErr != nil || tuningErr != nil || len(fileRes.Errors) > 0 || len(dockerErrs) > 0 || certErr != nil
 
 	reloaded, applyErr := c.haproxyMgr.Apply(compiled.Config, compiled.Hash, compiled.Maps)
 	if applyErr != nil {
+		if prevDyn != nil {
+			c.authSrv.UpdateMiddlewares(prevDyn)
+		}
 		log.Printf("[ctrl] HAProxy apply failed (keeping last-known-good config): %v", applyErr)
 		warnings = append(warnings, "apply: "+applyErr.Error())
 		c.setWarnings(warnings)
 		c.scheduleRetry(ctx)
 		return
 	}
+	c.authSrv.UpdateMiddlewares(merged)
 	warnings = append(warnings, c.haproxyMgr.ValidationWarnings()...)
 	c.setMeta(merged, tuning, nextFileTuning, fileTuningOK, warnings)
 	if reloaded {
@@ -550,7 +575,7 @@ func main() {
 	if err := os.MkdirAll("/var/run/haproxy", 0o755); err != nil {
 		log.Fatalf("[ctrl] mkdir /var/run/haproxy failed: %v", err)
 	}
-	if err := os.WriteFile("/var/run/haproxy/internal.token", []byte(internalToken+"\n"), 0o600); err != nil {
+	if err := writeSecretFileAtomic("/var/run/haproxy/internal.token", []byte(internalToken+"\n")); err != nil {
 		log.Fatalf("[ctrl] write internal token file failed: %v", err)
 	}
 	sniPrefix := "dsni_" + generateRandomHex(8)
@@ -697,6 +722,52 @@ func condStr(cond bool, val string) string {
 		return val
 	}
 	return ""
+}
+
+func mergeAuthMiddlewareUnion(prev, next *config.DynamicConfig) *config.DynamicConfig {
+	union := config.NewDynamicConfig()
+	if prev != nil && prev.HTTP != nil {
+		for k, mw := range prev.HTTP.Middlewares {
+			if mw != nil {
+				union.HTTP.Middlewares[k] = mw
+			}
+		}
+	}
+	if next != nil && next.HTTP != nil {
+		for k, mw := range next.HTTP.Middlewares {
+			if mw != nil {
+				union.HTTP.Middlewares[k] = mw
+			}
+		}
+	}
+	return union
+}
+
+func writeSecretFileAtomic(path string, data []byte) error {
+	f, err := os.CreateTemp(filepath.Dir(path), ".secret-*")
+	if err != nil {
+		return err
+	}
+	tmpPath := f.Name()
+	if err := f.Chmod(0o600); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	if _, err := f.Write(data); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	if err := os.Rename(tmpPath, path); err != nil {
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	return nil
 }
 
 func generateRandomHex(numBytes int) string {

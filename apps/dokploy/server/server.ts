@@ -478,8 +478,23 @@ const main = async () => {
 		}, 20_000);
 		forceExit.unref?.();
 
+		// Close idle keep-alive sockets immediately, then wait up to 8s for active requests/WS
+		// before forcibly closing remaining connections so queue + Postgres drain reliably within 20s.
+		server.closeIdleConnections?.();
 		await new Promise<void>((resolve) => {
-			server.close(() => resolve());
+			let settled = false;
+			const done = () => {
+				if (settled) return;
+				settled = true;
+				clearTimeout(closeTimeout);
+				resolve();
+			};
+			const closeTimeout = setTimeout(() => {
+				server.closeAllConnections?.();
+				done();
+			}, 8_000);
+			closeTimeout.unref?.();
+			server.close(() => done());
 		}).catch(() => {});
 
 		if (!IS_CLOUD) {

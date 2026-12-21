@@ -20,6 +20,15 @@ set -eu
 #   HAPROXY_IMAGE_FULL   Override HAProxy image (default: ghcr.io/jawaddepp/dokploy-haproxy/proxy:3.5.1)
 # ==============================================================================
 
+HAPROXY_IMAGE_EXPLICIT=0
+if [ -n "${HAPROXY_IMAGE_FULL:-}" ]; then
+    HAPROXY_IMAGE_EXPLICIT=1
+fi
+HAPROXY_NOFILE_EXPLICIT=0
+if [ -n "${HAPROXY_NOFILE:-}" ]; then
+    HAPROXY_NOFILE_EXPLICIT=1
+fi
+
 REPO_URL="${DOKPLOY_REPO_URL:-https://github.com/jawaddepp/dokploy-haproxy.git}"
 DOKPLOY_IMAGE_REPO="${DOKPLOY_IMAGE_REPO:-ghcr.io/jawaddepp/dokploy-haproxy/panel}"
 DOKPLOY_IMAGE_TAG="${DOKPLOY_IMAGE_TAG:-latest}"
@@ -152,7 +161,7 @@ is_valid_ipv6() {
             return 1
         }
         function valid_hextet(h) {
-            return (h ~ /^[0-9a-fA-F]{1,4}$/)
+            return (length(h) >= 1 && length(h) <= 4 && h ~ /^[0-9a-fA-F]+$/)
         }
         NR==1 {
             s = $0
@@ -293,7 +302,7 @@ format_preserved_ports() {
 filter_preserved_env() {
     base_env_file="$1"
     awk -v RS="$(printf '\036')" '
-        FNR == NR {
+        FILENAME == ARGV[1] {
             if (length($0) > 0) base[$0] = 1
             next
         }
@@ -523,10 +532,11 @@ main() {
     PRESERVED_PROXY_ENV_FILE=""
     BASE_PROXY_ENV_FILE=""
     cleanup_main() {
-        [ -n "${ENTRY_STAGE_FILE:-}" ] && rm -f "$ENTRY_STAGE_FILE"
-        [ -n "${ENTRY_YML_TMP:-}" ] && rm -f "$ENTRY_YML_TMP"
-        [ -n "${PRESERVED_PROXY_ENV_FILE:-}" ] && rm -f "$PRESERVED_PROXY_ENV_FILE"
-        [ -n "${BASE_PROXY_ENV_FILE:-}" ] && rm -f "$BASE_PROXY_ENV_FILE"
+        [ -n "${ENTRY_STAGE_FILE:-}" ] && rm -f "$ENTRY_STAGE_FILE" || true
+        [ -n "${ENTRY_YML_TMP:-}" ] && rm -f "$ENTRY_YML_TMP" || true
+        [ -n "${PRESERVED_PROXY_ENV_FILE:-}" ] && rm -f "$PRESERVED_PROXY_ENV_FILE" || true
+        [ -n "${BASE_PROXY_ENV_FILE:-}" ] && rm -f "$BASE_PROXY_ENV_FILE" || true
+        return 0
     }
     trap cleanup_main EXIT
     trap 'exit 1' HUP INT TERM
@@ -710,24 +720,24 @@ with open(p, "w") as f:
 
     if [ ! -s "$PG_PASS_FILE" ]; then
         if docker service inspect dokploy-postgres >/dev/null 2>&1; then
-            # Recover password from legacy dokploy-postgres (env var or existing Swarm secret) instead of breaking DB auth.
+            # Recover password from legacy dokploy-postgres (env var, POSTGRES_PASSWORD_FILE, or existing Swarm secret) instead of breaking DB auth.
             legacy_pg_pass="$(docker service inspect --format '{{range .Spec.TaskTemplate.ContainerSpec.Env}}{{println .}}{{end}}' dokploy-postgres 2>/dev/null | awk -F= '$1=="POSTGRES_PASSWORD"{sub(/^POSTGRES_PASSWORD=/,""); print; exit}' || true)"
             if [ -z "$legacy_pg_pass" ]; then
                 pg_cid="$(docker ps --filter "name=^/?dokploy-postgres\." -q 2>/dev/null | head -n 1 || true)"
                 if [ -n "$pg_cid" ]; then
-                    legacy_pg_pass="$(docker exec "$pg_cid" sh -c 'cat /run/secrets/dokploy_postgres_password 2>/dev/null || printf "%s" "${POSTGRES_PASSWORD:-}"' 2>/dev/null | tr -d '\r\n' || true)"
+                    legacy_pg_pass="$(docker exec "$pg_cid" sh -c 'if [ -n "${POSTGRES_PASSWORD_FILE:-}" ] && [ -r "${POSTGRES_PASSWORD_FILE}" ]; then cat "${POSTGRES_PASSWORD_FILE}"; elif [ -r /run/secrets/dokploy_postgres_password ]; then cat /run/secrets/dokploy_postgres_password; elif [ -r /run/secrets/postgres_password ]; then cat /run/secrets/postgres_password; else printf "%s" "${POSTGRES_PASSWORD:-}"; fi' 2>/dev/null | tr -d '\r\n' || true)"
                 fi
             fi
             if [ -n "$legacy_pg_pass" ]; then
                 (umask 077 && printf '%s\n' "$legacy_pg_pass" > "$PG_PASS_FILE")
                 chmod 600 "$PG_PASS_FILE"
                 ok "Recovered existing PostgreSQL password into ${PG_PASS_FILE}."
-            elif ! docker secret inspect dokploy_postgres_password >/dev/null 2>&1; then
+            elif ! docker secret inspect dokploy_postgres_password >/dev/null 2>&1 && ! docker secret inspect postgres_password >/dev/null 2>&1; then
                 fail "Existing dokploy-postgres service found without ${PG_PASS_FILE} or dokploy_postgres_password secret. Restore ${PG_PASS_FILE} and re-run."
             else
                 fail "${PG_PASS_FILE} is missing while dokploy-postgres is running. Restore ${PG_PASS_FILE} (or ensure dokploy-postgres is running to recover it) and re-run."
             fi
-        elif docker secret inspect dokploy_postgres_password >/dev/null 2>&1 || docker volume inspect dokploy-postgres >/dev/null 2>&1; then
+        elif docker secret inspect dokploy_postgres_password >/dev/null 2>&1 || docker secret inspect postgres_password >/dev/null 2>&1 || docker volume inspect dokploy-postgres >/dev/null 2>&1; then
             fail "${PG_PASS_FILE} is missing while an existing dokploy-postgres volume or secret is present. Refusing to generate a mismatched password that would break database access. Restore ${PG_PASS_FILE} and re-run."
         else
             (umask 077 && rand_hex 24 > "$PG_PASS_FILE")
@@ -740,7 +750,7 @@ with open(p, "w") as f:
         recovered_auth=""
         dokploy_cid="$(docker ps --filter "name=^/?dokploy\." -q 2>/dev/null | head -n 1 || true)"
         if [ -n "$dokploy_cid" ]; then
-            recovered_auth="$(docker exec "$dokploy_cid" sh -c 'cat /run/secrets/dokploy_better_auth_secret 2>/dev/null || printf "%s" "${BETTER_AUTH_SECRET:-}"' 2>/dev/null | tr -d '\r\n' || true)"
+            recovered_auth="$(docker exec "$dokploy_cid" sh -c 'if [ -n "${BETTER_AUTH_SECRET_FILE:-}" ] && [ -r "${BETTER_AUTH_SECRET_FILE}" ]; then cat "${BETTER_AUTH_SECRET_FILE}"; elif [ -r /run/secrets/dokploy_better_auth_secret ]; then cat /run/secrets/dokploy_better_auth_secret; elif [ -r /run/secrets/dokploy_auth_secret ]; then cat /run/secrets/dokploy_auth_secret; else printf "%s" "${BETTER_AUTH_SECRET:-}"; fi' 2>/dev/null | tr -d '\r\n' || true)"
         fi
         if [ -z "$recovered_auth" ] && docker service inspect dokploy >/dev/null 2>&1; then
             recovered_auth="$(docker service inspect --format '{{range .Spec.TaskTemplate.ContainerSpec.Env}}{{println .}}{{end}}' dokploy 2>/dev/null | awk -F= '$1=="BETTER_AUTH_SECRET"{sub(/^BETTER_AUTH_SECRET=/,""); print; exit}' | tr -d '\r\n' || true)"
@@ -749,8 +759,8 @@ with open(p, "w") as f:
             (umask 077 && printf '%s\n' "$recovered_auth" > "$AUTH_SECRET_FILE")
             chmod 600 "$AUTH_SECRET_FILE"
             ok "Recovered existing auth secret into ${AUTH_SECRET_FILE}."
-        elif docker secret inspect dokploy_better_auth_secret >/dev/null 2>&1; then
-            fail "${AUTH_SECRET_FILE} is missing while Docker secret 'dokploy_better_auth_secret' already exists. Refusing to generate a mismatched secret that would break Ghost Mode. Restore ${AUTH_SECRET_FILE} or remove the stale secret after stopping dokploy."
+        elif docker secret inspect dokploy_better_auth_secret >/dev/null 2>&1 || docker secret inspect dokploy_auth_secret >/dev/null 2>&1; then
+            fail "${AUTH_SECRET_FILE} is missing while an existing Dokploy auth secret is present. Refusing to generate a mismatched secret that would break Ghost Mode. Restore ${AUTH_SECRET_FILE} or remove the stale secret after stopping dokploy."
         else
             (umask 077 && rand_hex 32 > "$AUTH_SECRET_FILE")
             chmod 600 "$AUTH_SECRET_FILE"
@@ -1003,44 +1013,10 @@ EOF
         fi
     fi
 
-    # 5. Create/rotate Docker Swarm secrets now that images and preflight probes succeeded
+    # 5. Ensure base Docker secrets & deploy PostgreSQL (internal only, Docker secret password)
     ensure_docker_secret "dokploy_postgres_password" "$PG_PASS_FILE"
     ensure_docker_secret "dokploy_better_auth_secret" "$AUTH_SECRET_FILE"
 
-    if [ "$ENTRY_PATH_CHANGED" -eq 1 ] && docker secret inspect dokploy_entry_path >/dev/null 2>&1; then
-        log "Updating dokploy_entry_path secret..."
-        if docker service inspect dokploy >/dev/null 2>&1; then
-            docker service rm dokploy >/dev/null 2>&1 || true
-        fi
-        rm_ok=0
-        r=0
-        while [ "$r" -lt 15 ]; do
-            if docker secret rm dokploy_entry_path >/dev/null 2>&1; then
-                rm_ok=1
-                break
-            fi
-            r=$((r + 1))
-            sleep 1
-        done
-        if [ "$rm_ok" -ne 1 ]; then
-            fail "Could not rotate Docker secret dokploy_entry_path (still in use). Wait a few seconds and re-run."
-        fi
-    fi
-    if [ -n "$ENTRY_STAGE_FILE" ]; then
-        if ! ensure_docker_secret "dokploy_entry_path" "$ENTRY_STAGE_FILE"; then
-            fail "Failed to create Docker secret dokploy_entry_path."
-        fi
-        mv -f "$ENTRY_STAGE_FILE" "$ENTRY_PATH_FILE"
-        ENTRY_STAGE_FILE=""
-        chmod 600 "$ENTRY_PATH_FILE"
-        if [ "$ENTRY_PATH_GENERATED" -eq 1 ]; then
-            ok "Generated new fixed secret entry path (saved in ${ENTRY_PATH_FILE})."
-        fi
-    else
-        ensure_docker_secret "dokploy_entry_path" "$ENTRY_PATH_FILE"
-    fi
-
-    # 6. Deploy PostgreSQL (internal only, Docker secret password)
     if ! docker service inspect dokploy-postgres >/dev/null 2>&1; then
         log "Starting dokploy-postgres service..."
         docker service create \
@@ -1057,7 +1033,15 @@ EOF
         ok "dokploy-postgres service already running."
     fi
 
-    # 7. Deploy HAProxy 3.5 standalone reverse proxy (ports 80/443/443udp), preserving extra user networks with rollback
+    # Ensure ENTRY_PATH_FILE exists as a regular 0600 file before bind-mounting into dokploy-haproxy.
+    ENTRY_FILE_CREATED_FRESH=0
+    if [ ! -f "$ENTRY_PATH_FILE" ] && [ -n "$ENTRY_STAGE_FILE" ]; then
+        (umask 077 && cat "$ENTRY_STAGE_FILE" > "$ENTRY_PATH_FILE")
+        chmod 600 "$ENTRY_PATH_FILE"
+        ENTRY_FILE_CREATED_FRESH=1
+    fi
+
+    # 6. Deploy HAProxy 3.5 standalone reverse proxy (ports 80/443/443udp), preserving extra user networks with rollback
     SYSTEM_NET_IDS=""
     for sys_net in dokploy-network ingress docker_gwbridge bridge host none; do
         sys_id="$(docker network inspect --format '{{.Id}}' "$sys_net" 2>/dev/null || true)"
@@ -1093,13 +1077,33 @@ EOF
             sleep 1
         done
     fi
+
+    PROXY_PREV_RENAMED=0
+    PREV_PROXY_RESTORE_NAME=""
+    PREV_PROXY_BACKUP_NAME=""
+    HAS_STANDALONE_HAPROXY=0
+    if docker ps -a --format '{{.Names}}' | grep -qx 'dokploy-haproxy'; then
+        HAS_STANDALONE_HAPROXY=1
+    fi
     if docker ps -a --format '{{.Names}}' | grep -qx 'dokploy-traefik'; then
         RAW_EXTRA_NETS="${RAW_EXTRA_NETS} $(docker inspect --format '{{range $k, $v := .NetworkSettings.Networks}}{{if ne $k "dokploy-network"}}{{$k}} {{end}}{{end}}' dokploy-traefik 2>/dev/null || true)"
-        log "Removing legacy dokploy-traefik container..."
-        docker rm -f dokploy-traefik >/dev/null 2>&1 || true
+        if [ "$HAS_STANDALONE_HAPROXY" -eq 0 ]; then
+            log "Migrating legacy dokploy-traefik container to dokploy-haproxy (keeping previous for rollback)..."
+            docker rm -f dokploy-traefik-previous >/dev/null 2>&1 || true
+            docker stop dokploy-traefik >/dev/null 2>&1 || true
+            if docker rename dokploy-traefik dokploy-traefik-previous >/dev/null 2>&1; then
+                PROXY_PREV_RENAMED=1
+                PREV_PROXY_RESTORE_NAME="dokploy-traefik"
+                PREV_PROXY_BACKUP_NAME="dokploy-traefik-previous"
+            else
+                docker rm -f dokploy-traefik >/dev/null 2>&1 || true
+            fi
+        else
+            log "Removing legacy dokploy-traefik container..."
+            docker rm -f dokploy-traefik >/dev/null 2>&1 || true
+        fi
     fi
-    PROXY_PREV_RENAMED=0
-    if docker ps -a --format '{{.Names}}' | grep -qx 'dokploy-haproxy'; then
+    if [ "$HAS_STANDALONE_HAPROXY" -eq 1 ]; then
         # Preserve any additional user project networks attached to the standalone proxy before recreating it.
         RAW_EXTRA_NETS="${RAW_EXTRA_NETS} $(docker inspect --format '{{range $k, $v := .NetworkSettings.Networks}}{{if ne $k "dokploy-network"}}{{$k}} {{end}}{{end}}' dokploy-haproxy 2>/dev/null || true)"
         log "Recreating dokploy-haproxy container with ${HAPROXY_IMAGE_FULL} (keeping previous for rollback)..."
@@ -1107,6 +1111,8 @@ EOF
         docker stop dokploy-haproxy >/dev/null 2>&1 || true
         if docker rename dokploy-haproxy dokploy-haproxy-previous >/dev/null 2>&1; then
             PROXY_PREV_RENAMED=1
+            PREV_PROXY_RESTORE_NAME="dokploy-haproxy"
+            PREV_PROXY_BACKUP_NAME="dokploy-haproxy-previous"
         else
             docker rm -f dokploy-haproxy >/dev/null 2>&1 || true
         fi
@@ -1135,18 +1141,31 @@ ${cand_net}"
     done
     set +f
 
+    rollback_proxy() {
+        if [ "$PROXY_PREV_RENAMED" -eq 1 ] && [ -n "$PREV_PROXY_BACKUP_NAME" ]; then
+            warn "New dokploy-haproxy failed health check; restoring previous ${PREV_PROXY_RESTORE_NAME} container..."
+            docker rm -f dokploy-haproxy >/dev/null 2>&1 || true
+            docker rename "$PREV_PROXY_BACKUP_NAME" "$PREV_PROXY_RESTORE_NAME" >/dev/null 2>&1 || true
+            docker start "$PREV_PROXY_RESTORE_NAME" >/dev/null 2>&1 || true
+        fi
+    }
+
     log "Starting dokploy-haproxy (HAProxy 3.5 with Edge Ghost Mode)..."
     if ! docker run -d "$@" "$HAPROXY_IMAGE_FULL" >/dev/null; then
-        if [ "$PROXY_PREV_RENAMED" -eq 1 ]; then
-            warn "New dokploy-haproxy failed to start; restoring previous container..."
-            docker rm -f dokploy-haproxy >/dev/null 2>&1 || true
-            docker rename dokploy-haproxy-previous dokploy-haproxy >/dev/null 2>&1 || true
-            docker start dokploy-haproxy >/dev/null 2>&1 || true
-        fi
+        rollback_proxy
         fail "Failed to start dokploy-haproxy (${HAPROXY_IMAGE_FULL})."
     fi
-    if [ "$PROXY_PREV_RENAMED" -eq 1 ]; then
-        docker rm -f dokploy-haproxy-previous >/dev/null 2>&1 || true
+
+    # Verify the new proxy stays alive across initial startup before discarding the rollback container.
+    sleep 3
+    proxy_running="$(docker container inspect -f '{{.State.Running}}' dokploy-haproxy 2>/dev/null || echo false)"
+    proxy_restarts="$(docker container inspect -f '{{.RestartCount}}' dokploy-haproxy 2>/dev/null || echo 1)"
+    if [ "$proxy_running" != "true" ] || [ "$proxy_restarts" != "0" ]; then
+        rollback_proxy
+        fail "New dokploy-haproxy exited or crashed immediately after start (running=${proxy_running}, restarts=${proxy_restarts})."
+    fi
+    if [ "$PROXY_PREV_RENAMED" -eq 1 ] && [ -n "$PREV_PROXY_BACKUP_NAME" ]; then
+        docker rm -f "$PREV_PROXY_BACKUP_NAME" >/dev/null 2>&1 || true
     fi
 
     if [ -n "$EXTRA_PROXY_NETS" ]; then
@@ -1155,6 +1174,45 @@ ${cand_net}"
             log "Re-attaching preserved network '${net_name}' to dokploy-haproxy..."
             docker network connect "$net_name" dokploy-haproxy >/dev/null 2>&1 || warn "Could not re-attach network '${net_name}'."
         done
+    fi
+
+    # 7. Rotate dokploy_entry_path secret & update /etc/dokploy/entry-path in-place AFTER dokploy-haproxy is verified running
+    if [ "$ENTRY_PATH_CHANGED" -eq 1 ] && docker secret inspect dokploy_entry_path >/dev/null 2>&1; then
+        log "Updating dokploy_entry_path secret..."
+        if docker service inspect dokploy >/dev/null 2>&1; then
+            docker service rm dokploy >/dev/null 2>&1 || true
+        fi
+        rm_ok=0
+        r=0
+        while [ "$r" -lt 15 ]; do
+            if docker secret rm dokploy_entry_path >/dev/null 2>&1; then
+                rm_ok=1
+                break
+            fi
+            r=$((r + 1))
+            sleep 1
+        done
+        if [ "$rm_ok" -ne 1 ]; then
+            fail "Could not rotate Docker secret dokploy_entry_path (still in use). Wait a few seconds and re-run."
+        fi
+    fi
+    if [ -n "$ENTRY_STAGE_FILE" ]; then
+        if ! ensure_docker_secret "dokploy_entry_path" "$ENTRY_STAGE_FILE"; then
+            fail "Failed to create Docker secret dokploy_entry_path."
+        fi
+        # Update in-place to preserve the bind-mounted inode already attached to dokploy-haproxy.
+        (umask 077 && cat "$ENTRY_STAGE_FILE" > "$ENTRY_PATH_FILE")
+        chmod 600 "$ENTRY_PATH_FILE"
+        rm -f "$ENTRY_STAGE_FILE"
+        ENTRY_STAGE_FILE=""
+        if [ "$ENTRY_FILE_CREATED_FRESH" -eq 0 ]; then
+            docker kill --signal=HUP dokploy-haproxy >/dev/null 2>&1 || true
+        fi
+        if [ "$ENTRY_PATH_GENERATED" -eq 1 ]; then
+            ok "Generated new fixed secret entry path (saved in ${ENTRY_PATH_FILE})."
+        fi
+    else
+        ensure_docker_secret "dokploy_entry_path" "$ENTRY_PATH_FILE"
     fi
 
     # 8. Deploy Dokploy panel (internal only — NO public port 3000 exposed!)
@@ -1173,7 +1231,7 @@ ${cand_net}"
 
     DOKPLOY_IMAGE_EFFECTIVE_REPO="$(strip_image_ref "$DOKPLOY_IMAGE")"
     log "Starting dokploy service (internal-only, guarded by Stealth Entry Gate)..."
-    docker service create \
+    set -- \
         --name dokploy \
         --replicas 1 \
         --constraint 'node.role==manager' \
@@ -1190,15 +1248,19 @@ ${cand_net}"
         --env DOKPLOY_PUBLIC_IP="${PUBLIC_IP}" \
         --env DOKPLOY_PRIVATE_IP="${PRIVATE_IP}" \
         --env DOKPLOY_PROXY_ENGINE=haproxy \
-        --env HAPROXY_IMAGE_FULL="${HAPROXY_IMAGE_FULL}" \
-        --env HAPROXY_NOFILE="${PROBE_NOFILE:-0}" \
         --env DOKPLOY_SKIP_SYSCTL="${DOKPLOY_SKIP_SYSCTL:-0}" \
         --env DOKPLOY_IMAGE="${DOKPLOY_IMAGE_EFFECTIVE_REPO}" \
         --env POSTGRES_PASSWORD_FILE=/run/secrets/dokploy_postgres_password \
         --env BETTER_AUTH_SECRET_FILE=/run/secrets/dokploy_better_auth_secret \
         --env DOKPLOY_ENTRY_PATH_FILE=/run/secrets/dokploy_entry_path \
-        --env DOKPLOY_ENTRY_ALLOW_WEBHOOKS="${ALLOW_WEBHOOKS}" \
-        "$DOKPLOY_IMAGE" >/dev/null
+        --env DOKPLOY_ENTRY_ALLOW_WEBHOOKS="${ALLOW_WEBHOOKS}"
+    if [ "$HAPROXY_IMAGE_EXPLICIT" -eq 1 ]; then
+        set -- "$@" --env HAPROXY_IMAGE_FULL="${HAPROXY_IMAGE_FULL}"
+    fi
+    if [ "$HAPROXY_NOFILE_EXPLICIT" -eq 1 ] || [ "${PROBE_NOFILE:-0}" != "$REQ_NOFILE" ]; then
+        set -- "$@" --env HAPROXY_NOFILE="${PROBE_NOFILE:-0}"
+    fi
+    docker service create "$@" "$DOKPLOY_IMAGE" >/dev/null
 
     # 9. Wait for Dokploy + HAProxy end-to-end readiness (bounded timeouts)
     log "Waiting for Dokploy + HAProxy to initialize database and come online..."

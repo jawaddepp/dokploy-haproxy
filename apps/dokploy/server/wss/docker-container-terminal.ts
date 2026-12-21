@@ -17,6 +17,7 @@ import {
 	parseResizeMessage,
 	parseTerminalSize,
 	parseWssRequestUrl,
+	rawDataToUtf8,
 	rejectUpgrade,
 	SSH_KEEPALIVE_CONFIG,
 } from "./utils";
@@ -27,6 +28,7 @@ export const setupDockerContainerTerminalWebSocketServer = (
 	const wssTerm = new WebSocketServer({
 		noServer: true,
 		path: "/docker-container-terminal",
+		maxPayload: 64 * 1024,
 	});
 
 	server.on("upgrade", (req, socket, head) => {
@@ -60,7 +62,7 @@ export const setupDockerContainerTerminalWebSocketServer = (
 
 	handleWssConnection(wssTerm, "docker-container-terminal", async (ws, req) => {
 		const safeSend = (data: string) => {
-			if (ws.readyState === ws.OPEN) {
+			if (ws.readyState === ws.OPEN && ws.bufferedAmount < 2_000_000) {
 				ws.send(data);
 			}
 		};
@@ -183,13 +185,7 @@ export const setupDockerContainerTerminalWebSocketServer = (
 
 							ws.on("message", (message) => {
 								try {
-									let command: string | Buffer[] | Buffer | ArrayBuffer;
-									if (Buffer.isBuffer(message)) {
-										command = message.toString("utf8");
-									} else {
-										command = message;
-									}
-									const text = command.toString();
+									const text = rawDataToUtf8(message);
 									const resize = parseResizeMessage(text);
 									if (resize) {
 										stream.setWindow(resize.rows, resize.cols, 0, 0);
@@ -253,13 +249,7 @@ export const setupDockerContainerTerminalWebSocketServer = (
 				});
 				ws.on("message", (message) => {
 					try {
-						let command: string | Buffer[] | Buffer | ArrayBuffer;
-						if (Buffer.isBuffer(message)) {
-							command = message.toString("utf8");
-						} else {
-							command = message;
-						}
-						const text = command.toString();
+						const text = rawDataToUtf8(message);
 						const resize = parseResizeMessage(text);
 						if (resize) {
 							ptyProcess.resize(resize.cols, resize.rows);

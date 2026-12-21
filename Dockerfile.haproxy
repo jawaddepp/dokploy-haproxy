@@ -18,13 +18,14 @@ RUN --mount=type=cache,target=/go/pkg/mod \
     -o /out/dokploy-haproxy-ctrl ./cmd/dokploy-haproxy-ctrl
 
 FROM haproxy:${HAPROXY_VERSION}-alpine AS runtime
-# syntax=docker/dockerfile:1
 ARG HAPROXY_VERSION=3.5.1
 USER root
 
 # The pinned HAProxy image already includes Alpine's system trust store.
+# Install tini as PID 1 so HAProxy master/worker subprocesses are always reaped cleanly.
 COPY --from=builder /out/zoneinfo /usr/share/zoneinfo
-RUN test -s /etc/ssl/certs/ca-certificates.crt \
+RUN apk add --no-cache tini \
+    && test -s /etc/ssl/certs/ca-certificates.crt \
     && test -s /usr/share/zoneinfo/UTC \
     && mkdir -p /var/lib/dokploy-haproxy/certs /var/lib/dokploy-haproxy/maps /var/run/haproxy /usr/local/share/dokploy-haproxy /etc/traefik /etc/dokploy/traefik/dynamic \
     && chmod 700 /var/lib/dokploy-haproxy/certs
@@ -51,4 +52,4 @@ HEALTHCHECK --interval=15s --timeout=3s --start-period=10s --retries=3 \
     CMD ["/usr/local/bin/dokploy-haproxy-ctrl", "-healthcheck"]
 
 STOPSIGNAL SIGTERM
-ENTRYPOINT ["/usr/local/bin/dokploy-haproxy-ctrl"]
+ENTRYPOINT ["/sbin/tini", "--", "/usr/local/bin/dokploy-haproxy-ctrl"]

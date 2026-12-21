@@ -1,5 +1,9 @@
-node_modules
+**/node_modules
+**/dist
+**/dist-server
 .git
 .gitignore
 *.md
-dist
+**/.env
+**/.env.*
+!apps/dokploy/.env.production.example

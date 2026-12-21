@@ -184,7 +184,11 @@ const parseDirectiveParts = (line: string): string[] | "empty" | null => {
 		return null;
 	}
 	const parts = trimmed.split(/\s+/);
-	if (parts.length === 0 || !parts.every((p) => SAFE_ARG_REGEX.test(p))) {
+	if (
+		parts.length === 0 ||
+		parts.length > 48 ||
+		!parts.every((p) => SAFE_ARG_REGEX.test(p))
+	) {
 		return null;
 	}
 	return parts;
@@ -363,10 +367,20 @@ export const haproxyTuningFilePath = (serverId?: string | null) =>
 const staticTraefikFilePath = (serverId?: string | null) =>
 	path.join(paths(!!serverId).MAIN_TRAEFIK_PATH, "traefik.yml");
 
+const TIMEOUT_TUNING_KEYS = new Set([
+	"timeoutConnect",
+	"timeoutClient",
+	"timeoutServer",
+	"timeoutTunnel",
+	"timeoutHttpRequest",
+	"timeoutHttpKeepAlive",
+]);
+
 /**
  * Normalizes YAML-decoded tuning objects to match Go's yaml.v3 nil/omitted semantics:
  * - Null property values become undefined (inheriting lower layers/defaults)
  * - maxconn: 0 inherits the default (20000)
+ * - Numeric timeout values (e.g. YAML `timeoutClient: 60000`) coerce to strings matching Go yaml.v3
  * - Known legacy removed directives are stripped on read so upgrades don't lock out the UI
  */
 const normalizeDecodedTuning = (
@@ -384,6 +398,10 @@ const normalizeDecodedTuning = (
 			continue;
 		}
 		if (k === "maxconn" && v === 0) {
+			continue;
+		}
+		if (TIMEOUT_TUNING_KEYS.has(k) && typeof v === "number" && Number.isFinite(v)) {
+			out[k] = String(v);
 			continue;
 		}
 		if (
@@ -683,7 +701,7 @@ docker exec "$cid" sh -c ${quote([innerCmd])}`;
 };
 
 const isSensitiveHeaderName = (name: string): boolean => {
-	const lower = name.trim().toLowerCase();
+	const lower = name.trim().replace(/^["']|["']$/g, "").toLowerCase();
 	if (
 		lower === "authorization" ||
 		lower === "proxy-authorization" ||
@@ -757,6 +775,19 @@ const isSensitiveParamName = (name: string): boolean => {
 	);
 };
 
+const indexUnescapedHash = (s: string): number => {
+	for (let i = 0; i < s.length; i++) {
+		if (s[i] === "\\" && i + 1 < s.length) {
+			i++;
+			continue;
+		}
+		if (s[i] === "#") {
+			return i;
+		}
+	}
+	return -1;
+};
+
 const redactUrlToken = (rawToken: string): { value: string; changed: boolean } => {
 	let quoteChar = "";
 	let inner = rawToken;
@@ -768,17 +799,39 @@ const redactUrlToken = (rawToken: string): { value: string; changed: boolean } =
 		quoteChar = rawToken[0] ?? "";
 		inner = rawToken.slice(1, -1);
 	}
+	let changed = false;
+	const schemeIdx = inner.indexOf("://");
+	if (schemeIdx >= 0) {
+		const afterScheme = inner.slice(schemeIdx + 3);
+		const slashIdx = afterScheme.search(/[/?]/);
+		const hashIdx = indexUnescapedHash(afterScheme);
+		const endAuth =
+			slashIdx >= 0 && (hashIdx < 0 || slashIdx < hashIdx)
+				? slashIdx
+				: hashIdx;
+		const authority = endAuth >= 0 ? afterScheme.slice(0, endAuth) : afterScheme;
+		const rest = endAuth >= 0 ? afterScheme.slice(endAuth) : "";
+		const atIdx = authority.lastIndexOf("@");
+		if (atIdx >= 0) {
+			inner = `${inner.slice(0, schemeIdx + 3)}redacted:redacted@${authority.slice(atIdx + 1)}${rest}`;
+			changed = true;
+		}
+	}
 	const qIdx = inner.indexOf("?");
 	if (qIdx === -1) {
-		return { value: rawToken, changed: false };
+		return changed
+			? { value: `${quoteChar}${inner}${quoteChar}`, changed: true }
+			: { value: rawToken, changed: false };
 	}
 	const base = inner.slice(0, qIdx);
 	const rawQuery = inner.slice(qIdx + 1);
-	const hashIdx = rawQuery.indexOf("#");
+	const hashIdx = indexUnescapedHash(rawQuery);
 	const queryPart = hashIdx === -1 ? rawQuery : rawQuery.slice(0, hashIdx);
 	const fragPart = hashIdx === -1 ? "" : rawQuery.slice(hashIdx);
 	if (!queryPart) {
-		return { value: rawToken, changed: false };
+		return changed
+			? { value: `${quoteChar}${inner}${quoteChar}`, changed: true }
+			: { value: rawToken, changed: false };
 	}
 	// Fail closed on malformed percent-encoding inside query parameters.
 	if (/%(?![0-9a-fA-F]{2})/.test(queryPart)) {
@@ -787,7 +840,6 @@ const redactUrlToken = (rawToken: string): { value: string; changed: boolean } =
 			changed: true,
 		};
 	}
-	let changed = false;
 	const redactedQuery = queryPart
 		.split(/([&;])/)
 		.map((part) => {
@@ -844,6 +896,41 @@ const redactStealthTokensInConfig = (cfg: string): string =>
 				if (match?.[2] && isSensitiveHeaderName(match[2])) {
 					return `${match[1]}${match[2]} [REDACTED]`;
 				}
+				const tokens = splitHAProxyTokens(trimmed);
+				const act = (tokens[1] ?? "").toLowerCase();
+				if (
+					act === "replace-header" &&
+					(tokens[2] ?? "").toLowerCase() === "x-dokploy-redir" &&
+					tokens.length >= 5
+				) {
+					const res = redactUrlToken(tokens[4] ?? "");
+					if (res.changed) {
+						tokens[4] = res.value;
+						return `${indent}${tokens.join(" ")}`;
+					}
+				} else if (act === "replace-path" && tokens.length >= 4) {
+					const res = redactUrlToken(tokens[3] ?? "");
+					if (res.changed) {
+						tokens[3] = res.value;
+						return `${indent}${tokens.join(" ")}`;
+					}
+				} else if (
+					act === "redirect" &&
+					(tokens[2] ?? "").toLowerCase() === "location" &&
+					tokens.length >= 4
+				) {
+					const res = redactUrlToken(tokens[3] ?? "");
+					if (res.changed) {
+						tokens[3] = res.value;
+						return `${indent}${tokens.join(" ")}`;
+					}
+				} else if (act === "set-path" && tokens.length >= 3) {
+					const res = redactUrlToken(tokens[2] ?? "");
+					if (res.changed) {
+						tokens[2] = res.value;
+						return `${indent}${tokens.join(" ")}`;
+					}
+				}
 				return line;
 			}
 			if (lower.startsWith("http-check send ")) {
@@ -869,19 +956,28 @@ const redactStealthTokensInConfig = (cfg: string): string =>
 				return changed ? `${indent}${tokens.join(" ")}` : line;
 			}
 			if (lower.startsWith("acl ")) {
-				const hdrMatch = line.match(
-					/^([ \t]*acl[ \t]+[^\s]+[ \t]+(?:req\.)?f?hdr\(([^)]+)\).*?[ \t]+--[ \t]+).+$/i,
-				);
-				if (hdrMatch?.[2] && isSensitiveHeaderName(hdrMatch[2])) {
-					return `${hdrMatch[1]}[REDACTED]`;
-				}
-				const paramMatch = line.match(
-					/^([ \t]*acl[ \t]+[^\s]+[ \t]+(?:(?:req\.)?cook|urlp|url_param)\(([^)]+)\)([^-\n]*?(?:[ \t]+-[a-zA-Z]+(?:[ \t]+[a-zA-Z]+)?)*)[ \t]+--[ \t]+).+$/i,
-				);
-				if (paramMatch?.[2]) {
-					const flags = (paramMatch[3] ?? "").toLowerCase();
-					if (!/\s-m\s+found\b/.test(flags)) {
-						return `${paramMatch[1]}[REDACTED]`;
+				const tokens = splitHAProxyTokens(trimmed);
+				if (tokens.length >= 4) {
+					const fetchExpr = tokens[2] ?? "";
+					const isPresenceOnly =
+						tokens.length === 5 &&
+						(tokens[3] ?? "").toLowerCase() === "-m" &&
+						(tokens[4] ?? "").toLowerCase() === "found";
+					if (!isPresenceOnly) {
+						const hdrMatch = fetchExpr.match(/^(?:req\.)?f?hdr\(([^)]+)\)/i);
+						const cookMatch = fetchExpr.match(/^(?:req\.)?cook\(([^)]+)\)/i);
+						const urlpMatch = fetchExpr.match(/^(?:urlp|url_param)\(([^)]+)\)/i);
+						const shouldRedact =
+							(hdrMatch?.[1] && isSensitiveHeaderName(hdrMatch[1])) ||
+							Boolean(cookMatch?.[1]) ||
+							(urlpMatch?.[1] && isSensitiveParamName(urlpMatch[1]));
+						if (shouldRedact) {
+							const sepIdx = line.indexOf(" -- ");
+							if (sepIdx >= 0) {
+								return `${line.slice(0, sepIdx + 4)}[REDACTED]`;
+							}
+							return `${indent}${tokens.slice(0, 3).join(" ")} [REDACTED]`;
+						}
 					}
 				}
 			}
@@ -915,7 +1011,7 @@ export const readGeneratedHaproxyConfig = async (
 	serverId?: string,
 ): Promise<string | null> => {
 	const out = await runInProxyContainer(
-		"cat /var/lib/dokploy-haproxy/haproxy.cfg 2>/dev/null || true",
+		"wget -qO- http://127.0.0.1:9402/api/haproxy/config 2>/dev/null || cat /var/lib/dokploy-haproxy/haproxy.cfg 2>/dev/null || true",
 		serverId,
 	);
 	const trimmed = out.trim();

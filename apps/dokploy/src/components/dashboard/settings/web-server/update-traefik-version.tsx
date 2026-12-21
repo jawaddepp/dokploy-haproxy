@@ -6,7 +6,7 @@ import {
 	Loader2,
 	RefreshCcw,
 } from "lucide-react";
-import { useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { toast } from "sonner";
 import { AlertBlock } from "~/components/shared/alert-block";
 import { Button } from "~/components/ui/button";
@@ -26,12 +26,67 @@ interface Props {
 	serverId?: string;
 }
 
-const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+const formatVersion = (v?: string | null) => {
+	if (!v) return "";
+	return /^\d/.test(v) ? `v${v}` : v;
+};
 
 export const UpdateTraefikVersion = ({ children, serverId }: Props) => {
 	const [isOpen, setIsOpen] = useState(false);
 	const [isWaiting, setIsWaiting] = useState(false);
+	const mountedRef = useRef(true);
+	const openRef = useRef(false);
+	const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+	const timerResolveRef = useRef<(() => void) | null>(null);
 	const utils = api.useUtils();
+
+	const cancelWaitTimer = useCallback(() => {
+		if (timerRef.current !== null) {
+			clearTimeout(timerRef.current);
+			timerRef.current = null;
+		}
+		if (timerResolveRef.current !== null) {
+			const resolve = timerResolveRef.current;
+			timerResolveRef.current = null;
+			resolve();
+		}
+	}, []);
+
+	const waitCancellable = useCallback(
+		(ms: number) =>
+			new Promise<void>((resolve) => {
+				cancelWaitTimer();
+				if (!mountedRef.current || !openRef.current) {
+					resolve();
+					return;
+				}
+				timerResolveRef.current = resolve;
+				timerRef.current = setTimeout(() => {
+					timerRef.current = null;
+					timerResolveRef.current = null;
+					resolve();
+				}, ms);
+			}),
+		[cancelWaitTimer],
+	);
+
+	useEffect(() => {
+		mountedRef.current = true;
+		return () => {
+			mountedRef.current = false;
+			openRef.current = false;
+			cancelWaitTimer();
+		};
+	}, [cancelWaitTimer]);
+
+	const handleOpenChange = (open: boolean) => {
+		openRef.current = open;
+		setIsOpen(open);
+		if (!open) {
+			cancelWaitTimer();
+			setIsWaiting(false);
+		}
+	};
 
 	const { data, isPending, isFetching, refetch, error, isError } =
 		api.settings.getTraefikOverview.useQuery(
@@ -56,18 +111,24 @@ export const UpdateTraefikVersion = ({ children, serverId }: Props) => {
 			? "dokploy-traefik"
 			: "dokploy-haproxy";
 
-	// /api/health can't see a remote server's Traefik, so poll its overview.
+	// /api/health can't see a remote server's proxy, so poll its overview.
 	const waitForTraefik = async (): Promise<
-		{ ok: true } | { ok: false; error: string | null }
+		{ ok: true } | { ok: false; error: string | null; cancelled?: boolean }
 	> => {
 		const deadline = Date.now() + 90_000;
 		let confirmedStart: string | null = null;
-		await wait(8000);
+		await waitCancellable(8000);
 		while (Date.now() < deadline) {
+			if (!mountedRef.current || !openRef.current) {
+				return { ok: false, error: null, cancelled: true };
+			}
 			try {
 				const overview = await utils.client.settings.getTraefikOverview.query({
 					serverId,
 				});
+				if (!mountedRef.current || !openRef.current) {
+					return { ok: false, error: null, cancelled: true };
+				}
 				if (!overview.isUpdating && overview.lastUpdateError) {
 					return { ok: false, error: overview.lastUpdateError };
 				}
@@ -82,9 +143,9 @@ export const UpdateTraefikVersion = ({ children, serverId }: Props) => {
 				}
 				confirmedStart = isUp ? overview.startedAt : null;
 			} catch {
-				// Expected while the UI is served through the Traefik being replaced.
+				// Expected while the UI is served through the proxy being replaced.
 			}
-			await wait(3000);
+			await waitCancellable(3000);
 		}
 		return { ok: false, error: null };
 	};
@@ -92,30 +153,35 @@ export const UpdateTraefikVersion = ({ children, serverId }: Props) => {
 	const handleUpdate = async () => {
 		try {
 			await updateTraefik({ serverId });
+			if (!mountedRef.current || !openRef.current) return;
 			setIsWaiting(true);
 			const result = await waitForTraefik();
+			if ("cancelled" in result && result.cancelled) return;
 			if (result.ok) {
-				toast.success(`${proxyLabel} updated`);
+				toast.success(`${recommendedLabel} updated`);
 			} else if (result.error) {
-				toast.error(`${proxyLabel} update failed: ${result.error}`);
+				toast.error(`${recommendedLabel} update failed: ${result.error}`);
 			} else {
 				toast.error(
-					`${proxyLabel} isn't running v${data?.recommendedVersion} yet. Check View Logs for errors.`,
+					`${recommendedLabel} isn't running ${formatVersion(data?.recommendedVersion)} yet. Check View Logs for errors.`,
 				);
 			}
 		} catch (error) {
+			if (!mountedRef.current) return;
 			const errorMessage =
 				(error as Error)?.message ||
-				`Failed to update ${proxyLabel}. Please try again.`;
+				`Failed to update ${recommendedLabel}. Please try again.`;
 			toast.error(errorMessage);
 		} finally {
-			setIsWaiting(false);
-			refetch();
+			if (mountedRef.current) {
+				setIsWaiting(false);
+				refetch();
+			}
 		}
 	};
 
 	return (
-		<Dialog open={isOpen} onOpenChange={setIsOpen}>
+		<Dialog open={isOpen} onOpenChange={handleOpenChange}>
 			<DialogTrigger asChild>{children}</DialogTrigger>
 			<DialogContent className="sm:max-w-md">
 				<DialogHeader>
@@ -148,14 +214,14 @@ export const UpdateTraefikVersion = ({ children, serverId }: Props) => {
 									</span>
 									<span className="justify-self-end text-right font-medium break-all">
 										{data.currentVersion && data.versionStatus !== "custom"
-											? `v${data.currentVersion}`
+											? formatVersion(data.currentVersion)
 											: data.image}
 									</span>
 									<span className="text-muted-foreground">
 										Recommended version
 									</span>
 									<span className="justify-self-end font-medium">
-										v{data.recommendedVersion}
+										{formatVersion(data.recommendedVersion)}
 									</span>
 								</div>
 							)}
@@ -184,8 +250,9 @@ export const UpdateTraefikVersion = ({ children, serverId }: Props) => {
 									type="warning"
 									icon={<AlertCircle className="size-4" />}
 								>
-									Dokploy recommends {recommendedLabel} v
-									{data.recommendedVersion}. Updating is optional and recreates
+									Dokploy recommends {recommendedLabel}{" "}
+									{formatVersion(data.recommendedVersion)}. Updating is optional
+									and recreates
 									the proxy container, so your applications may be unreachable
 									for a few seconds. Env variables and port mappings are kept.
 								</AlertBlock>
@@ -255,7 +322,7 @@ export const UpdateTraefikVersion = ({ children, serverId }: Props) => {
 						}
 					>
 						{data?.versionStatus === "outdated"
-							? `Update to v${data.recommendedVersion}`
+							? `Update to ${formatVersion(data.recommendedVersion)}`
 							: "Update"}
 					</Button>
 				</DialogFooter>

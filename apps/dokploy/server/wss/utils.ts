@@ -12,7 +12,8 @@ import {
 	redactAuditValue,
 	requestAuditFields,
 } from "@dokploy/server";
-import type { WebSocket, WebSocketServer } from "ws";
+import type { RawData, WebSocket, WebSocketServer } from "ws";
+import { quote } from "shell-quote";
 
 /**
  * Validates that the container ID matches Docker's expected format.
@@ -130,6 +131,15 @@ export const getShell = () => {
 	}
 };
 
+export const rawDataToUtf8 = (raw: RawData): string => {
+	if (typeof raw === "string") return raw;
+	if (Buffer.isBuffer(raw)) return raw.toString("utf8");
+	if (Array.isArray(raw)) return Buffer.concat(raw).toString("utf8");
+	return Buffer.from(raw).toString("utf8");
+};
+
+let pendingLocalKeyGeneration: Promise<string> | null = null;
+
 /** Returns private SSH key for dokploy local server terminal. Uses already created SSH key or generates a new SSH key.
  */
 export const setupLocalServerSSHKey = async () => {
@@ -137,10 +147,19 @@ export const setupLocalServerSSHKey = async () => {
 	const sshKeyPath = path.join(SSH_PATH, "auto_generated-dokploy-local");
 
 	if (!fs.existsSync(sshKeyPath)) {
-		// Generate new SSH key if it hasn't been created yet
-		await execAsync(
-			`ssh-keygen -t rsa -b 4096 -f ${sshKeyPath} -N "" -C "dokploy-local-access"`,
-		);
+		if (!pendingLocalKeyGeneration) {
+			pendingLocalKeyGeneration = (async () => {
+				if (!fs.existsSync(sshKeyPath)) {
+					await execAsync(
+						`ssh-keygen -t rsa -b 4096 -f ${quote([sshKeyPath])} -N "" -C "dokploy-local-access"`,
+					);
+				}
+				return fs.readFileSync(sshKeyPath, "utf8");
+			})().finally(() => {
+				pendingLocalKeyGeneration = null;
+			});
+		}
+		return pendingLocalKeyGeneration;
 	}
 
 	const privateKey = fs.readFileSync(sshKeyPath, "utf8");

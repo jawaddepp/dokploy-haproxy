@@ -24,6 +24,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -168,6 +169,59 @@ func (m *Manager) Summary() api.CertSummary {
 // and all existing certificates from acme.json into HAProxy's certsDir and crt-list.txt.
 // Returns true if crt-list.txt changed (indicating HAProxy should reload or already had certs updated).
 func (m *Manager) SyncStaticAndCustom(static *config.StaticConfig, dynamic *config.DynamicConfig) (bool, error) {
+	// Capture active ACME resolvers and pre-load acme.json stores BEFORE taking m.mu so
+	// status queries (/api/haproxy/status) are never stalled by storeMu retries or disk I/O.
+	resolvers := make(map[string]*config.ACMEConfig)
+	if static != nil {
+		for name, cr := range static.CertificatesResolvers {
+			if cr != nil && cr.ACME != nil {
+				cp := *cr.ACME
+				if cp.Storage == "" {
+					cp.Storage = "/etc/dokploy/traefik/dynamic/acme.json"
+				}
+				resolvers[name] = &cp
+			}
+		}
+	}
+
+	storageFiles := make(map[string]bool)
+	for _, acmeCfg := range resolvers {
+		storageFiles[acmeCfg.Storage] = true
+	}
+	if len(storageFiles) == 0 {
+		storageFiles["/etc/dokploy/traefik/dynamic/acme.json"] = true
+	}
+	sortedStorages := make([]string, 0, len(storageFiles))
+	for p := range storageFiles {
+		sortedStorages = append(sortedStorages, p)
+	}
+	sort.Strings(sortedStorages)
+
+	loadedStores := make(map[string]traefikAcmeStore, len(sortedStorages))
+	storeDegraded := false
+	var syncErrMsgs []string
+	for _, storePath := range sortedStorages {
+		m.storeMu.Lock()
+		store, err := m.loadAcmeStoreGuardedLocked(storePath, true)
+		if err != nil {
+			// Retain previous valid store snapshot on transient read/JSON parse/truncation error so live customer TLS certs are NEVER evicted.
+			storeDegraded = true
+			msg := fmt.Sprintf("unreadable acme store %s (retaining previous certificates): %v", storePath, err)
+			log.Printf("[acme] %s", msg)
+			syncErrMsgs = append(syncErrMsgs, msg)
+			prev, hasPrev := m.lastGoodStores[storePath]
+			m.storeMu.Unlock()
+			if !hasPrev {
+				continue
+			}
+			store = prev
+		} else {
+			m.lastGoodStores[storePath] = store
+			m.storeMu.Unlock()
+		}
+		loadedStores[storePath] = store
+	}
+
 	m.mu.Lock()
 	muLocked := true
 	defer func() {
@@ -184,19 +238,6 @@ func (m *Manager) SyncStaticAndCustom(static *config.StaticConfig, dynamic *conf
 		return false, fmt.Errorf("ensure default cert: %w", err)
 	}
 
-	// Capture active ACME resolvers from static config
-	resolvers := make(map[string]*config.ACMEConfig)
-	if static != nil {
-		for name, cr := range static.CertificatesResolvers {
-			if cr != nil && cr.ACME != nil {
-				cp := *cr.ACME
-				if cp.Storage == "" {
-					cp.Storage = "/etc/dokploy/traefik/dynamic/acme.json"
-				}
-				resolvers[name] = &cp
-			}
-		}
-	}
 	m.resolvers = resolvers
 
 	// Collect crt-list entries: default cert first, then deterministically sorted custom + ACME entries.
@@ -209,8 +250,6 @@ func (m *Manager) SyncStaticAndCustom(static *config.StaticConfig, dynamic *conf
 	customCount := 0
 	acmeCount := 0
 	anyPemChanged := false
-	storeDegraded := false
-	var syncErrMsgs []string
 	type updatedCert struct {
 		path     string
 		pemBytes []byte
@@ -295,38 +334,11 @@ func (m *Manager) SyncStaticAndCustom(static *config.StaticConfig, dynamic *conf
 		}
 	}
 
-	// 2. Existing ACME certificates from every resolver's acme.json storage
-	storageFiles := make(map[string]bool)
-	for _, acmeCfg := range resolvers {
-		storageFiles[acmeCfg.Storage] = true
-	}
-	if len(storageFiles) == 0 {
-		storageFiles["/etc/dokploy/traefik/dynamic/acme.json"] = true
-	}
-	sortedStorages := make([]string, 0, len(storageFiles))
-	for p := range storageFiles {
-		sortedStorages = append(sortedStorages, p)
-	}
-	sort.Strings(sortedStorages)
-
+	// 2. Existing ACME certificates from every resolver's pre-loaded acme.json storage
 	for _, storePath := range sortedStorages {
-		m.storeMu.Lock()
-		store, err := m.loadAcmeStoreGuardedLocked(storePath, true)
-		if err != nil {
-			// Retain previous valid store snapshot on transient read/JSON parse/truncation error so live customer TLS certs are NEVER evicted.
-			storeDegraded = true
-			msg := fmt.Sprintf("unreadable acme store %s (retaining previous certificates): %v", storePath, err)
-			log.Printf("[acme] %s", msg)
-			syncErrMsgs = append(syncErrMsgs, msg)
-			prev, hasPrev := m.lastGoodStores[storePath]
-			m.storeMu.Unlock()
-			if !hasPrev {
-				continue
-			}
-			store = prev
-		} else {
-			m.lastGoodStores[storePath] = store
-			m.storeMu.Unlock()
+		store, ok := loadedStores[storePath]
+		if !ok || store == nil {
+			continue
 		}
 		resNames := make([]string, 0, len(store))
 		for rn := range store {
@@ -657,7 +669,7 @@ func (m *Manager) obtainAndInstallCert(ctx context.Context, resolverName string,
 			opts = append(opts, dns01.AddRecursiveNameservers(acmeCfg.DNSChallenge.Resolvers))
 		}
 		if acmeCfg.DNSChallenge.DisablePropagationCheck {
-			opts = append(opts, dns01.DisableAuthoritativeNssPropagationRequirement())
+			opts = append(opts, dns01.DisableCompletePropagationRequirement())
 		}
 		if delay := parseDelayDuration(acmeCfg.DNSChallenge.DelayBeforeCheck); delay > 0 {
 			opts = append(opts, dns01.WrapPreCheck(func(domain, fqdn, value string, check dns01.PreCheckFunc) (bool, error) {
@@ -1082,14 +1094,83 @@ func (m *Manager) recordSuccess(key string) {
 	m.summary.LastError = ""
 }
 
+const (
+	maxUntrustedDesiredCerts = 64
+	maxUntrustedSANsPerCert  = 16
+)
+
 func collectDesiredCerts(static *config.StaticConfig, dynamic *config.DynamicConfig, customCovered map[string]bool) map[string]desiredCert {
 	out := make(map[string]desiredCert)
-	addDesired := func(resolver, main string, sans []string) {
+	owners := make(map[string]string) // key -> owner tag ("trusted" or "<provider>:<router>")
+	trustedExact := make(map[string]bool)
+	trustedWildcardBases := make(map[string]bool)
+	untrustedCertCount := 0
+
+	recordTrustedDomain := func(raw string) {
+		norm := compiler.NormalizeHostASCII(raw)
+		if norm == "" || !compiler.ValidateSNIName(norm) {
+			return
+		}
+		if strings.HasPrefix(norm, "*.") {
+			base := strings.TrimPrefix(norm, "*.")
+			if base != "" {
+				trustedWildcardBases[base] = true
+				trustedExact[base] = true
+			}
+			return
+		}
+		trustedExact[norm] = true
+	}
+
+	overlapsTrusted := func(norm string) bool {
+		if trustedExact[norm] {
+			return true
+		}
+		if strings.HasPrefix(norm, "*.") {
+			base := strings.TrimPrefix(norm, "*.")
+			if trustedWildcardBases[base] || trustedExact[base] {
+				return true
+			}
+			sfx := "." + base
+			for td := range trustedExact {
+				if strings.HasSuffix(td, sfx) {
+					return true
+				}
+			}
+			return false
+		}
+		if idx := strings.IndexByte(norm, '.'); idx > 0 {
+			if trustedWildcardBases[norm[idx+1:]] {
+				return true
+			}
+		}
+		return false
+	}
+
+	addDesired := func(resolver, main string, sans []string, trusted bool, ownerTag string) {
 		main = compiler.NormalizeHostASCII(main)
 		if resolver == "" || main == "" || !compiler.ValidateSNIName(main) {
 			return
 		}
+		if !trusted {
+			if overlapsTrusted(main) {
+				log.Printf("[acme] ignoring untrusted ACME request for %s (%s): overlaps trusted domain", main, ownerTag)
+				return
+			}
+		}
 		key := resolver + "|" + main
+		if existingOwner, exists := owners[key]; exists {
+			if !trusted && existingOwner != ownerTag {
+				// Prevent untrusted docker/swarm containers from poisoning another router's cert order with extra SANs.
+				log.Printf("[acme] ignoring untrusted ACME SAN merge for %s (%s): already owned by %s", main, ownerTag, existingOwner)
+				return
+			}
+		} else if !trusted {
+			if untrustedCertCount >= maxUntrustedDesiredCerts {
+				return
+			}
+		}
+
 		seen := make(map[string]bool)
 		var mergedSANs []string
 		if existing, ok := out[key]; ok {
@@ -1102,26 +1183,54 @@ func collectDesiredCerts(static *config.StaticConfig, dynamic *config.DynamicCon
 		}
 		for _, s := range sans {
 			ns := compiler.NormalizeHostASCII(s)
-			if ns != "" && ns != main && compiler.ValidateSNIName(ns) && !seen[ns] {
-				seen[ns] = true
-				mergedSANs = append(mergedSANs, ns)
+			if ns == "" || ns == main || !compiler.ValidateSNIName(ns) || seen[ns] {
+				continue
 			}
+			if !trusted {
+				if overlapsTrusted(ns) {
+					log.Printf("[acme] ignoring untrusted ACME SAN %s on %s (%s): overlaps trusted domain", ns, main, ownerTag)
+					continue
+				}
+				if len(mergedSANs) >= maxUntrustedSANsPerCert {
+					break
+				}
+			}
+			seen[ns] = true
+			mergedSANs = append(mergedSANs, ns)
 		}
 		sort.Strings(mergedSANs)
+		if _, exists := out[key]; !exists && !trusted {
+			untrustedCertCount++
+		}
 		out[key] = desiredCert{resolver: resolver, main: main, sans: mergedSANs}
+		if trusted {
+			owners[key] = "trusted"
+			recordTrustedDomain(main)
+			for _, s := range mergedSANs {
+				recordTrustedDomain(s)
+			}
+		} else if _, exists := owners[key]; !exists {
+			owners[key] = ownerTag
+		}
 	}
 
 	// Default certResolver & static domains configured at entrypoint level (e.g. entryPoints.websecure.http.tls)
 	epDefaultResolver := make(map[string]string)
 	epDefaultDomains := make(map[string][]config.TLSDomain)
 	if static != nil {
-		for epName, ep := range static.EntryPoints {
+		epNames := make([]string, 0, len(static.EntryPoints))
+		for epName := range static.EntryPoints {
+			epNames = append(epNames, epName)
+		}
+		sort.Strings(epNames)
+		for _, epName := range epNames {
+			ep := static.EntryPoints[epName]
 			if ep != nil && ep.HTTP != nil && ep.HTTP.TLS != nil && ep.HTTP.TLS.CertResolver != "" {
 				epDefaultResolver[epName] = ep.HTTP.TLS.CertResolver
 				if len(ep.HTTP.TLS.Domains) > 0 {
 					epDefaultDomains[epName] = ep.HTTP.TLS.Domains
 					for _, d := range ep.HTTP.TLS.Domains {
-						addDesired(ep.HTTP.TLS.CertResolver, d.Main, d.SANs)
+						addDesired(ep.HTTP.TLS.CertResolver, d.Main, d.SANs, true, "trusted")
 					}
 				}
 			}
@@ -1136,11 +1245,52 @@ func collectDesiredCerts(static *config.StaticConfig, dynamic *config.DynamicCon
 	if dynamic.TLS != nil && dynamic.TLS.Stores != nil {
 		if st := dynamic.TLS.Stores["default"]; st != nil && st.DefaultGeneratedCert != nil && st.DefaultGeneratedCert.Domain != nil {
 			dgc := st.DefaultGeneratedCert
-			addDesired(dgc.Resolver, dgc.Domain.Main, dgc.Domain.SANs)
+			addDesired(dgc.Resolver, dgc.Domain.Main, dgc.Domain.SANs, true, "trusted")
 		}
 	}
 
+	// Also protect all trusted @file HTTP/TCP hosts (even those without ACME resolvers) from untrusted ACME requests.
 	if dynamic.HTTP != nil {
+		for _, r := range dynamic.HTTP.Routers {
+			if r == nil || (r.Provider != "" && r.Provider != "file") {
+				continue
+			}
+			for _, h := range rule.ExtractHosts(r.Rule) {
+				recordTrustedDomain(h)
+			}
+			if r.TLS != nil {
+				for _, d := range r.TLS.Domains {
+					recordTrustedDomain(d.Main)
+					for _, s := range d.SANs {
+						recordTrustedDomain(s)
+					}
+				}
+			}
+		}
+	}
+	if dynamic.TCP != nil {
+		for _, tr := range dynamic.TCP.Routers {
+			if tr == nil || (tr.Provider != "" && tr.Provider != "file") {
+				continue
+			}
+			for _, h := range rule.ExtractHosts(tr.Rule) {
+				recordTrustedDomain(h)
+			}
+			if tr.TLS != nil {
+				for _, d := range tr.TLS.Domains {
+					recordTrustedDomain(d.Main)
+					for _, s := range d.SANs {
+						recordTrustedDomain(s)
+					}
+				}
+			}
+		}
+	}
+
+	processHTTPRouters := func(wantTrusted bool) {
+		if dynamic.HTTP == nil {
+			return
+		}
 		routerNames := make([]string, 0, len(dynamic.HTTP.Routers))
 		for name := range dynamic.HTTP.Routers {
 			routerNames = append(routerNames, name)
@@ -1149,6 +1299,10 @@ func collectDesiredCerts(static *config.StaticConfig, dynamic *config.DynamicCon
 		for _, rName := range routerNames {
 			r := dynamic.HTTP.Routers[rName]
 			if r == nil {
+				continue
+			}
+			isTrusted := r.Provider == "" || r.Provider == "file"
+			if isTrusted != wantTrusted {
 				continue
 			}
 			resolver := ""
@@ -1171,11 +1325,15 @@ func collectDesiredCerts(static *config.StaticConfig, dynamic *config.DynamicCon
 			if resolver == "" {
 				continue
 			}
+			ownerTag := "trusted"
+			if !isTrusted {
+				ownerTag = r.Provider + ":" + rName
+			}
 
 			// Explicit tls.domains take precedence (used for wildcard certificates)
 			if r.TLS != nil && len(r.TLS.Domains) > 0 {
 				for _, d := range r.TLS.Domains {
-					addDesired(resolver, d.Main, d.SANs)
+					addDesired(resolver, d.Main, d.SANs, isTrusted, ownerTag)
 				}
 				continue
 			}
@@ -1189,28 +1347,51 @@ func collectDesiredCerts(static *config.StaticConfig, dynamic *config.DynamicCon
 				if inherited && isCoveredByCustomCert(nh, customCovered) {
 					continue
 				}
-				addDesired(resolver, nh, nil)
+				addDesired(resolver, nh, nil, isTrusted, ownerTag)
 			}
 		}
 	}
 
-	// TCP routers with explicit tls.certResolver (TLS-terminated TCP)
-	if dynamic.TCP != nil {
-		for _, tr := range dynamic.TCP.Routers {
+	processTCPRouters := func(wantTrusted bool) {
+		if dynamic.TCP == nil {
+			return
+		}
+		tcpNames := make([]string, 0, len(dynamic.TCP.Routers))
+		for name := range dynamic.TCP.Routers {
+			tcpNames = append(tcpNames, name)
+		}
+		sort.Strings(tcpNames)
+		for _, trName := range tcpNames {
+			tr := dynamic.TCP.Routers[trName]
 			if tr == nil || tr.TLS == nil || tr.TLS.Passthrough || tr.TLS.CertResolver == "" {
 				continue
 			}
+			isTrusted := tr.Provider == "" || tr.Provider == "file"
+			if isTrusted != wantTrusted {
+				continue
+			}
+			ownerTag := "trusted"
+			if !isTrusted {
+				ownerTag = tr.Provider + ":tcp:" + trName
+			}
 			if len(tr.TLS.Domains) > 0 {
 				for _, d := range tr.TLS.Domains {
-					addDesired(tr.TLS.CertResolver, d.Main, d.SANs)
+					addDesired(tr.TLS.CertResolver, d.Main, d.SANs, isTrusted, ownerTag)
 				}
 				continue
 			}
 			for _, h := range rule.ExtractHosts(tr.Rule) {
-				addDesired(tr.TLS.CertResolver, h, nil)
+				addDesired(tr.TLS.CertResolver, h, nil, isTrusted, ownerTag)
 			}
 		}
 	}
+
+	// Pass 1: trusted @file HTTP and TCP routers establish full domain ownership.
+	processHTTPRouters(true)
+	processTCPRouters(true)
+	// Pass 2: untrusted docker/swarm routers can only request non-overlapping certs within strict caps.
+	processHTTPRouters(false)
+	processTCPRouters(false)
 
 	return out
 }
@@ -1250,7 +1431,7 @@ func withAcmeStoreLock(storePath string, fn func() error) error {
 	}
 	lockFile, err := os.OpenFile(storePath+".lock", os.O_CREATE|os.O_RDWR, 0o600)
 	if err != nil {
-		return fn()
+		return fmt.Errorf("open acme lock %s.lock: %w", storePath, err)
 	}
 	defer lockFile.Close()
 	// Non-blocking flock with bounded 10s deadline so an external lock holder can never deadlock reconcile.
@@ -1374,9 +1555,6 @@ func (u *legoUser) GetPrivateKey() crypto.PrivateKey        { return u.key }
 
 func loadOrCreateAccount(rs *traefikResolverStore, cfg *config.ACMEConfig) (*legoUser, error) {
 	email := strings.TrimSpace(cfg.Email)
-	if email == "" {
-		email = "admin@localhost"
-	}
 
 	if rs.Account != nil && rs.Account.PrivateKey != "" {
 		keyBytes, err := base64.StdEncoding.DecodeString(rs.Account.PrivateKey)
@@ -1614,25 +1792,26 @@ func saveAcmeStore(path string, store traefikAcmeStore) error {
 }
 
 func parseDelayDuration(raw string) time.Duration {
+	const maxDelay = 10 * time.Minute
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
 		return 0
 	}
 	if d, err := time.ParseDuration(raw); err == nil && d > 0 {
+		if d > maxDelay {
+			return maxDelay
+		}
 		return d
 	}
 	// Traefik also accepts plain integer seconds (e.g. "30")
-	secs := 0
-	for i := 0; i < len(raw); i++ {
-		if raw[i] < '0' || raw[i] > '9' {
-			return 0
-		}
-		secs = secs*10 + int(raw[i]-'0')
+	secs, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil || secs <= 0 {
+		return 0
 	}
-	if secs > 0 {
-		return time.Duration(secs) * time.Second
+	if secs > int64(maxDelay/time.Second) {
+		return maxDelay
 	}
-	return 0
+	return time.Duration(secs) * time.Second
 }
 
 func writeFileAtomic(path string, data []byte, perm os.FileMode) error {

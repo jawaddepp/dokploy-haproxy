@@ -176,8 +176,9 @@ export const readMonitoringConfig = async (dateRange?: {
 		return null;
 	}
 
-	const limit =
-		dateRange?.start || dateRange?.end ? Number.POSITIVE_INFINITY : 500;
+	const MAX_SCAN_LINES = 200_000;
+	const MAX_SCAN_BYTES = 64 * 1024 * 1024;
+	const limit = dateRange?.start || dateRange?.end ? MAX_SCAN_LINES : 500;
 	// Entries can be written slightly out of order; stop a minute past the start.
 	const startSecond = dateRange?.start
 		? Math.floor(new Date(dateRange.start).getTime() / 1000) * 1000
@@ -208,10 +209,17 @@ export const readMonitoringConfig = async (dateRange?: {
 	const file = await fs.promises.open(configPath, "r");
 	try {
 		let position = (await file.stat()).size;
+		let bytesRead = 0;
 		let carry = Buffer.alloc(0);
-		while (position > 0 && lines.length < limit && !reachedStart) {
-			const size = Math.min(64 * 1024, position);
+		while (
+			position > 0 &&
+			bytesRead < MAX_SCAN_BYTES &&
+			lines.length < limit &&
+			!reachedStart
+		) {
+			const size = Math.min(64 * 1024, position, MAX_SCAN_BYTES - bytesRead);
 			position -= size;
+			bytesRead += size;
 			const chunk = Buffer.alloc(size);
 			await file.read(chunk, 0, size, position);
 			// Split on bytes so a multi-byte character cut by the chunk edge stays intact.
@@ -225,7 +233,12 @@ export const readMonitoringConfig = async (dateRange?: {
 			}
 			carry = buffer.subarray(0, end);
 		}
-		if (lines.length < limit && !reachedStart) {
+		if (
+			position === 0 &&
+			lines.length < limit &&
+			!reachedStart &&
+			carry.length > 0
+		) {
 			collect(carry.toString("utf8"));
 		}
 	} finally {
@@ -234,18 +247,47 @@ export const readMonitoringConfig = async (dateRange?: {
 	return lines.reverse().join("\n");
 };
 
+const MAX_TRAEFIK_FILE_BYTES = 4 * 1024 * 1024;
+
 export const readConfigInPath = async (pathFile: string, serverId?: string) => {
 	const configPath = path.join(pathFile);
 
 	if (serverId) {
+		const { MAIN_TRAEFIK_PATH } = paths(true);
+		const qBase = quote([MAIN_TRAEFIK_PATH]);
+		const qFile = quote([configPath]);
+		// Confine remote reads strictly to non-symlink regular files inside MAIN_TRAEFIK_PATH (<= 4 MiB).
+		const cmd = `
+BASE_REAL=$(cd ${qBase} 2>/dev/null && pwd -P) || { echo "Proxy config directory not found" >&2; exit 2; }
+if [ -L ${qFile} ]; then echo "Refusing to read symlink" >&2; exit 2; fi
+if [ ! -e ${qFile} ]; then exit 0; fi
+if [ ! -f ${qFile} ]; then echo "Refusing to read non-regular file" >&2; exit 2; fi
+DIR_REAL=$(cd "$(dirname ${qFile})" 2>/dev/null && pwd -P) || { echo "Invalid file directory" >&2; exit 2; }
+case "$DIR_REAL" in
+	"$BASE_REAL"|"$BASE_REAL"/*) ;;
+	*) echo "File resolves outside proxy configuration directory" >&2; exit 2 ;;
+esac
+SIZE=$(wc -c < ${qFile} | tr -d ' ')
+if [ "$SIZE" -gt ${MAX_TRAEFIK_FILE_BYTES} ]; then echo "File exceeds 4 MiB limit" >&2; exit 2; fi
+exec cat ${qFile}`;
 		const { stdout } = await execAsyncRemote(
 			serverId,
-			`cat ${quote([configPath])}`,
+			cmd,
+			undefined,
+			undefined,
+			{ timeoutMs: 15_000 },
 		);
 		if (!stdout) return null;
 		return stdout;
 	}
 	if (fs.existsSync(configPath)) {
+		const lstat = fs.lstatSync(configPath);
+		if (lstat.isSymbolicLink() || !lstat.isFile()) {
+			throw new Error("Refusing to read symlink or non-regular file");
+		}
+		if (lstat.size > MAX_TRAEFIK_FILE_BYTES) {
+			throw new Error("File exceeds 4 MiB limit");
+		}
 		const yamlStr = fs.readFileSync(configPath, "utf8");
 		return yamlStr;
 	}
@@ -285,10 +327,52 @@ export const writeTraefikConfigInPath = async (
 ) => {
 	try {
 		const configPath = path.join(pathFile);
+		const byteLen = Buffer.byteLength(traefikConfig, "utf8");
+		if (byteLen > MAX_TRAEFIK_FILE_BYTES) {
+			throw new Error("Config file exceeds 4 MiB limit");
+		}
 		if (serverId) {
-			await writeFileRemote(serverId, configPath, traefikConfig);
+			const { MAIN_TRAEFIK_PATH } = paths(true);
+			const dir = path.dirname(configPath);
+			const tmpPath = `${configPath}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}.tmp`;
+			const b64 = Buffer.from(traefikConfig, "utf8").toString("base64");
+			const qBase = quote([MAIN_TRAEFIK_PATH]);
+			const qDir = quote([dir]);
+			const qFile = quote([configPath]);
+			const qTmp = quote([tmpPath]);
+			const cmd = `
+mkdir -p ${qDir} || exit 1
+BASE_REAL=$(cd ${qBase} 2>/dev/null && pwd -P) || { echo "Proxy config directory not found" >&2; exit 2; }
+DIR_REAL=$(cd ${qDir} 2>/dev/null && pwd -P) || { echo "Invalid target directory" >&2; exit 2; }
+case "$DIR_REAL" in
+	"$BASE_REAL"|"$BASE_REAL"/*) ;;
+	*) echo "Target resolves outside proxy configuration directory" >&2; exit 2 ;;
+esac
+if [ -L ${qFile} ] || { [ -e ${qFile} ] && [ ! -f ${qFile} ]; }; then
+	echo "Refusing to overwrite symlink or non-regular file" >&2
+	exit 2
+fi
+(printf '%s' ${quote([b64])} | base64 -d > ${qTmp} && [ "$(wc -c < ${qTmp} | tr -d ' ')" = "${byteLen}" ] && mv ${qTmp} ${qFile}) || (rm -f ${qTmp}; exit 1)`;
+			await execAsyncRemote(serverId, cmd, undefined, undefined, {
+				timeoutMs: 15_000,
+			});
 		} else {
-			fs.writeFileSync(configPath, traefikConfig, "utf8");
+			if (fs.existsSync(configPath)) {
+				const lstat = fs.lstatSync(configPath);
+				if (lstat.isSymbolicLink() || !lstat.isFile()) {
+					throw new Error("Refusing to overwrite symlink or non-regular file");
+				}
+			}
+			const tmpPath = `${configPath}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}.tmp`;
+			try {
+				fs.writeFileSync(tmpPath, traefikConfig, "utf8");
+				fs.renameSync(tmpPath, configPath);
+			} catch (err) {
+				try {
+					fs.unlinkSync(tmpPath);
+				} catch {}
+				throw err;
+			}
 		}
 	} catch (e) {
 		console.error("Error saving the YAML config file:", e);

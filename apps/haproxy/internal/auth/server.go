@@ -178,10 +178,12 @@ type Server struct {
 	cache               map[string]cacheEntry
 	usersFileCache      map[string]cachedUsersFile
 	usersFileStampCache map[string]cachedUsersStamp
-	bcryptSem           chan struct{}
-	httpClient          *http.Client
-	insecureHTTPClient  *http.Client
-	srv                 *http.Server
+	bcryptSem                   chan struct{}
+	httpClient                  *http.Client
+	insecureHTTPClient          *http.Client
+	untrustedHTTPClient         *http.Client
+	untrustedInsecureHTTPClient *http.Client
+	srv                         *http.Server
 }
 
 type cacheEntry struct {
@@ -225,11 +227,18 @@ func NewServerWithToken(addr, internalToken string) *Server {
 		bcryptSem:            make(chan struct{}, semSize),
 	}
 
-	safeDial := s.safeForwardAuthDialContext
+	// Isolate keep-alive connection pools strictly by provider trust tier so an untrusted
+	// docker/swarm forwardAuth can never reuse a pooled connection opened by a trusted @file middleware.
+	trustedDial := func(ctx context.Context, network, addr string) (net.Conn, error) {
+		return s.safeForwardAuthDialContextForProvider(ctx, network, addr, false)
+	}
+	untrustedDial := func(ctx context.Context, network, addr string) (net.Conn, error) {
+		return s.safeForwardAuthDialContextForProvider(ctx, network, addr, true)
+	}
 	s.httpClient = &http.Client{
 		Timeout: 8 * time.Second,
 		Transport: &http.Transport{
-			DialContext:         safeDial,
+			DialContext:         trustedDial,
 			MaxIdleConns:        256,
 			MaxIdleConnsPerHost: 64,
 			IdleConnTimeout:     60 * time.Second,
@@ -239,10 +248,31 @@ func NewServerWithToken(addr, internalToken string) *Server {
 	s.insecureHTTPClient = &http.Client{
 		Timeout: 8 * time.Second,
 		Transport: &http.Transport{
-			DialContext:         safeDial,
+			DialContext:         trustedDial,
 			TLSClientConfig:     &tls.Config{InsecureSkipVerify: true},
 			MaxIdleConns:        256,
 			MaxIdleConnsPerHost: 64,
+			IdleConnTimeout:     60 * time.Second,
+		},
+		CheckRedirect: noRedirect,
+	}
+	s.untrustedHTTPClient = &http.Client{
+		Timeout: 8 * time.Second,
+		Transport: &http.Transport{
+			DialContext:         untrustedDial,
+			MaxIdleConns:        128,
+			MaxIdleConnsPerHost: 32,
+			IdleConnTimeout:     60 * time.Second,
+		},
+		CheckRedirect: noRedirect,
+	}
+	s.untrustedInsecureHTTPClient = &http.Client{
+		Timeout: 8 * time.Second,
+		Transport: &http.Transport{
+			DialContext:         untrustedDial,
+			TLSClientConfig:     &tls.Config{InsecureSkipVerify: true},
+			MaxIdleConns:        128,
+			MaxIdleConnsPerHost: 32,
 			IdleConnTimeout:     60 * time.Second,
 		},
 		CheckRedirect: noRedirect,
@@ -265,11 +295,15 @@ func isBlockedForwardAuthHost(host string, untrustedProvider bool) bool {
 }
 
 func (s *Server) safeForwardAuthDialContext(ctx context.Context, network, addr string) (net.Conn, error) {
+	untrustedProvider, _ := ctx.Value(forwardAuthCtxKey{}).(bool)
+	return s.safeForwardAuthDialContextForProvider(ctx, network, addr, untrustedProvider)
+}
+
+func (s *Server) safeForwardAuthDialContextForProvider(ctx context.Context, network, addr string, untrustedProvider bool) (net.Conn, error) {
 	host, port, err := net.SplitHostPort(addr)
 	if err != nil {
 		return nil, err
 	}
-	untrustedProvider, _ := ctx.Value(forwardAuthCtxKey{}).(bool)
 	if isBlockedForwardAuthHost(host, untrustedProvider) {
 		return nil, fmt.Errorf("forwardAuth target host %q is blocked", host)
 	}
@@ -370,6 +404,15 @@ func (s *Server) UpdateMiddlewares(dyn *config.DynamicConfig) {
 	}
 
 	digest := digestBasicAuthMap(basic)
+	// Resolve usersFile symlinks BEFORE acquiring s.mu.Lock() so disk I/O never stalls live auth requests.
+	referenced := make(map[string]bool, len(basic))
+	for _, bm := range basic {
+		if bm.UsersFile != "" {
+			if resolved, rErr := filepath.EvalSymlinks(bm.UsersFile); rErr == nil {
+				referenced[resolved] = true
+			}
+		}
+	}
 
 	s.mu.Lock()
 	s.basicAuths = basic
@@ -387,14 +430,6 @@ func (s *Server) UpdateMiddlewares(dyn *config.DynamicConfig) {
 	}
 	// Prune cached usersFiles no longer referenced by any active middleware.
 	if len(s.usersFileCache) > 0 {
-		referenced := make(map[string]bool, len(basic))
-		for _, bm := range basic {
-			if bm.UsersFile != "" {
-				if resolved, rErr := filepath.EvalSymlinks(bm.UsersFile); rErr == nil {
-					referenced[resolved] = true
-				}
-			}
-		}
 		for p := range s.usersFileCache {
 			if !referenced[p] {
 				delete(s.usersFileCache, p)
@@ -557,6 +592,8 @@ func (s *Server) handleBasicAuth(w http.ResponseWriter, r *http.Request) {
 	hasBcrypt := false
 	bcryptDummyCost := bcrypt.DefaultCost
 	hasAPR1 := false
+	const maxUserHashAttempts = 2
+	userHashAttempts := 0
 	for _, entry := range entries {
 		idx := strings.IndexByte(entry, ':')
 		if idx <= 0 {
@@ -576,6 +613,14 @@ func (s *Server) handleBasicAuth(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		userFound = true
+		if userHashAttempts >= maxUserHashAttempts {
+			break
+		}
+		if r.Context().Err() != nil {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		userHashAttempts++
 		if verifyPasswordHashWithMaxCost(hash, password, maxCost) {
 			matched = true
 			break
@@ -931,6 +976,19 @@ func (s *Server) handleForwardAuth(w http.ResponseWriter, r *http.Request) {
 	}
 
 	untrustedProvider := mwProv == "docker" || mwProv == "swarm"
+	// Eagerly enforce SSRF host and IP-literal checks before touching any HTTP client pool.
+	targetHost := targetURL.Hostname()
+	if isBlockedForwardAuthHost(targetHost, untrustedProvider) {
+		w.WriteHeader(http.StatusBadGateway)
+		_, _ = io.WriteString(w, "ForwardAuth blocked target")
+		return
+	}
+	if targetIP := net.ParseIP(targetHost); targetIP != nil && isBlockedForwardAuthIPForProvider(targetIP, s.AllowLoopbackForTesting, untrustedProvider) {
+		w.WriteHeader(http.StatusBadGateway)
+		_, _ = io.WriteString(w, "ForwardAuth blocked target")
+		return
+	}
+
 	reqCtx := context.WithValue(r.Context(), forwardAuthCtxKey{}, untrustedProvider)
 	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, targetURL.String(), nil)
 	if err != nil {
@@ -985,9 +1043,17 @@ func (s *Server) handleForwardAuth(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	client := s.httpClient
-	if mw.TLS != nil && mw.TLS.InsecureSkipVerify {
-		client = s.insecureHTTPClient
+	var client *http.Client
+	if untrustedProvider {
+		client = s.untrustedHTTPClient
+		if mw.TLS != nil && mw.TLS.InsecureSkipVerify {
+			client = s.untrustedInsecureHTTPClient
+		}
+	} else {
+		client = s.httpClient
+		if mw.TLS != nil && mw.TLS.InsecureSkipVerify {
+			client = s.insecureHTTPClient
+		}
 	}
 
 	resp, err := client.Do(req)
@@ -1077,11 +1143,18 @@ func (s *Server) handleForwardAuth(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		if shouldRedirect {
-			origProto := req.Header.Get("X-Forwarded-Proto")
-			if origProto == "" {
-				origProto = "https"
+			rawProto := strings.ToLower(strings.TrimSpace(strings.Split(req.Header.Get("X-Forwarded-Proto"), ",")[0]))
+			origProto := "https"
+			if rawProto == "http" || rawProto == "https" {
+				origProto = rawProto
 			}
-			origHost := req.Header.Get("X-Forwarded-Host")
+			origHost := strings.TrimSpace(strings.Split(req.Header.Get("X-Forwarded-Host"), ",")[0])
+			if origHost == "" || strings.ContainsAny(origHost, " \t\r\n/@\\?#") {
+				origHost = strings.TrimSpace(r.Header.Get("X-Dokploy-Host"))
+				if strings.ContainsAny(origHost, " \t\r\n/@\\?#") {
+					origHost = ""
+				}
+			}
 			origURI := req.Header.Get("X-Forwarded-Uri")
 			origURL := fmt.Sprintf("%s://%s%s", origProto, origHost, origURI)
 

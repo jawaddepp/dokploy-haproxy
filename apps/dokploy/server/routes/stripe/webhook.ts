@@ -73,22 +73,41 @@ const readRawBodyBounded = async (
 			return null;
 		}
 	}
-	const chunks: Buffer[] = [];
-	let total = 0;
-	try {
-		for await (const chunk of req) {
+	return new Promise<Buffer | null>((resolve) => {
+		const chunks: Buffer[] = [];
+		let total = 0;
+		let settled = false;
+		const cleanup = () => {
+			req.off("data", onData);
+			req.off("end", onEnd);
+			req.off("error", onError);
+			req.off("aborted", onAborted);
+		};
+		const finish = (result: Buffer | null) => {
+			if (settled) return;
+			settled = true;
+			cleanup();
+			resolve(result);
+		};
+		const onData = (chunk: Buffer | string) => {
 			const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
 			total += buf.length;
 			if (total > maxBytes) {
+				req.pause();
 				rejectTooLarge();
-				return null;
+				finish(null);
+				return;
 			}
 			chunks.push(buf);
-		}
-	} catch {
-		return null;
-	}
-	return Buffer.concat(chunks, total);
+		};
+		const onEnd = () => finish(Buffer.concat(chunks, total));
+		const onError = () => finish(null);
+		const onAborted = () => finish(null);
+		req.on("data", onData);
+		req.once("end", onEnd);
+		req.once("error", onError);
+		req.once("aborted", onAborted);
+	});
 };
 
 export default async function handler(

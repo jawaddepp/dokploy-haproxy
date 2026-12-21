@@ -91,11 +91,13 @@ export const UpdateServer = ({
 		}
 	};
 
-	const isOpen = isOpenInternal || isOpenProp;
+	const isOpen = isOpenProp ?? isOpenInternal;
 	const onOpenChange = (open: boolean) => {
 		setIsOpenInternal(open);
 		onOpenChangeProp?.(open);
 	};
+
+	const hasAvailableUpdate = Boolean(updateData?.updateAvailable);
 
 	return (
 		<Dialog open={isOpen} onOpenChange={onOpenChange}>
@@ -107,12 +109,12 @@ export const UpdateServer = ({
 						<Tooltip>
 							<TooltipTrigger asChild>
 								<Button
-									variant={updateData ? "outline" : "secondary"}
+									variant={hasAvailableUpdate ? "outline" : "secondary"}
 									size="sm"
 									onClick={() => onOpenChange?.(true)}
 								>
 									<Download className="h-4 w-4 shrink-0" />
-									{updateData ? (
+									{hasAvailableUpdate ? (
 										<span className="font-medium truncate group-data-[collapsible=icon]:hidden">
 											Update Available
 										</span>
@@ -121,7 +123,7 @@ export const UpdateServer = ({
 											Check for updates
 										</span>
 									)}
-									{updateData && (
+									{hasAvailableUpdate && (
 										<span className="absolute right-2 flex h-2 w-2 group-data-[collapsible=icon]:hidden">
 											<span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-emerald-400 opacity-75" />
 											<span className="relative inline-flex rounded-full h-2 w-2 bg-emerald-500" />
@@ -129,7 +131,7 @@ export const UpdateServer = ({
 									)}
 								</Button>
 							</TooltipTrigger>
-							{updateData && (
+							{hasAvailableUpdate && (
 								<TooltipContent side="right" sideOffset={10}>
 									<p>Update Available</p>
 								</TooltipContent>
@@ -162,7 +164,7 @@ export const UpdateServer = ({
 				</div>
 
 				{/* Initial state */}
-				{!hasCheckedUpdate && (
+				{!hasCheckedUpdate && !isPending && (
 					<div className="mb-8">
 						<p className="text text-muted-foreground">
 							Check for new releases and update Dokploy.
@@ -233,7 +235,7 @@ export const UpdateServer = ({
 					</div>
 				)}
 
-				{hasCheckedUpdate && isPending && (
+				{isPending && (
 					<div className="mb-8">
 						<div className="flex flex-col items-center gap-6 mb-6">
 							<div className="rounded-full p-4 bg-[#5B9DFF]/40 text-foreground">

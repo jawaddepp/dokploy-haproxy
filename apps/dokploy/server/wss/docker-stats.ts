@@ -82,6 +82,7 @@ export const setupDockerStatsMonitoringSocketServer = (
 	const wssTerm = new WebSocketServer({
 		noServer: true,
 		path: "/listen-docker-stats-monitoring",
+		maxPayload: 64 * 1024,
 	});
 
 	server.on("upgrade", (req, socket, head) => {

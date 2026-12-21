@@ -38,9 +38,14 @@ type Manager struct {
 	lastError          string
 	validationWarnings []string
 	startedAt          time.Time
-	version         string
-	exitedCh        chan struct{}
-	stopped         bool
+	version            string
+	exitedCh           chan struct{}
+	stopped            bool
+	stopCtx            context.Context
+	stopCancel         context.CancelFunc
+	infoCacheMu        sync.Mutex
+	infoCacheRaw       string
+	infoCacheAt        time.Time
 }
 
 type ManagerOptions struct {
@@ -86,6 +91,7 @@ func NewManager(opts ManagerOptions) *Manager {
 	if opts.MasterSock == "" {
 		opts.MasterSock = "/var/run/haproxy/master.sock"
 	}
+	stopCtx, stopCancel := context.WithCancel(context.Background())
 	m := &Manager{
 		binaryPath:  opts.BinaryPath,
 		configPath:  opts.ConfigPath,
@@ -95,9 +101,37 @@ func NewManager(opts ManagerOptions) *Manager {
 		masterSock:  opts.MasterSock,
 		extraEnv:    append([]string(nil), opts.ExtraEnv...),
 		startedAt:   time.Now().UTC(),
+		stopCtx:     stopCtx,
+		stopCancel:  stopCancel,
 	}
 	m.version = m.detectVersion()
 	return m
+}
+
+func (m *Manager) Version() string {
+	return m.version
+}
+
+func (m *Manager) invalidateInfoCache() {
+	m.infoCacheMu.Lock()
+	m.infoCacheAt = time.Time{}
+	m.infoCacheRaw = ""
+	m.infoCacheMu.Unlock()
+}
+
+func (m *Manager) cachedShowInfo(timeout time.Duration) (string, error) {
+	m.infoCacheMu.Lock()
+	defer m.infoCacheMu.Unlock()
+	if m.infoCacheRaw != "" && time.Since(m.infoCacheAt) < time.Second {
+		return m.infoCacheRaw, nil
+	}
+	raw, err := m.runtimeCommandWithTimeout("show info", timeout)
+	if err != nil {
+		return "", err
+	}
+	m.infoCacheRaw = raw
+	m.infoCacheAt = time.Now()
+	return raw, nil
 }
 
 func (m *Manager) detectVersion() string {
@@ -196,7 +230,9 @@ func (m *Manager) Apply(cfgContent, hash string, maps map[string]string) (reload
 	unchanged := m.cmd != nil && m.lastHash == hash && m.activeWorkerPID > 0
 	m.mu.Unlock()
 	if unchanged {
-		return false, nil
+		if curPID, ok := m.currentWorkerPIDWithTimeout(1 * time.Second); ok && curPID > 0 {
+			return false, nil
+		}
 	}
 
 	if err := os.MkdirAll(filepath.Dir(m.configPath), 0o755); err != nil {
@@ -262,7 +298,11 @@ func (m *Manager) Apply(cfgContent, hash string, maps map[string]string) (reload
 		return false, fmt.Errorf("write candidate: %w", err)
 	}
 
-	valCtx, valCancel := context.WithTimeout(context.Background(), 15*time.Second)
+	parentCtx := m.stopCtx
+	if parentCtx == nil {
+		parentCtx = context.Background()
+	}
+	valCtx, valCancel := context.WithTimeout(parentCtx, 15*time.Second)
 	// Runtime validation uses `haproxy -c -f` (not `-dW`) so a benign warning never deadlocks
 	// deployments server-wide; any `[WARNING]` lines are surfaced in status warnings instead.
 	valCmd := exec.CommandContext(valCtx, m.binaryPath, "-c", "-f", candidate)
@@ -455,11 +495,16 @@ func (m *Manager) Apply(cfgContent, hash string, maps map[string]string) (reload
 		m.mu.Unlock()
 
 		newPID, ok := m.waitForWorkerActivation(prevWorkerPID, 10*time.Second)
+		stillOldWorker := false
 		if !ok && !restartedMaster {
 			// Final re-check right before rollback in case the replacement worker finished binding at the deadline.
-			if curPID, gotCur := m.currentWorkerPIDWithTimeout(1 * time.Second); gotCur && curPID != prevWorkerPID {
-				newPID = curPID
-				ok = true
+			if curPID, gotCur := m.currentWorkerPIDWithTimeout(1 * time.Second); gotCur {
+				if curPID != prevWorkerPID {
+					newPID = curPID
+					ok = true
+				} else {
+					stillOldWorker = true
+				}
 			}
 		}
 		if !ok {
@@ -472,13 +517,10 @@ func (m *Manager) Apply(cfgContent, hash string, maps map[string]string) (reload
 				}
 				m.lastHash = ""
 				m.mu.Unlock()
-			} else {
-				// Confirm whether the previous worker is still alive before rolling back on-disk config.
-				if curPID, gotCur := m.currentWorkerPIDWithTimeout(1 * time.Second); !gotCur || curPID != prevWorkerPID {
-					m.mu.Lock()
-					m.lastHash = ""
-					m.mu.Unlock()
-				}
+			} else if !stillOldWorker {
+				m.mu.Lock()
+				m.lastHash = ""
+				m.mu.Unlock()
 			}
 			// New worker failed to initialize (e.g. listener bind failure): old worker is still active.
 			// Roll back on-disk config/maps and preserve/reset lastHash so future reconciles retry cleanly.
@@ -495,6 +537,7 @@ func (m *Manager) Apply(cfgContent, hash string, maps map[string]string) (reload
 		m.lastError = ""
 		m.validationWarnings = valWarnings
 		m.mu.Unlock()
+		m.invalidateInfoCache()
 	}
 
 	// Clean up stale .map files ONLY after the new HAProxy worker is confirmed active.
@@ -580,10 +623,25 @@ func (m *Manager) Ready() (bool, string) {
 	if reloads == 0 {
 		return false, "haproxy initial configuration not yet active"
 	}
-	if _, ok := m.currentWorkerPID(); !ok {
+	raw, err := m.cachedShowInfo(2 * time.Second)
+	if err != nil || parseWorkerPIDFromInfo(raw) <= 0 {
 		return false, "haproxy admin socket unresponsive"
 	}
 	return true, ""
+}
+
+func parseWorkerPIDFromInfo(raw string) int {
+	sc := bufio.NewScanner(strings.NewReader(raw))
+	for sc.Scan() {
+		line := sc.Text()
+		if strings.HasPrefix(line, "Pid:") {
+			val := strings.TrimSpace(strings.TrimPrefix(line, "Pid:"))
+			if pid, err := strconv.Atoi(val); err == nil && pid > 0 {
+				return pid
+			}
+		}
+	}
+	return 0
 }
 
 func (m *Manager) dumpServerState() {
@@ -658,6 +716,7 @@ func (m *Manager) ForceReload() error {
 	m.lastReloadAt = time.Now().UTC()
 	m.lastError = ""
 	m.mu.Unlock()
+	m.invalidateInfoCache()
 	return nil
 }
 
@@ -681,6 +740,7 @@ func (m *Manager) startLocked() error {
 		"-f", m.configPath,
 		"-S", m.masterSock+",mode,600,level,admin",
 	)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
 	// Never inherit controller environment variables (e.g. ACME DNS API tokens) into HAProxy workers.
@@ -688,6 +748,7 @@ func (m *Manager) startLocked() error {
 	if err := cmd.Start(); err != nil {
 		return fmt.Errorf("start haproxy: %w", err)
 	}
+	m.invalidateInfoCache()
 
 	// Use a closed-channel broadcast strictly AFTER m.cmd = nil so both Supervise() and Stop()
 	// wake reliably without racing or deadlocking.
@@ -772,6 +833,7 @@ func (m *Manager) Supervise(ctx context.Context) {
 		ch := m.exitedCh
 		running := m.cmd != nil
 		hasConfig := m.lastHash != ""
+		startedAt := m.startedAt
 		m.mu.Unlock()
 
 		if running && ch != nil {
@@ -779,7 +841,20 @@ func (m *Manager) Supervise(ctx context.Context) {
 			case <-ctx.Done():
 				return
 			case <-ch:
-				// Master exited unexpectedly — fall through to restart immediately.
+				// If master ran stably for >=30s, reset backoff; otherwise pace rapid crash loops.
+				if !startedAt.IsZero() && time.Since(startedAt) >= 30*time.Second {
+					backoff = 1 * time.Second
+				} else {
+					select {
+					case <-ctx.Done():
+						return
+					case <-time.After(backoff):
+					}
+					backoff *= 2
+					if backoff > 30*time.Second {
+						backoff = 30 * time.Second
+					}
+				}
 			}
 		} else {
 			if !hasConfig {
@@ -810,8 +885,9 @@ func (m *Manager) Supervise(ctx context.Context) {
 			if err := m.startLocked(); err != nil {
 				m.lastError = err.Error()
 				log.Printf("[haproxy] restart failed: %v", err)
-				if backoff < 30*time.Second {
-					backoff *= 2
+				backoff *= 2
+				if backoff > 30*time.Second {
+					backoff = 30 * time.Second
 				}
 			} else {
 				restarted = true
@@ -828,7 +904,7 @@ func (m *Manager) Supervise(ctx context.Context) {
 				m.activeWorkerPID = pid
 				m.lastError = ""
 				m.mu.Unlock()
-				backoff = 1 * time.Second
+				m.invalidateInfoCache()
 			} else {
 				terminateProcess(restartedCmd, restartedCh)
 				m.mu.Lock()
@@ -838,16 +914,25 @@ func (m *Manager) Supervise(ctx context.Context) {
 				}
 				m.lastError = "haproxy supervisor restart did not activate worker"
 				m.mu.Unlock()
-				if backoff < 30*time.Second {
-					backoff *= 2
-					if backoff > 30*time.Second {
-						backoff = 30 * time.Second
-					}
+				backoff *= 2
+				if backoff > 30*time.Second {
+					backoff = 30 * time.Second
 				}
 			}
 		}
 		m.applyMu.Unlock()
 	}
+}
+
+func killProcessTree(cmd *exec.Cmd) {
+	if cmd == nil || cmd.Process == nil {
+		return
+	}
+	pid := cmd.Process.Pid
+	if pid > 0 {
+		_ = syscall.Kill(-pid, syscall.SIGKILL)
+	}
+	_ = cmd.Process.Kill()
 }
 
 func terminateProcess(cmd *exec.Cmd, ch chan struct{}) {
@@ -862,7 +947,7 @@ func terminateProcess(cmd *exec.Cmd, ch chan struct{}) {
 		case <-time.After(2 * time.Second):
 		}
 	}
-	_ = cmd.Process.Kill()
+	killProcessTree(cmd)
 	if ch != nil {
 		select {
 		case <-ch:
@@ -872,10 +957,15 @@ func terminateProcess(cmd *exec.Cmd, ch chan struct{}) {
 }
 
 func (m *Manager) Stop() {
-	// Mark stopped BEFORE acquiring applyMu so any in-flight startLocked / waitForWorkerActivation exits promptly.
+	// Mark stopped and cancel in-flight validation/socket dials BEFORE acquiring applyMu
+	// so Stop() never blocks behind a slow `haproxy -c` or runtime command.
 	m.mu.Lock()
 	m.stopped = true
+	stopCancel := m.stopCancel
 	m.mu.Unlock()
+	if stopCancel != nil {
+		stopCancel()
+	}
 
 	m.applyMu.Lock()
 	defer m.applyMu.Unlock()
@@ -905,7 +995,7 @@ func (m *Manager) Stop() {
 		case <-time.After(3 * time.Second):
 		}
 	}
-	_ = cmd.Process.Kill()
+	killProcessTree(cmd)
 	if ch != nil {
 		select {
 		case <-ch:
@@ -925,7 +1015,14 @@ func (m *Manager) runtimeCommandWithTimeout(cmd string, timeout time.Duration) (
 	if timeout < dialTimeout {
 		dialTimeout = timeout
 	}
-	conn, err := net.DialTimeout("unix", m.adminSock, dialTimeout)
+	parentCtx := m.stopCtx
+	if parentCtx == nil {
+		parentCtx = context.Background()
+	}
+	dialCtx, dialCancel := context.WithTimeout(parentCtx, dialTimeout)
+	defer dialCancel()
+	var dialer net.Dialer
+	conn, err := dialer.DialContext(dialCtx, "unix", m.adminSock)
 	if err != nil {
 		return "", fmt.Errorf("connect admin socket %s: %w", m.adminSock, err)
 	}
@@ -971,6 +1068,22 @@ func runtimeOutputHasFailure(lower string) bool {
 	return false
 }
 
+func sanitizeRuntimeOutputForFailureCheck(out, certPath, crtListPath string, sniDomains []string) string {
+	lower := strings.ToLower(out)
+	if p := strings.ToLower(certPath); p != "" {
+		lower = strings.ReplaceAll(lower, p, "")
+	}
+	if p := strings.ToLower(crtListPath); p != "" {
+		lower = strings.ReplaceAll(lower, p, "")
+	}
+	for _, d := range sniDomains {
+		if ld := strings.ToLower(d); ld != "" {
+			lower = strings.ReplaceAll(lower, ld, "")
+		}
+	}
+	return lower
+}
+
 // PushCertZeroReload injects or updates a PEM certificate in HAProxy memory and crt-list with ZERO reload!
 // Serialized via m.applyMu so concurrent cert pushes never collide on HAProxy's global ckchs_transaction
 // and never commit into a dying worker during a SIGUSR2 reload.
@@ -1012,7 +1125,7 @@ func (m *Manager) PushCertZeroReload(certPath, crtListPath string, pemBytes []by
 	if err != nil {
 		return err
 	}
-	newLower := strings.ToLower(newOut)
+	newLower := sanitizeRuntimeOutputForFailureCheck(newOut, certPath, crtListPath, sniDomains)
 	alreadyExists := strings.Contains(newLower, "already exists")
 	if !alreadyExists && (runtimeOutputHasFailure(newLower) || !strings.Contains(newLower, "new empty certificate store")) {
 		return fmt.Errorf("new ssl cert failed: %s", strings.TrimSpace(newOut))
@@ -1025,7 +1138,7 @@ func (m *Manager) PushCertZeroReload(certPath, crtListPath string, pemBytes []by
 		_, _ = m.RuntimeCommand("abort ssl cert " + certPath)
 		return err
 	}
-	setLower := strings.ToLower(setOut)
+	setLower := sanitizeRuntimeOutputForFailureCheck(setOut, certPath, crtListPath, sniDomains)
 	if runtimeOutputHasFailure(setLower) || (!strings.Contains(setLower, "transaction created") && !strings.Contains(setLower, "transaction updated")) {
 		_, _ = m.RuntimeCommand("abort ssl cert " + certPath)
 		return fmt.Errorf("set ssl cert failed: %s", strings.TrimSpace(setOut))
@@ -1036,7 +1149,7 @@ func (m *Manager) PushCertZeroReload(certPath, crtListPath string, pemBytes []by
 		_, _ = m.RuntimeCommand("abort ssl cert " + certPath)
 		return err
 	}
-	commitLower := strings.ToLower(commitOut)
+	commitLower := sanitizeRuntimeOutputForFailureCheck(commitOut, certPath, crtListPath, sniDomains)
 	if runtimeOutputHasFailure(commitLower) || !strings.Contains(commitLower, "success") {
 		_, _ = m.RuntimeCommand("abort ssl cert " + certPath)
 		return fmt.Errorf("commit ssl cert failed: %s", strings.TrimSpace(commitOut))
@@ -1062,8 +1175,9 @@ func (m *Manager) PushCertZeroReload(certPath, crtListPath string, pemBytes []by
 		if err != nil {
 			return err
 		}
-		addLower := strings.ToLower(addOut)
-		if !strings.Contains(addLower, "already") && (runtimeOutputHasFailure(addLower) || (!strings.Contains(addLower, "success") && !strings.Contains(addLower, "inserting"))) {
+		addLower := sanitizeRuntimeOutputForFailureCheck(addOut, certPath, crtListPath, sniDomains)
+		alreadyPresent := strings.Contains(addLower, "already exists") || strings.Contains(addLower, "already in")
+		if !alreadyPresent && (runtimeOutputHasFailure(addLower) || (!strings.Contains(addLower, "success") && !strings.Contains(addLower, "inserting"))) {
 			return fmt.Errorf("add ssl crt-list failed: %s", strings.TrimSpace(addOut))
 		}
 	}
@@ -1089,7 +1203,7 @@ func (m *Manager) Status() StatusSnapshot {
 	m.mu.Unlock()
 
 	if snap.Running {
-		if raw, err := m.RuntimeCommand("show info"); err == nil {
+		if raw, err := m.cachedShowInfo(3 * time.Second); err == nil {
 			info := make(map[string]string)
 			sc := bufio.NewScanner(strings.NewReader(raw))
 			for sc.Scan() {

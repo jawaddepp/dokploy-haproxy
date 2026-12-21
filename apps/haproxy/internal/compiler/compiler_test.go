@@ -480,7 +480,7 @@ func TestDeepHardeningCompatAndDisjointHoisting(t *testing.T) {
 	mustContain := []string{
 		`if { req.hdr(host),host_only,lower,regsub(\\.+$,),map_str(/tmp/maps/`,
 		"map_str(/tmp/maps/",
-		"req.hdr(X-Mode) -m str -- fast",
+		"req.fhdr(X-Mode) -m str -- fast",
 		"urlp(debug) -m found",
 		"!{ var(txn.redir_new),strcmp(txn.full_url) eq 0 }",
 		"http-request return status 200 hdr Access-Control-Allow-Origin %[var(txn.cors_",

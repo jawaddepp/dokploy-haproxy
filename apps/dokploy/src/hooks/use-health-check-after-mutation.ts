@@ -47,6 +47,7 @@ export const useHealthCheckAfterMutation = ({
 	const mountedRef = useRef(true);
 	const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 	const timerResolveRef = useRef<(() => void) | null>(null);
+	const abortControllerRef = useRef<AbortController | null>(null);
 
 	const clearPendingTimer = useCallback(() => {
 		if (timerRef.current !== null) {
@@ -82,16 +83,28 @@ export const useHealthCheckAfterMutation = ({
 		mountedRef.current = true;
 		return () => {
 			mountedRef.current = false;
+			abortControllerRef.current?.abort();
+			abortControllerRef.current = null;
 			clearPendingTimer();
 		};
 	}, [clearPendingTimer]);
 
 	const checkHealth = useCallback(async (): Promise<boolean> => {
+		const controller = new AbortController();
+		abortControllerRef.current = controller;
+		const timeoutId = setTimeout(() => controller.abort(), 5000);
 		try {
-			const response = await fetch(HEALTH_CHECK_URL);
+			const response = await fetch(HEALTH_CHECK_URL, {
+				signal: controller.signal,
+			});
 			return response.ok;
 		} catch {
 			return false;
+		} finally {
+			clearTimeout(timeoutId);
+			if (abortControllerRef.current === controller) {
+				abortControllerRef.current = null;
+			}
 		}
 	}, []);
 

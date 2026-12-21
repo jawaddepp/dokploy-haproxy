@@ -78,15 +78,19 @@ export const ManageTraefikPorts = ({ children, serverId }: Props) => {
 		name: "ports",
 	});
 
-	const { data: currentPorts, refetch: refetchPorts } =
-		api.settings.getTraefikPorts.useQuery(
-			{
-				serverId,
-			},
-			{
-				enabled: open,
-			},
-		);
+	const {
+		data: currentPorts,
+		refetch: refetchPorts,
+		isError: isPortsError,
+		error: portsError,
+	} = api.settings.getTraefikPorts.useQuery(
+		{
+			serverId,
+		},
+		{
+			enabled: open,
+		},
+	);
 
 	const { mutateAsync: updatePorts, isPending } =
 		api.settings.updateTraefikPorts.useMutation();
@@ -165,6 +169,12 @@ export const ManageTraefikPorts = ({ children, serverId }: Props) => {
 					<Form {...form}>
 						<form onSubmit={form.handleSubmit(onSubmit)} className="space-y-6">
 							<div className="grid gap-6 py-4">
+								{isPortsError && (
+									<AlertBlock type="error">
+										{portsError?.message ||
+											"Failed to load current HAProxy ports"}
+									</AlertBlock>
+								)}
 								{fields.length === 0 ? (
 									<div className="flex w-full flex-col items-center justify-center gap-3 pt-10">
 										<ArrowRightLeft className="size-8 text-muted-foreground" />
@@ -176,7 +186,7 @@ export const ManageTraefikPorts = ({ children, serverId }: Props) => {
 										</p>
 									</div>
 								) : (
-									<ScrollArea className="pr-4">
+									<ScrollArea className="max-h-[40vh] pr-4">
 										<div className="grid gap-4">
 											{fields.map((field, index) => (
 												<Card key={field.id} className="bg-transparent">
@@ -249,7 +259,7 @@ export const ManageTraefikPorts = ({ children, serverId }: Props) => {
 																	<FormControl>
 																		<Select
 																			onValueChange={field.onChange}
-																			defaultValue={field.value}
+																			value={field.value}
 																		>
 																			<SelectTrigger>
 																				<SelectValue placeholder="Select a protocol" />

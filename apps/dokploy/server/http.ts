@@ -81,23 +81,44 @@ export const readBody = async (
 			return null;
 		}
 	}
-	const chunks: Buffer[] = [];
-	let size = 0;
-	try {
-		for await (const chunk of req) {
+	const bodyBuf = await new Promise<Buffer | null>((resolve) => {
+		const chunks: Buffer[] = [];
+		let size = 0;
+		let settled = false;
+		const cleanup = () => {
+			req.off("data", onData);
+			req.off("end", onEnd);
+			req.off("error", onError);
+			req.off("aborted", onAborted);
+		};
+		const finish = (result: Buffer | null) => {
+			if (settled) return;
+			settled = true;
+			cleanup();
+			resolve(result);
+		};
+		const onData = (chunk: Buffer | string) => {
 			const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
 			size += buf.length;
 			if (size > sizeLimit) {
+				req.pause();
 				rejectTooLarge();
-				return null;
+				finish(null);
+				return;
 			}
 			chunks.push(buf);
-		}
-	} catch {
-		return null;
-	}
-	if (size === 0) return { body: undefined };
-	const text = Buffer.concat(chunks).toString("utf8");
+		};
+		const onEnd = () => finish(Buffer.concat(chunks, size));
+		const onError = () => finish(null);
+		const onAborted = () => finish(null);
+		req.on("data", onData);
+		req.once("end", onEnd);
+		req.once("error", onError);
+		req.once("aborted", onAborted);
+	});
+	if (bodyBuf === null) return null;
+	if (bodyBuf.length === 0) return { body: undefined };
+	const text = bodyBuf.toString("utf8");
 	const contentType = req.headers["content-type"] ?? "";
 	if (contentType.includes("application/json")) {
 		try {

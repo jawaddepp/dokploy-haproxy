@@ -45,6 +45,10 @@ export const DockerTerminalModal = ({
 	appType,
 	serviceId,
 }: Props) => {
+	const [containerId, setContainerId] = useState<string | undefined>();
+	const [mainDialogOpen, setMainDialogOpen] = useState(false);
+	const [confirmDialogOpen, setConfirmDialogOpen] = useState(false);
+
 	const { data, isPending } = api.docker.getContainersByAppNameMatch.useQuery(
 		{
 			appName,
@@ -52,13 +56,9 @@ export const DockerTerminalModal = ({
 			serverId,
 		},
 		{
-			enabled: !!appName,
+			enabled: mainDialogOpen && !!appName,
 		},
 	);
-
-	const [containerId, setContainerId] = useState<string | undefined>();
-	const [mainDialogOpen, setMainDialogOpen] = useState(false);
-	const [confirmDialogOpen, setConfirmDialogOpen] = useState(false);
 
 	const handleMainDialogOpenChange = (open: boolean) => {
 		if (!open) {

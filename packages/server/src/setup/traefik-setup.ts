@@ -308,7 +308,8 @@ const recreateStandaloneTraefik = async ({
 	};
 
 	const enableDashboard = additionalPorts.some(
-		(port) => port.targetPort === 8080,
+		(port) =>
+			port.targetPort === 8080 && (port.protocol ?? "tcp") === "tcp",
 	);
 
 	if (enableDashboard) {

@@ -146,6 +146,7 @@ export const HaproxyTuningModal = ({ children, serverId }: Props) => {
 	const {
 		data: generatedConfig,
 		isPending: configPending,
+		isFetching: configFetching,
 		isError: configIsError,
 		error: configError,
 		refetch: refetchConfig,
@@ -426,8 +427,8 @@ export const HaproxyTuningModal = ({ children, serverId }: Props) => {
 										<div className="space-y-1">
 											<div className="font-medium">Compiler warnings</div>
 											<ul className="list-disc pl-4 text-xs">
-												{status.warnings.map((w) => (
-													<li key={w}>{w}</li>
+												{status.warnings.map((w, idx) => (
+													<li key={`${idx}-${w}`}>{w}</li>
 												))}
 											</ul>
 										</div>
@@ -980,7 +981,7 @@ export const HaproxyTuningModal = ({ children, serverId }: Props) => {
 								variant="outline"
 								size="sm"
 								onClick={() => refetchConfig()}
-								disabled={configPending}
+								disabled={configFetching}
 							>
 								<RefreshCcw className="size-3.5 mr-1.5" />
 								Refresh

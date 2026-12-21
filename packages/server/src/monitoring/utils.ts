@@ -47,23 +47,27 @@ export const recordAdvancedStats = async (
 	let disk: StatsEntry | null = null;
 
 	if (includeHostDisk) {
-		const osutils = new OSUtils();
-		const diskResult = await osutils.disk.usageByMountPoint("/");
+		try {
+			const osutils = new OSUtils();
+			const diskResult = await osutils.disk.usageByMountPoint("/");
 
-		if (diskResult.success && diskResult.data) {
-			const diskData = diskResult.data;
-			const diskUsage = diskData.used.toGB().toFixed(2);
-			const diskTotal = diskData.total.toGB().toFixed(2);
-			const diskUsedPercentage = diskData.usagePercentage;
-			const diskFree = diskData.available.toGB().toFixed(2);
+			if (diskResult.success && diskResult.data) {
+				const diskData = diskResult.data;
+				const diskUsage = diskData.used.toGB().toFixed(2);
+				const diskTotal = diskData.total.toGB().toFixed(2);
+				const diskUsedPercentage = diskData.usagePercentage;
+				const diskFree = diskData.available.toGB().toFixed(2);
 
-			disk = await updateStatsFile(appName, "disk", {
-				diskTotal: +diskTotal,
-				diskUsedPercentage: +diskUsedPercentage,
-				diskUsage: +diskUsage,
-				diskFree: +diskFree,
-			});
-		} else {
+				disk = await updateStatsFile(appName, "disk", {
+					diskTotal: +diskTotal,
+					diskUsedPercentage: +diskUsedPercentage,
+					diskUsage: +diskUsage,
+					diskFree: +diskFree,
+				});
+			} else {
+				disk = await readLastValueStatsFile(appName, "disk");
+			}
+		} catch {
 			disk = await readLastValueStatsFile(appName, "disk");
 		}
 	}
@@ -96,44 +100,55 @@ export const getHostSystemStats = async (): Promise<Container> => {
 	});
 
 	// Get CPU usage
-	const cpuResult = await osutils.cpu.usage();
-	const cpuUsage = cpuResult.success ? cpuResult.data : 0;
+	let cpuUsage = 0;
+	try {
+		const cpuResult = await osutils.cpu.usage();
+		if (cpuResult.success) {
+			cpuUsage = cpuResult.data;
+		}
+	} catch {}
 
 	// Get memory info
-	const memResult = await osutils.memory.info();
 	let memUsedGB = 0;
 	let memTotalGB = 0;
 	let memUsedPercent = 0;
-	if (memResult.success) {
-		memTotalGB = memResult.data.total.toGB();
-		memUsedGB = memResult.data.used.toGB();
-		memUsedPercent = memResult.data.usagePercentage;
-	}
+	try {
+		const memResult = await osutils.memory.info();
+		if (memResult.success) {
+			memTotalGB = memResult.data.total.toGB();
+			memUsedGB = memResult.data.used.toGB();
+			memUsedPercent = memResult.data.usagePercentage;
+		}
+	} catch {}
 
 	// Get network stats from network.overview()
 	let netInputBytes = 0;
 	let netOutputBytes = 0;
-	const networkOverview = await osutils.network.overview();
-	if (networkOverview.success) {
-		netInputBytes = networkOverview.data.totalRxBytes.toBytes();
-		netOutputBytes = networkOverview.data.totalTxBytes.toBytes();
-	}
+	try {
+		const networkOverview = await osutils.network.overview();
+		if (networkOverview.success) {
+			netInputBytes = networkOverview.data.totalRxBytes.toBytes();
+			netOutputBytes = networkOverview.data.totalTxBytes.toBytes();
+		}
+	} catch {}
 
 	// Get Block I/O from disk.stats()
 	let blockReadBytes = 0;
 	let blockWriteBytes = 0;
-	const diskStats = await osutils.disk.stats();
-	if (diskStats.success && diskStats.data.length > 0) {
-		for (const stat of diskStats.data) {
-			// Skip virtual, partition and stacked devices
-			if (stat.device && !isPhysicalDisk(stat.device)) {
-				continue;
+	try {
+		const diskStats = await osutils.disk.stats();
+		if (diskStats.success && diskStats.data.length > 0) {
+			for (const stat of diskStats.data) {
+				// Skip virtual, partition and stacked devices
+				if (stat.device && !isPhysicalDisk(stat.device)) {
+					continue;
+				}
+				// readBytes and writeBytes are DataSize objects with .toBytes() method
+				blockReadBytes += stat.readBytes.toBytes();
+				blockWriteBytes += stat.writeBytes.toBytes();
 			}
-			// readBytes and writeBytes are DataSize objects with .toBytes() method
-			blockReadBytes += stat.readBytes.toBytes();
-			blockWriteBytes += stat.writeBytes.toBytes();
 		}
-	}
+	} catch {}
 
 	// Format values similar to docker stats
 	const formatBytes = (bytes: number): string => {
@@ -214,10 +229,15 @@ export const updateStatsFile = async (
 	}
 
 	const content = JSON.stringify(stats);
-	await promises.writeFile(
-		`${MONITORING_PATH}/${appName}/${statType}.json`,
-		content,
-	);
+	const targetPath = `${MONITORING_PATH}/${appName}/${statType}.json`;
+	const tmpPath = `${targetPath}.tmp-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+	try {
+		await promises.writeFile(tmpPath, content);
+		await promises.rename(tmpPath, targetPath);
+	} catch (error) {
+		await promises.unlink(tmpPath).catch(() => {});
+		throw error;
+	}
 
 	return entry;
 };

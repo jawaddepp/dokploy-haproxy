@@ -142,14 +142,23 @@ export const createStaticHandler = (distDir: string) => {
 
 		let fileHandle: fsp.FileHandle;
 		let fdStats: fs.Stats;
+		let readStream: fs.ReadStream;
 		try {
 			fileHandle = await fsp.open(realFilePath, "r");
+		} catch {
+			return false;
+		}
+		try {
 			fdStats = await fileHandle.stat();
 			if (!fdStats.isFile()) {
 				await fileHandle.close();
 				return false;
 			}
+			// Always use fileHandle.createReadStream so the FileHandle lifecycle stays owned
+			// and Bun's GC finalizer never double-closes a reassigned FD.
+			readStream = fileHandle.createReadStream({ autoClose: true });
 		} catch {
+			await fileHandle.close().catch(() => {});
 			return false;
 		}
 
@@ -159,10 +168,6 @@ export const createStaticHandler = (distDir: string) => {
 			"cache-control": cacheControl,
 		});
 
-		const readStream = fs.createReadStream("", {
-			fd: fileHandle.fd,
-			autoClose: true,
-		});
 		const onClose = () => {
 			if (!readStream.destroyed) readStream.destroy();
 		};

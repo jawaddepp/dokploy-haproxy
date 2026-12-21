@@ -288,7 +288,10 @@ export const readDirectory = async (
 	if (serverId) {
 		const { stdout } = await execAsyncRemote(
 			serverId,
-			`sh -c 'if [ -d "$1" ]; then find "$1" -mindepth 1 -type d -exec printf "d\\t%s\\0" {} +; find "$1" -mindepth 1 ! -type d -exec printf "f\\t%s\\0" {} +; fi' -- ${quote([dirPath])}`,
+			`sh -c 'if [ -d "$1" ]; then find "$1/" -mindepth 1 -type d -exec printf "d\\t%s\\0" {} +; find "$1/" -mindepth 1 -type f -exec printf "f\\t%s\\0" {} +; fi' -- ${quote([dirPath])}`,
+			undefined,
+			undefined,
+			{ timeoutMs: 15_000 },
 		);
 		const normalizedRoot = posix.normalize(dirPath).replace(/\/+$/, "") || "/";
 		const entries: Array<{ type: "directory" | "file"; fullPath: string }> = [];
@@ -368,7 +371,7 @@ export const readDirectory = async (
 				};
 				currentDirectoryResult.push(directoryItem);
 				parentMap[fullPath] = directoryItem.children as TreeDataItem[];
-			} else {
+			} else if (item.isFile()) {
 				const fileItem: TreeDataItem = {
 					id: fullPath,
 					name: item.name,
@@ -444,9 +447,9 @@ export const reloadDockerResource = async (
 					"ghcr.io/jawaddepp/dokploy-haproxy/panel"
 				).trim();
 				const { repository } = splitImageReference(dokployImage);
-				command = `docker service update --force --image ${quote([`${repository}:${imageTag}`])} ${quote([resourceName])}`;
+				command = `docker service update --detach --force --image ${quote([`${repository}:${imageTag}`])} ${quote([resourceName])}`;
 			} else {
-				command = `docker service update --force ${quote([resourceName])}`;
+				command = `docker service update --detach --force ${quote([resourceName])}`;
 			}
 		} else {
 			command = `docker service update --force ${quote([resourceName])}`;

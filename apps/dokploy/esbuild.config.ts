@@ -62,6 +62,8 @@ const externalizeRuntimeDependencies = (): Plugin => ({
 	},
 });
 
+fs.rmSync(path.join(appDir, "dist-server"), { recursive: true, force: true });
+
 await esbuild.build({
 	entryPoints: {
 		server: "server/server.ts",
@@ -85,7 +87,7 @@ await esbuild.build({
 		js: 'import { createRequire as __createRequire } from "node:module"; const require = __createRequire(import.meta.url);',
 	},
 	minify: true,
-	sourcemap: true,
+	sourcemap: process.env.NODE_ENV !== "production",
 	outdir: "dist-server",
 	tsconfig: "tsconfig.json",
 	plugins: [externalizeRuntimeDependencies()],

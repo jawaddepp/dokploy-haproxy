@@ -147,6 +147,7 @@ fi
 `;
 
 export const defaultCommand = (isBuildServer = false) => {
+	const proxyLabel = PROXY_ENGINE === "haproxy" ? "HAProxy" : "Traefik";
 	const bashCommand = `
 set -e;
 DOCKER_VERSION=28.5.0
@@ -156,8 +157,8 @@ CURRENT_USER=$USER
 
 echo "Installing requirements for: OS: $OS_TYPE"
 
-# Auto-detect sudo requirement
-if [ "$EUID" -eq 0 ]; then
+# Auto-detect sudo requirement (POSIX id -u works in sh/dash/ash as well as bash)
+if [ "$(id -u)" -eq 0 ]; then
 	SUDO_CMD=""
 	echo "Running as root"
 else
@@ -264,13 +265,14 @@ echo -e "7. Setting up Directories"
 ${setupMainDirectory()}
 ${setupDirectories()}
 
-echo -e "8. Setting up Traefik"
+echo -e "8. Setting up ${proxyLabel}"
 ${createServerTraefikConfig()}
 
 echo -e "9. Setting up Middlewares"
 ${createDefaultMiddlewares()}
 
-echo -e "10. Setting up Traefik Instance"
+echo -e "10. Setting up ${proxyLabel} Instance"
+${enableHostSysctls()}
 ${createTraefikInstance()}
 ${enableTraefikBootStart()}
 
@@ -466,35 +468,29 @@ export const setupSwarm = () => `
 		else
 			# Get IP address
 			get_ip() {
-				local ip=""
+				ip=""
 
-				# Try IPv4 with multiple services
-				# First attempt: ifconfig.io
-				ip=$(curl -4s --connect-timeout 5 https://ifconfig.io 2>/dev/null)
+				# Try IPv4 with multiple services (guard curl under set -e so fallbacks run)
+				ip=$(curl -4s --connect-timeout 5 --max-time 8 https://ifconfig.io 2>/dev/null || true)
 
-				# Second attempt: icanhazip.com
 				if [ -z "$ip" ]; then
-					ip=$(curl -4s --connect-timeout 5 https://icanhazip.com 2>/dev/null)
+					ip=$(curl -4s --connect-timeout 5 --max-time 8 https://icanhazip.com 2>/dev/null || true)
 				fi
 
-				# Third attempt: ipecho.net
 				if [ -z "$ip" ]; then
-					ip=$(curl -4s --connect-timeout 5 https://ipecho.net/plain 2>/dev/null)
+					ip=$(curl -4s --connect-timeout 5 --max-time 8 https://ipecho.net/plain 2>/dev/null || true)
 				fi
 
 				# If no IPv4, try IPv6 with multiple services
 				if [ -z "$ip" ]; then
-					# Try IPv6 with ifconfig.io
-					ip=$(curl -6s --connect-timeout 5 https://ifconfig.io 2>/dev/null)
+					ip=$(curl -6s --connect-timeout 5 --max-time 8 https://ifconfig.io 2>/dev/null || true)
 
-					# Try IPv6 with icanhazip.com
 					if [ -z "$ip" ]; then
-						ip=$(curl -6s --connect-timeout 5 https://icanhazip.com 2>/dev/null)
+						ip=$(curl -6s --connect-timeout 5 --max-time 8 https://icanhazip.com 2>/dev/null || true)
 					fi
 
-					# Try IPv6 with ipecho.net
 					if [ -z "$ip" ]; then
-						ip=$(curl -6s --connect-timeout 5 https://ipecho.net/plain 2>/dev/null)
+						ip=$(curl -6s --connect-timeout 5 --max-time 8 https://ipecho.net/plain 2>/dev/null || true)
 					fi
 				fi
 
@@ -554,7 +550,7 @@ const installUtilities = () => `
 		$SUDO_CMD pacman -Sy --noconfirm --needed unzip curl wget git git-lfs jq openssl >/dev/null || true
 		;;
 	alpine)
-		$SUDO_CMD sed -i '/^#.*/community/s/^#//' /etc/apk/repositories
+		$SUDO_CMD sed -i '\|^#.*community|s|^#||' /etc/apk/repositories
 		$SUDO_CMD apk update >/dev/null
 		$SUDO_CMD apk add curl wget git git-lfs jq openssl sudo unzip tar >/dev/null
 		;;
@@ -750,9 +746,11 @@ export const createServerTraefikConfig = (
 	const configPath = `${traefikDir}/traefik.yml`;
 
 	return `
-	if [ -f "${traefikDir}/dynamic/acme.json" ]; then
-		chmod 600 "${traefikDir}/dynamic/acme.json"
+	mkdir -p "${traefikDir}/dynamic"
+	if [ ! -f "${traefikDir}/dynamic/acme.json" ]; then
+		touch "${traefikDir}/dynamic/acme.json"
 	fi
+	chmod 600 "${traefikDir}/dynamic/acme.json"
 	if [ -f "${configPath}" ]; then
 		echo "Traefik config already exists ✅"
 		if ${isSwarmWorker}; then
@@ -809,6 +807,64 @@ export const installRClone = () => `
 	fi
 `;
 
+export const enableHostSysctls = () => {
+	if (PROXY_ENGINE !== "haproxy" || process.env.DOKPLOY_SKIP_SYSCTL === "1") {
+		return "";
+	}
+	return `
+		(
+			if [ "\${DOKPLOY_SKIP_SYSCTL:-0}" = "1" ] || ! command_exists sysctl; then
+				exit 0
+			fi
+			has_bbr() {
+				sysctl -n net.ipv4.tcp_available_congestion_control 2>/dev/null | grep -qw bbr
+			}
+			if ! has_bbr && command_exists modprobe; then
+				$SUDO_CMD modprobe tcp_bbr 2>/dev/null || true
+			fi
+			network_setting() {
+				current="$(sysctl -n "$1" 2>/dev/null)" || return 0
+				value="$2"
+				if [ "\${3:-}" = "minimum" ] && [ "$current" -gt "$value" ] 2>/dev/null; then
+					value="$current"
+				fi
+				printf '%s = %s\\n' "$1" "$value"
+			}
+			cfg="/etc/sysctl.d/99-dokploy-haproxy.conf"
+			$SUDO_CMD mkdir -p /etc/sysctl.d >/dev/null 2>&1 || exit 0
+			tmp="$(mktemp /tmp/dokploy-sysctl.XXXXXX)" || exit 0
+			trap 'rm -f "$tmp"' EXIT
+			{
+				if has_bbr; then
+					network_setting net.core.default_qdisc fq
+					network_setting net.ipv4.tcp_congestion_control bbr
+				fi
+				network_setting net.ipv4.tcp_syncookies 1
+				network_setting net.core.somaxconn 65535 minimum
+				network_setting net.core.netdev_max_backlog 32768 minimum
+				network_setting net.ipv4.tcp_max_syn_backlog 65535 minimum
+				network_setting net.core.rmem_max 16777216 minimum
+				network_setting net.core.wmem_max 16777216 minimum
+				network_setting net.ipv4.tcp_fastopen 3
+				network_setting net.ipv4.tcp_slow_start_after_idle 0
+				if [ "$(sysctl -n net.ipv4.tcp_timestamps 2>/dev/null || true)" = "1" ]; then
+					network_setting net.ipv4.tcp_tw_reuse 1
+				fi
+				case "$(sysctl -n net.ipv4.ip_local_port_range 2>/dev/null || true)" in
+					32768[[:space:]]*60999|16384[[:space:]]*65535)
+						network_setting net.ipv4.ip_local_port_range "16384 65535" ;;
+				esac
+			} > "$tmp" || exit 0
+			if [ -s "$tmp" ] && ! cmp -s "$tmp" "$cfg" 2>/dev/null; then
+				$SUDO_CMD cp "$tmp" "$cfg" >/dev/null 2>&1 || exit 0
+				$SUDO_CMD chmod 0644 "$cfg" >/dev/null 2>&1 || true
+				$SUDO_CMD sysctl --system >/dev/null 2>&1 || $SUDO_CMD sysctl -p "$cfg" >/dev/null 2>&1 || true
+				echo "Applied Linux TCP/QUIC sysctl tuning ✅"
+			fi
+		) || true
+	`;
+};
+
 export const createTraefikInstance = () => {
 	const proxyImage = getProxyImageName();
 	const quotedProxyImage = quote([proxyImage]);
@@ -822,23 +878,102 @@ export const createTraefikInstance = () => {
 			$SUDO_CMD docker pull ${quotedProxyImage}
 		fi
 
-		DOKPLOY_NET_ID=$($SUDO_CMD docker network inspect --format '{{.Id}}' dokploy-network 2>/dev/null || true)
-		EXTRA_PROXY_NETS=""
+		SYSTEM_NET_IDS=""
+		for sys_net in dokploy-network ingress docker_gwbridge bridge host none; do
+			sys_id="$($SUDO_CMD docker network inspect --format '{{.Id}}' "$sys_net" 2>/dev/null || true)"
+			[ -n "$sys_id" ] && SYSTEM_NET_IDS="$SYSTEM_NET_IDS $sys_id"
+		done
+		RAW_EXTRA_NETS=""
+		PRESERVED_ENV_FILE=""
+		PRESERVED_PORTS=""
+		PREV_PROXY_RESTORE_NAME=""
+		PREV_PROXY_BACKUP_NAME=""
+		RS_CHAR="$(printf '\\036')"
 
-	    # Migrate legacy Swarm service if present (preserving both service-level overlay networks AND runtime task-attached isolated bridge networks)
+		capture_proxy_settings() {
+			p_kind="$1"
+			p_name="$2"
+			[ -z "$PRESERVED_ENV_FILE" ] || return 0
+			base_env_tmp="$(umask 077 && mktemp /tmp/dokploy-proxy-base.XXXXXX)" || return 0
+			PRESERVED_ENV_FILE="$(umask 077 && mktemp /tmp/dokploy-proxy-env.XXXXXX)" || { rm -f "$base_env_tmp"; return 0; }
+			if [ "$p_kind" = "container" ]; then
+				old_img="$($SUDO_CMD docker container inspect --format '{{.Image}}' "$p_name" 2>/dev/null || true)"
+				[ -n "$old_img" ] && $SUDO_CMD docker image inspect --format "{{range .Config.Env}}{{.}}\${RS_CHAR}{{end}}" "$old_img" > "$base_env_tmp" 2>/dev/null || true
+				$SUDO_CMD docker container inspect --format "{{range .Config.Env}}{{.}}\${RS_CHAR}{{end}}" "$p_name" 2>/dev/null | awk -v RS="$RS_CHAR" '
+					FILENAME == ARGV[1] { if (length($0) > 0) base[$0] = 1; next }
+					length($0) == 0 { next }
+					{
+						if ($0 in base) next
+						eq = index($0, "=")
+						if (eq <= 1) next
+						key = substr($0, 1, eq - 1)
+						if (key == "PATH" || key == "HAPROXY_VERSION" || key == "HAPROXY_SHA256" || key == "HAPROXY_URL" || key == "HAPROXY_UID" || key == "HAPROXY_GID") next
+						if (index($0, "\\n") > 0 || index($0, "\\r") > 0) next
+						if (!seen_key[key]++) print $0
+					}
+				' "$base_env_tmp" - > "$PRESERVED_ENV_FILE" || true
+				PRESERVED_PORTS="$($SUDO_CMD docker container inspect --format '{{range $p, $conf := .HostConfig.PortBindings}}{{range $conf}}{{if .HostPort}}{{.HostIp}}|{{.HostPort}}|{{$p}}{{"\\n"}}{{end}}{{end}}{{end}}' "$p_name" 2>/dev/null | awk -F'|' '
+					NF == 3 {
+						hip = $1; hport = $2; tproto = $3
+						if (hport !~ /^[1-9][0-9]*$/ || hport+0 > 65535) next
+						if (tproto == "${TRAEFIK_PORT}/tcp" || tproto == "${TRAEFIK_SSL_PORT}/tcp" || tproto == "${TRAEFIK_HTTP3_PORT}/udp") next
+						split(tproto, tp, "/")
+						proto = (tp[2] != "" ? tp[2] : "tcp")
+						if ((hport == "${TRAEFIK_PORT}" && proto == "tcp") || (hport == "${TRAEFIK_SSL_PORT}" && proto == "tcp") || (hport == "${TRAEFIK_HTTP3_PORT}" && proto == "udp")) next
+						if (hip == "" || hip == "0.0.0.0" || hip == "::") spec = hport ":" tproto
+						else if (index(hip, ":") > 0 && substr(hip, 1, 1) != "[") spec = "[" hip "]:" hport ":" tproto
+						else spec = hip ":" hport ":" tproto
+						if (!seen[spec]++) print spec
+					}
+				' || true)"
+			else
+				old_img="$($SUDO_CMD docker service inspect --format '{{.Spec.TaskTemplate.ContainerSpec.Image}}' "$p_name" 2>/dev/null || true)"
+				[ -n "$old_img" ] && $SUDO_CMD docker image inspect --format "{{range .Config.Env}}{{.}}\${RS_CHAR}{{end}}" "$old_img" > "$base_env_tmp" 2>/dev/null || true
+				$SUDO_CMD docker service inspect --format "{{range .Spec.TaskTemplate.ContainerSpec.Env}}{{.}}\${RS_CHAR}{{end}}" "$p_name" 2>/dev/null | awk -v RS="$RS_CHAR" '
+					FILENAME == ARGV[1] { if (length($0) > 0) base[$0] = 1; next }
+					length($0) == 0 { next }
+					{
+						if ($0 in base) next
+						eq = index($0, "=")
+						if (eq <= 1) next
+						key = substr($0, 1, eq - 1)
+						if (key == "PATH" || key == "HAPROXY_VERSION" || key == "HAPROXY_SHA256" || key == "HAPROXY_URL" || key == "HAPROXY_UID" || key == "HAPROXY_GID") next
+						if (index($0, "\\n") > 0 || index($0, "\\r") > 0) next
+						if (!seen_key[key]++) print $0
+					}
+				' "$base_env_tmp" - > "$PRESERVED_ENV_FILE" || true
+				PRESERVED_PORTS="$($SUDO_CMD docker service inspect --format '{{range .Spec.EndpointSpec.Ports}}{{if .PublishedPort}}|{{.PublishedPort}}|{{.TargetPort}}/{{if .Protocol}}{{.Protocol}}{{else}}tcp{{end}}{{"\\n"}}{{end}}{{end}}' "$p_name" 2>/dev/null | awk -F'|' '
+					NF == 3 {
+						hip = $1; hport = $2; tproto = $3
+						if (hport !~ /^[1-9][0-9]*$/ || hport+0 > 65535) next
+						if (tproto == "${TRAEFIK_PORT}/tcp" || tproto == "${TRAEFIK_SSL_PORT}/tcp" || tproto == "${TRAEFIK_HTTP3_PORT}/udp") next
+						split(tproto, tp, "/")
+						proto = (tp[2] != "" ? tp[2] : "tcp")
+						if ((hport == "${TRAEFIK_PORT}" && proto == "tcp") || (hport == "${TRAEFIK_SSL_PORT}" && proto == "tcp") || (hport == "${TRAEFIK_HTTP3_PORT}" && proto == "udp")) next
+						spec = hport ":" tproto
+						if (!seen[spec]++) print spec
+					}
+				' || true)"
+			fi
+			rm -f "$base_env_tmp"
+		}
+
+	    # Migrate legacy Swarm service if present (preserving env, ports, and both service-level overlay networks AND runtime task-attached bridge networks)
 		if $SUDO_CMD docker service inspect dokploy-traefik > /dev/null 2>&1; then
-			EXTRA_PROXY_NETS="$EXTRA_PROXY_NETS $($SUDO_CMD docker service inspect --format '{{range .Spec.TaskTemplate.Networks}}{{.Target}} {{end}}' dokploy-traefik 2>/dev/null || true)"
+			capture_proxy_settings service dokploy-traefik
+			RAW_EXTRA_NETS="$RAW_EXTRA_NETS $($SUDO_CMD docker service inspect --format '{{range .Spec.TaskTemplate.Networks}}{{.Target}} {{end}}' dokploy-traefik 2>/dev/null || true)"
 			for cid in $($SUDO_CMD docker ps --filter "name=^/?dokploy-traefik\\." -q 2>/dev/null || true); do
-				EXTRA_PROXY_NETS="$EXTRA_PROXY_NETS $($SUDO_CMD docker inspect --format '{{range $k, $v := .NetworkSettings.Networks}}{{$k}} {{end}}' "$cid" 2>/dev/null || true)"
+				RAW_EXTRA_NETS="$RAW_EXTRA_NETS $($SUDO_CMD docker inspect --format '{{range $k, $v := .NetworkSettings.Networks}}{{$k}} {{end}}' "$cid" 2>/dev/null || true)"
 			done
 			echo "Migrating legacy Traefik service to standalone ${proxyLabel}..."
 			$SUDO_CMD docker service rm dokploy-traefik
 			sleep 8
 		fi
 		if $SUDO_CMD docker service inspect ${proxyName} > /dev/null 2>&1; then
-			EXTRA_PROXY_NETS="$EXTRA_PROXY_NETS $($SUDO_CMD docker service inspect --format '{{range .Spec.TaskTemplate.Networks}}{{.Target}} {{end}}' ${proxyName} 2>/dev/null || true)"
+			capture_proxy_settings service ${proxyName}
+			RAW_EXTRA_NETS="$RAW_EXTRA_NETS $($SUDO_CMD docker service inspect --format '{{range .Spec.TaskTemplate.Networks}}{{.Target}} {{end}}' ${proxyName} 2>/dev/null || true)"
 			for cid in $($SUDO_CMD docker ps --filter "name=^/?${proxyName}\\." -q 2>/dev/null || true); do
-				EXTRA_PROXY_NETS="$EXTRA_PROXY_NETS $($SUDO_CMD docker inspect --format '{{range $k, $v := .NetworkSettings.Networks}}{{$k}} {{end}}' "$cid" 2>/dev/null || true)"
+				RAW_EXTRA_NETS="$RAW_EXTRA_NETS $($SUDO_CMD docker inspect --format '{{range $k, $v := .NetworkSettings.Networks}}{{$k}} {{end}}' "$cid" 2>/dev/null || true)"
 			done
 			echo "Migrating ${proxyLabel} service to Standalone..."
 			$SUDO_CMD docker service rm ${proxyName}
@@ -848,15 +983,23 @@ export const createTraefikInstance = () => {
 		${
 			proxyName !== LEGACY_TRAEFIK_CONTAINER_NAME
 				? `if $SUDO_CMD docker container inspect ${LEGACY_TRAEFIK_CONTAINER_NAME} > /dev/null 2>&1; then
-			EXTRA_PROXY_NETS="$EXTRA_PROXY_NETS $($SUDO_CMD docker inspect --format '{{range $k, $v := .NetworkSettings.Networks}}{{if ne $k "dokploy-network"}}{{$k}} {{end}}{{end}}' ${LEGACY_TRAEFIK_CONTAINER_NAME} 2>/dev/null || true)"
-			echo "Stopping legacy ${LEGACY_TRAEFIK_CONTAINER_NAME} container before starting ${proxyName}..."
+			capture_proxy_settings container ${LEGACY_TRAEFIK_CONTAINER_NAME}
+			RAW_EXTRA_NETS="$RAW_EXTRA_NETS $($SUDO_CMD docker inspect --format '{{range $k, $v := .NetworkSettings.Networks}}{{if ne $k "dokploy-network"}}{{$k}} {{end}}{{end}}' ${LEGACY_TRAEFIK_CONTAINER_NAME} 2>/dev/null || true)"
+			echo "Stopping legacy ${LEGACY_TRAEFIK_CONTAINER_NAME} container before starting ${proxyName} (keeping previous for rollback)..."
+			$SUDO_CMD docker rm -f ${LEGACY_TRAEFIK_CONTAINER_NAME}-previous >/dev/null 2>&1 || true
 			$SUDO_CMD docker stop ${LEGACY_TRAEFIK_CONTAINER_NAME} >/dev/null 2>&1 || true
-			$SUDO_CMD docker rm ${LEGACY_TRAEFIK_CONTAINER_NAME} >/dev/null 2>&1 || true
+			if $SUDO_CMD docker rename ${LEGACY_TRAEFIK_CONTAINER_NAME} ${LEGACY_TRAEFIK_CONTAINER_NAME}-previous >/dev/null 2>&1; then
+				PREV_PROXY_RESTORE_NAME="${LEGACY_TRAEFIK_CONTAINER_NAME}"
+				PREV_PROXY_BACKUP_NAME="${LEGACY_TRAEFIK_CONTAINER_NAME}-previous"
+			else
+				$SUDO_CMD docker rm -f ${LEGACY_TRAEFIK_CONTAINER_NAME} >/dev/null 2>&1 || true
+			fi
 		fi`
 				: ""
 		}
 
 		if $SUDO_CMD docker container inspect ${proxyName} > /dev/null 2>&1; then
+			[ -n "$PRESERVED_ENV_FILE" ] && rm -f "$PRESERVED_ENV_FILE" || true
 			if [ "$($SUDO_CMD docker container inspect -f '{{.State.Running}}' ${proxyName} 2>/dev/null)" != "true" ]; then
 				$SUDO_CMD docker start ${proxyName}
 				echo "${proxyLabel} started ✅"
@@ -866,23 +1009,42 @@ export const createTraefikInstance = () => {
 		else
 			# Create the ${proxyName} container directly on dokploy-network with both proxy aliases.
 			# Build arguments via POSIX positional parameters in a subshell (no eval, no parent $@ mutation) so sysctl values with spaces stay intact.
-			(
+			if ! (
 				set -- -d \\
 					--name ${proxyName} \\
 					--restart always \\
 					--network dokploy-network \\
 					--network-alias ${HAPROXY_CONTAINER_NAME} \\
 					--network-alias ${LEGACY_TRAEFIK_CONTAINER_NAME} \\
-					-v /etc/dokploy/traefik/traefik.yml:/etc/traefik/traefik.yml \\
+					-v /etc/dokploy/traefik/traefik.yml:/etc/traefik/traefik.yml:ro \\
 					-v /etc/dokploy/traefik/dynamic:/etc/dokploy/traefik/dynamic \\
 					-v /var/run/docker.sock:/var/run/docker.sock \\
 					-p ${TRAEFIK_SSL_PORT}:${TRAEFIK_SSL_PORT} \\
 					-p ${TRAEFIK_PORT}:${TRAEFIK_PORT} \\
 					-p ${TRAEFIK_HTTP3_PORT}:${TRAEFIK_HTTP3_PORT}/udp
+				if [ -n "$PRESERVED_ENV_FILE" ] && [ -s "$PRESERVED_ENV_FILE" ]; then
+					set -- --env-file "$PRESERVED_ENV_FILE" "$@"
+				fi
+				if [ -n "$PRESERVED_PORTS" ]; then
+					old_ifs="$IFS"
+					nl="$(printf '\\n_')"
+					IFS="\${nl%_}"
+					set -f
+					for port_spec in $PRESERVED_PORTS; do
+						[ -n "$port_spec" ] && set -- -p "$port_spec" "$@"
+					done
+					set +f
+					IFS="$old_ifs"
+				fi
 				${
 					PROXY_ENGINE === "haproxy" && HAPROXY_NOFILE > 0
-						? `for cand in ${HAPROXY_NOFILE} 524288 262144 65536; do
-					if [ "$cand" -gt ${HAPROXY_NOFILE} ] 2>/dev/null; then
+						? `nofile_target=${HAPROXY_NOFILE}
+				nr_open="$(cat /proc/sys/fs/nr_open 2>/dev/null || true)"
+				if [ -n "$nr_open" ] && [ "$nr_open" -gt 0 ] 2>/dev/null && [ "$nofile_target" -gt "$nr_open" ] 2>/dev/null; then
+					nofile_target="$nr_open"
+				fi
+				for cand in "$nofile_target" 524288 262144 65536; do
+					if [ "$cand" -gt "$nofile_target" ] 2>/dev/null; then
 						continue
 					fi
 					if $SUDO_CMD docker run --rm --entrypoint /bin/true --ulimit "nofile=\${cand}:\${cand}" ${quotedProxyImage} >/dev/null 2>&1; then
@@ -897,23 +1059,55 @@ export const createTraefikInstance = () => {
 					Object.keys(HAPROXY_CONTAINER_SYSCTLS).length > 0
 						? `if [ "\${DOKPLOY_SKIP_SYSCTL:-0}" != "1" ]; then
 					${Object.entries(HAPROXY_CONTAINER_SYSCTLS)
-						.map(
-							([k, v]) =>
-								`if $SUDO_CMD docker run --rm --entrypoint /bin/true --sysctl "${k}=${v}" ${quotedProxyImage} >/dev/null 2>&1; then set -- --sysctl "${k}=${v}" "$@"; fi`,
+						.map(([k, v]) =>
+							k === "net.ipv4.tcp_tw_reuse"
+								? `if [ "$(sysctl -n net.ipv4.tcp_timestamps 2>/dev/null || true)" = "1" ] && $SUDO_CMD docker run --rm --entrypoint /bin/true --sysctl "${k}=${v}" ${quotedProxyImage} >/dev/null 2>&1; then set -- --sysctl "${k}=${v}" "$@"; fi`
+								: `if $SUDO_CMD docker run --rm --entrypoint /bin/true --sysctl "${k}=${v}" ${quotedProxyImage} >/dev/null 2>&1; then set -- --sysctl "${k}=${v}" "$@"; fi`,
 						)
 						.join("\n\t\t\t\t\t")}
 				fi`
 						: ""
 				}
 				$SUDO_CMD docker run "$@" ${quotedProxyImage}
-			)
-
-			EXTRA_PROXY_NETS="$(printf '%s\\n' $EXTRA_PROXY_NETS | awk -v skip_id="$DOKPLOY_NET_ID" 'NF && $0 != "dokploy-network" && $0 != skip_id && $0 != "ingress" && $0 != "docker_gwbridge" && $0 != "bridge" && $0 != "host" && $0 != "none" && !seen[$0]++')"
-			if [ -n "$EXTRA_PROXY_NETS" ]; then
-				for net_name in $EXTRA_PROXY_NETS; do
-					$SUDO_CMD docker network connect "$net_name" ${proxyName} >/dev/null 2>&1 || true
-				done
+			); then
+				[ -n "$PRESERVED_ENV_FILE" ] && rm -f "$PRESERVED_ENV_FILE" || true
+				if [ -n "$PREV_PROXY_BACKUP_NAME" ]; then
+					echo "New ${proxyName} failed to start; restoring \${PREV_PROXY_RESTORE_NAME}..." >&2
+					$SUDO_CMD docker rm -f ${proxyName} >/dev/null 2>&1 || true
+					$SUDO_CMD docker rename "$PREV_PROXY_BACKUP_NAME" "$PREV_PROXY_RESTORE_NAME" >/dev/null 2>&1 || true
+					$SUDO_CMD docker start "$PREV_PROXY_RESTORE_NAME" >/dev/null 2>&1 || true
+				fi
+				exit 1
 			fi
+			[ -n "$PRESERVED_ENV_FILE" ] && rm -f "$PRESERVED_ENV_FILE" || true
+
+			if [ -n "$PREV_PROXY_BACKUP_NAME" ]; then
+				sleep 3
+				if [ "$($SUDO_CMD docker container inspect -f '{{.State.Running}}' ${proxyName} 2>/dev/null || echo false)" != "true" ]; then
+					echo "New ${proxyName} crashed after start; restoring \${PREV_PROXY_RESTORE_NAME}..." >&2
+					$SUDO_CMD docker rm -f ${proxyName} >/dev/null 2>&1 || true
+					$SUDO_CMD docker rename "$PREV_PROXY_BACKUP_NAME" "$PREV_PROXY_RESTORE_NAME" >/dev/null 2>&1 || true
+					$SUDO_CMD docker start "$PREV_PROXY_RESTORE_NAME" >/dev/null 2>&1 || true
+					exit 1
+				fi
+				$SUDO_CMD docker rm -f "$PREV_PROXY_BACKUP_NAME" >/dev/null 2>&1 || true
+			fi
+
+			SEEN_NET_IDS=" $SYSTEM_NET_IDS "
+			set -f
+			for cand_net in $RAW_EXTRA_NETS; do
+				case "$cand_net" in
+					""|dokploy-network|ingress|docker_gwbridge|bridge|host|none) continue ;;
+				esac
+				canon_id="$($SUDO_CMD docker network inspect --format '{{.Id}}' "$cand_net" 2>/dev/null || true)"
+				[ -n "$canon_id" ] || continue
+				case "$SEEN_NET_IDS" in
+					*" $canon_id "*) continue ;;
+				esac
+				SEEN_NET_IDS="\${SEEN_NET_IDS}\${canon_id} "
+				$SUDO_CMD docker network connect "$cand_net" ${proxyName} >/dev/null 2>&1 || true
+			done
+			set +f
 
 			echo "${proxyLabel} version ${proxyVersion} installed ✅"
 		fi
@@ -925,8 +1119,14 @@ export const createTraefikInstance = () => {
 export const enableTraefikBootStart = () => {
 	const proxyName = PROXY_CONTAINER_NAME;
 	const proxyLabel = PROXY_ENGINE === "haproxy" ? "HAProxy" : "Traefik";
+	const cleanupLegacyUnits =
+		proxyName !== LEGACY_TRAEFIK_CONTAINER_NAME
+			? `
+		$SUDO_CMD systemctl disable --now ${LEGACY_TRAEFIK_CONTAINER_NAME}.timer ${LEGACY_TRAEFIK_CONTAINER_NAME}.service >/dev/null 2>&1 || true
+		$SUDO_CMD rm -f /etc/systemd/system/${LEGACY_TRAEFIK_CONTAINER_NAME}.service /etc/systemd/system/${LEGACY_TRAEFIK_CONTAINER_NAME}.timer`
+			: "";
 	return `
-	if [ -d /run/systemd/system ]; then
+	if [ -d /run/systemd/system ]; then${cleanupLegacyUnits}
 		$SUDO_CMD tee /etc/systemd/system/${proxyName}.service > /dev/null <<'EOF'
 [Unit]
 Description=Start ${proxyName} when Docker failed to start it

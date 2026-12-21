@@ -70,8 +70,8 @@ local function all_header_vals(v)
 end
 
 local MAX_REPLY_BODY = 8192
-local MAX_REPLY_HEADERS = 16
-local MAX_REPLY_HEADER_BYTES = 4096
+local MAX_REPLY_HEADERS = 20
+local MAX_REPLY_HEADER_BYTES = 4608
 
 local FRAMING_HEADERS = {
     ["connection"] = true,
@@ -92,7 +92,10 @@ local function send_response(txn, status, headers, body)
     if headers then
         local hdr_count = 0
         local hdr_bytes = 0
-        for k, v in pairs(headers) do
+        local emitted = {}
+        local function add_hdr_key(k, v)
+            if not v or emitted[k] then return end
+            emitted[k] = true
             for _, item in ipairs(all_header_vals(v)) do
                 if hdr_count >= MAX_REPLY_HEADERS then
                     break
@@ -105,6 +108,15 @@ local function send_response(txn, status, headers, body)
                 hdr_count = hdr_count + 1
                 hdr_bytes = hdr_bytes + entry_len
             end
+        end
+        -- Emit critical auth/redirect headers deterministically before Set-Cookie/remaining headers.
+        for _, prio in ipairs({ "location", "Location", "content-type", "Content-Type", "www-authenticate", "WWW-Authenticate", "retry-after", "Retry-After" }) do
+            if headers[prio] ~= nil then
+                add_hdr_key(prio, headers[prio])
+            end
+        end
+        for k, v in pairs(headers) do
+            add_hdr_key(k, v)
         end
     end
     if body and #body > 0 then
@@ -262,7 +274,8 @@ local function run_forward_auth(txn, mw_name, err_mode)
     local resp_headers = {}
     if res.headers then
         for k, v in pairs(res.headers) do
-            if k ~= "content-length" and k ~= "transfer-encoding" and k ~= "connection" then
+            local lk = string.lower(k)
+            if lk ~= "content-length" and lk ~= "transfer-encoding" and lk ~= "connection" and lk ~= "date" then
                 local vals = all_header_vals(v)
                 if #vals > 0 then
                     resp_headers[k] = vals

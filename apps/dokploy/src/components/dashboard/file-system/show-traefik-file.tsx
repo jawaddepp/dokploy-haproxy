@@ -39,6 +39,8 @@ export const ShowTraefikFile = ({ path, serverId }: Props) => {
 		data,
 		refetch,
 		isLoading: isLoadingFile,
+		isError: isReadError,
+		error: readError,
 	} = api.settings.readTraefikFile.useQuery(
 		{
 			path,
@@ -61,6 +63,10 @@ export const ShowTraefikFile = ({ path, serverId }: Props) => {
 		disabled: canEdit,
 		resolver: zodResolver(UpdateServerMiddlewareConfigSchema),
 	});
+
+	useEffect(() => {
+		setCanEdit(true);
+	}, [path, serverId]);
 
 	useEffect(() => {
 		form.reset({
@@ -96,6 +102,11 @@ export const ShowTraefikFile = ({ path, serverId }: Props) => {
 
 	return (
 		<div>
+			{isReadError && (
+				<AlertBlock type="error">
+					{readError?.message || "Failed to read configuration file"}
+				</AlertBlock>
+			)}
 			{isError && <AlertBlock type="error">{error?.message}</AlertBlock>}
 			<Form {...form}>
 				<form
@@ -125,15 +136,14 @@ export const ShowTraefikFile = ({ path, serverId }: Props) => {
 												lineWrapping
 												wrapperClassName="h-140 font-mono"
 												placeholder={`http:
-routers:
+  routers:
     router-name:
-        rule: Host('domain.com')
-        service: container-name
-        entryPoints:
-            - web
-        tls: false
-        middlewares: []
-                                                    `}
+      rule: Host(\`domain.com\`)
+      service: container-name
+      entryPoints:
+        - web
+      tls: false
+      middlewares: []`}
 												{...field}
 											/>
 										</FormControl>
@@ -146,6 +156,7 @@ routers:
 												className="shadow-xs"
 												variant="secondary"
 												type="button"
+												disabled={isReadError}
 												onClick={async () => {
 													setCanEdit(!canEdit);
 												}}
@@ -183,7 +194,7 @@ routers:
 						<div className="flex justify-end">
 							<Button
 								isLoading={isPending}
-								disabled={canEdit || isLoadingFile}
+								disabled={canEdit || isLoadingFile || isReadError}
 								type="submit"
 							>
 								Update

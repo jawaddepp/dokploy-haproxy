@@ -41,6 +41,7 @@ type Watcher struct {
 	lastInternalNets       map[string]bool
 	hasInternalNets        bool
 	lastProxyNets          map[string]bool
+	selfIDs                []string
 	lastDockerDyn          *config.DynamicConfig
 	hasDockerSnapshot      bool
 	lastSwarmDyn           *config.DynamicConfig
@@ -113,6 +114,7 @@ func NewWatcher(opts Options) *Watcher {
 		enableDocker:           opts.EnableDocker,
 		enableSwarm:            opts.EnableSwarm,
 		defaultRule:            opts.DefaultRule,
+		selfIDs:                selfContainerIDCandidates(),
 		client: &http.Client{
 			Timeout: 10 * time.Second,
 			Transport: &http.Transport{
@@ -168,8 +170,11 @@ type dockerPort struct {
 type swarmService struct {
 	ID   string `json:"ID"`
 	Spec struct {
-		Name         string            `json:"Name"`
-		Labels       map[string]string `json:"Labels"`
+		Name     string            `json:"Name"`
+		Labels   map[string]string `json:"Labels"`
+		Networks []struct {
+			Target string `json:"Target"`
+		} `json:"Networks"`
 		TaskTemplate struct {
 			Networks []struct {
 				Target string `json:"Target"`
@@ -277,16 +282,30 @@ func (w *Watcher) streamEvents(ctx context.Context, endpoint string, onChange fu
 			}
 		}
 		// Skip network connect/disconnect/create/destroy events on unrelated networks (e.g. ephemeral build networks)
-		// while still reacting to any network attached to the proxy or configured as docker/swarm default network.
+		// while still reacting to any network attached to the proxy, configured default networks,
+		// or any connect/disconnect involving the proxy container itself.
 		if evt.Type == "network" {
 			netName := strings.TrimSpace(evt.Actor.Attributes["name"])
-			if netName != "" && !w.isRelevantNetworkEvent(netName) {
+			containerID := strings.TrimSpace(evt.Actor.Attributes["container"])
+			if !w.isSelfContainerID(containerID) && netName != "" && !w.isRelevantNetworkEvent(netName) {
 				continue
 			}
 		}
 		onChange()
 	}
 	return true, scanner.Err()
+}
+
+func (w *Watcher) isSelfContainerID(id string) bool {
+	if id == "" {
+		return false
+	}
+	for _, cand := range w.selfIDs {
+		if len(cand) >= 12 && (id == cand || strings.HasPrefix(id, cand) || strings.HasPrefix(cand, id)) {
+			return true
+		}
+	}
+	return false
 }
 
 func (w *Watcher) isRelevantNetworkEvent(name string) bool {
@@ -321,6 +340,7 @@ func (w *Watcher) Discover(ctx context.Context) (*config.DynamicConfig, []string
 	}
 
 	var proxyNets map[string]bool
+	proxySelfFound := false
 	if w.enableDocker {
 		if netErr != nil {
 			// Retain complete last-known-good Docker snapshot on network inventory failure instead of
@@ -346,7 +366,7 @@ func (w *Watcher) Discover(ctx context.Context) (*config.DynamicConfig, []string
 			w.mu.Unlock()
 		} else {
 			dockerDoc := config.NewDynamicConfig()
-			proxyNets = detectProxyNetworks(containers, w.dockerNetwork)
+			proxyNets, proxySelfFound = detectProxyNetworksWithMatch(containers, w.dockerNetwork)
 			sort.Slice(containers, func(i, j int) bool { return containers[i].ID < containers[j].ID })
 			for _, c := range containers {
 				if strings.ToLower(c.State) != "running" {
@@ -359,7 +379,7 @@ func (w *Watcher) Discover(ctx context.Context) (*config.DynamicConfig, []string
 				if !isEnabled(c.Labels, w.dockerExposedByDefault) {
 					continue
 				}
-				targetNet, explicitNet := w.resolveNetworkName(c.Labels, "traefik.docker.network", w.dockerNetwork)
+				targetNet, explicitNet := w.resolveNetworkName(c.Labels, w.dockerNetwork, "traefik.docker.network")
 				ip := pickContainerIP(c, targetNet, explicitNet, netInv.internalByName, proxyNets)
 				if ip == "" {
 					continue
@@ -394,7 +414,7 @@ discoverSwarm:
 		// so secondary shared overlay networks work and non-routable system networks are excluded.
 		if len(proxyNets) == 0 {
 			if containers, cErr := w.listContainers(ctx); cErr == nil {
-				proxyNets = detectProxyNetworks(containers, w.swarmNetwork)
+				proxyNets, proxySelfFound = detectProxyNetworksWithMatch(containers, w.swarmNetwork)
 				if len(proxyNets) > 0 {
 					w.mu.Lock()
 					w.lastProxyNets = proxyNets
@@ -408,8 +428,13 @@ discoverSwarm:
 				w.mu.Unlock()
 			}
 		}
-		if len(proxyNets) == 0 && w.swarmNetwork != "" {
-			proxyNets = map[string]bool{w.swarmNetwork: true}
+		if (!proxySelfFound || len(proxyNets) == 0) && w.swarmNetwork != "" && !isSystemNonRoutableNetwork(w.swarmNetwork) {
+			cloned := make(map[string]bool, len(proxyNets)+1)
+			for k, v := range proxyNets {
+				cloned[k] = v
+			}
+			cloned[w.swarmNetwork] = true
+			proxyNets = cloned
 		}
 		services, err := w.listSwarmServices(ctx)
 		if err != nil {
@@ -433,7 +458,7 @@ discoverSwarm:
 				if host == "" {
 					continue
 				}
-				targetNet, explicitNet := w.resolveNetworkName(svc.Spec.Labels, "traefik.swarm.network", w.swarmNetwork)
+				targetNet, explicitNet := w.resolveNetworkName(svc.Spec.Labels, w.swarmNetwork, "traefik.swarm.network", "traefik.docker.network")
 				if !swarmServiceHasAllowedNetwork(svc, targetNet, explicitNet, netInv, proxyNets) {
 					continue
 				}
@@ -580,6 +605,9 @@ func swarmServiceHasAllowedNetwork(svc swarmService, preferredNet string, explic
 	for _, na := range svc.Spec.TaskTemplate.Networks {
 		addRef(na.Target)
 	}
+	for _, na := range svc.Spec.Networks {
+		addRef(na.Target)
+	}
 	if len(attached) == 0 || len(proxyNets) == 0 {
 		// Fail closed if Swarm returned no network attachments or proxy networks are unknown.
 		return false
@@ -611,6 +639,11 @@ func swarmServiceHasAllowedNetwork(svc swarmService, preferredNet string, explic
 // route to containers on isolated networks that HAProxy cannot (and must not) reach.
 // Fails closed to defaultNetwork when self-identity cannot be resolved.
 func detectProxyNetworks(containers []dockerContainer, defaultNetwork string) map[string]bool {
+	nets, _ := detectProxyNetworksWithMatch(containers, defaultNetwork)
+	return nets
+}
+
+func detectProxyNetworksWithMatch(containers []dockerContainer, defaultNetwork string) (map[string]bool, bool) {
 	extractRoutable := func(c dockerContainer) map[string]bool {
 		nets := make(map[string]bool, len(c.NetworkSettings.Networks))
 		for name := range c.NetworkSettings.Networks {
@@ -629,7 +662,7 @@ func detectProxyNetworks(containers []dockerContainer, defaultNetwork string) ma
 		for _, c := range containers {
 			if c.ID == id {
 				if nets := extractRoutable(c); len(nets) > 0 {
-					return nets
+					return nets, true
 				}
 			}
 		}
@@ -642,15 +675,15 @@ func detectProxyNetworks(containers []dockerContainer, defaultNetwork string) ma
 		for _, c := range containers {
 			if strings.HasPrefix(c.ID, id) {
 				if nets := extractRoutable(c); len(nets) > 0 {
-					return nets
+					return nets, true
 				}
 			}
 		}
 	}
 	if defaultNetwork != "" && !isSystemNonRoutableNetwork(defaultNetwork) {
-		return map[string]bool{defaultNetwork: true}
+		return map[string]bool{defaultNetwork: true}, false
 	}
-	return nil
+	return nil, false
 }
 
 func selfContainerIDCandidates() []string {
@@ -677,12 +710,14 @@ func selfContainerIDCandidates() []string {
 	return out
 }
 
-func (w *Watcher) resolveNetworkName(labels map[string]string, labelKey, fallbackNet string) (string, bool) {
+func (w *Watcher) resolveNetworkName(labels map[string]string, fallbackNet string, labelKeys ...string) (string, bool) {
 	if v := strings.TrimSpace(labels["haproxy.network"]); v != "" {
 		return v, true
 	}
-	if v := strings.TrimSpace(labels[labelKey]); v != "" {
-		return v, true
+	for _, labelKey := range labelKeys {
+		if v := strings.TrimSpace(labels[labelKey]); v != "" {
+			return v, true
+		}
 	}
 	if fallbackNet != "" {
 		return fallbackNet, false
@@ -1025,8 +1060,15 @@ func ParseLabels(resourceName, targetHost string, defaultPort int, labels map[st
 		}
 	}
 
-	// Ensure default service exists if routers omit explicit service or reference container service
+	// Ensure default service exists if routers omit explicit service or reference container service.
+	// For scaled Docker Compose replicas (`com.docker.compose.project` + `com.docker.compose.service`),
+	// share a stable service name so all replicas merge into one HAProxy load-balanced backend.
 	defaultSvcName := resourceName
+	if proj, svc := strings.TrimSpace(labels["com.docker.compose.project"]), strings.TrimSpace(labels["com.docker.compose.service"]); proj != "" && svc != "" {
+		if candidate := sanitizeLabelServiceName(proj + "-" + svc); candidate != "" {
+			defaultSvcName = candidate
+		}
+	}
 	if len(doc.HTTP.Services) == 0 && len(doc.HTTP.Routers) > 0 {
 		doc.HTTP.Services[defaultSvcName] = &config.HTTPService{
 			Provider:     provider,
@@ -1095,16 +1137,22 @@ func ParseLabels(resourceName, targetHost string, defaultPort int, labels map[st
 	// Ensure default TCP service exists if TCP routers omit explicit service (parity with HTTP routers).
 	if len(doc.TCP.Services) == 0 && len(doc.TCP.Routers) > 0 {
 		doc.TCP.Services[defaultSvcName] = &config.TCPService{
-			Provider: provider,
-			LoadBalancer: &config.TCPLoadBalancer{
-				Servers: []config.TCPServer{{
-					Address: net.JoinHostPort(targetHost, strconv.Itoa(defaultPort)),
-				}},
-			},
+			Provider:     provider,
+			LoadBalancer: &config.TCPLoadBalancer{},
 		}
 	}
 	for tcpSvcName, badPort := range tcpSvcInvalidPorts {
 		log.Printf("[docker] ignoring invalid tcp loadbalancer.server.port %q on %s/%s", badPort, resourceName, tcpSvcName)
+	}
+	for tcpSvcName, tcpSvc := range doc.TCP.Services {
+		if tcpSvc.LoadBalancer == nil {
+			tcpSvc.LoadBalancer = &config.TCPLoadBalancer{}
+		}
+		if len(tcpSvc.LoadBalancer.Servers) == 0 && tcpSvcInvalidPorts[tcpSvcName] == "" {
+			tcpSvc.LoadBalancer.Servers = []config.TCPServer{{
+				Address: net.JoinHostPort(targetHost, strconv.Itoa(defaultPort)),
+			}}
+		}
 	}
 	// Link TCP routers without explicit service name to the container's single/default TCP service.
 	var singleTCPSvc string
@@ -1202,7 +1250,8 @@ func applyMiddlewareLabel(doc *config.DynamicConfig, name string, restParts []st
 		doc.HTTP.Middlewares[name] = mw
 	}
 	mwType := strings.ToLower(restParts[0])
-	field := strings.ToLower(restParts[1])
+	rawField := strings.ToLower(restParts[1])
+	field, fieldIdx, hasIdx := parseIndexedField(rawField)
 	extra := ""
 	if len(restParts) >= 3 {
 		extra = strings.Join(restParts[2:], ".")
@@ -1214,14 +1263,22 @@ func applyMiddlewareLabel(doc *config.DynamicConfig, name string, restParts []st
 			mw.StripPrefix = &config.StripPrefixMW{}
 		}
 		if field == "prefixes" {
-			mw.StripPrefix.Prefixes = splitCSV(val)
+			if hasIdx {
+				setIndexedSlice(&mw.StripPrefix.Prefixes, fieldIdx, val)
+			} else {
+				mw.StripPrefix.Prefixes = splitCSV(val)
+			}
 		}
 	case "stripprefixregex":
 		if mw.StripPrefixRegex == nil {
 			mw.StripPrefixRegex = &config.StripPrefixRegexMW{}
 		}
 		if field == "regex" {
-			mw.StripPrefixRegex.Regex = splitCSV(val)
+			if hasIdx {
+				setIndexedSlice(&mw.StripPrefixRegex.Regex, fieldIdx, val)
+			} else {
+				mw.StripPrefixRegex.Regex = splitRegexList(val)
+			}
 		}
 	case "addprefix":
 		if mw.AddPrefix == nil {
@@ -1277,7 +1334,11 @@ func applyMiddlewareLabel(doc *config.DynamicConfig, name string, restParts []st
 		}
 		switch field {
 		case "users":
-			mw.BasicAuth.Users = splitCSV(val)
+			if hasIdx {
+				setIndexedSlice(&mw.BasicAuth.Users, fieldIdx, val)
+			} else {
+				mw.BasicAuth.Users = splitUsersList(val)
+			}
 		case "usersfile":
 			// Untrusted container/swarm labels must never point basicAuth at arbitrary host files.
 			if provider != "docker" && provider != "swarm" {
@@ -1367,9 +1428,17 @@ func applyMiddlewareLabel(doc *config.DynamicConfig, name string, restParts []st
 		case "accesscontrolallowmethods":
 			mw.Headers.AccessControlAllowMethods = splitCSV(val)
 		case "accesscontrolalloworiginlist":
-			mw.Headers.AccessControlAllowOriginList = splitCSV(val)
+			if hasIdx {
+				setIndexedSlice(&mw.Headers.AccessControlAllowOriginList, fieldIdx, val)
+			} else {
+				mw.Headers.AccessControlAllowOriginList = splitCSV(val)
+			}
 		case "accesscontrolalloworiginlistregex":
-			mw.Headers.AccessControlAllowOriginListRegex = splitCSV(val)
+			if hasIdx {
+				setIndexedSlice(&mw.Headers.AccessControlAllowOriginListRegex, fieldIdx, val)
+			} else {
+				mw.Headers.AccessControlAllowOriginListRegex = splitRegexList(val)
+			}
 		case "accesscontrolexposeheaders":
 			mw.Headers.AccessControlExposeHeaders = splitCSV(val)
 		case "accesscontrolmaxage":
@@ -1482,4 +1551,121 @@ func splitCSV(s string) []string {
 		}
 	}
 	return out
+}
+
+// splitUsersList splits htpasswd user entries separated by commas or newlines.
+func splitUsersList(s string) []string {
+	s = strings.ReplaceAll(s, "\r\n", "\n")
+	var out []string
+	for _, line := range strings.Split(s, "\n") {
+		for _, item := range strings.Split(line, ",") {
+			if trimmed := strings.TrimSpace(item); trimmed != "" {
+				out = append(out, trimmed)
+			}
+		}
+	}
+	return out
+}
+
+// splitRegexList splits comma-separated regexes while preserving commas inside
+// quantifiers `{m,n}`, character classes `[...]`, and parenthesized groups `(...)`.
+func splitRegexList(s string) []string {
+	var out []string
+	var cur strings.Builder
+	braceDepth := 0
+	parenDepth := 0
+	inBracket := false
+	escaped := false
+	flush := func() {
+		if trimmed := strings.TrimSpace(cur.String()); trimmed != "" {
+			out = append(out, trimmed)
+		}
+		cur.Reset()
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if escaped {
+			cur.WriteByte(c)
+			escaped = false
+			continue
+		}
+		if c == '\\' {
+			cur.WriteByte(c)
+			escaped = true
+			continue
+		}
+		if inBracket {
+			cur.WriteByte(c)
+			if c == ']' {
+				inBracket = false
+			}
+			continue
+		}
+		switch c {
+		case '[':
+			inBracket = true
+			cur.WriteByte(c)
+		case '{':
+			braceDepth++
+			cur.WriteByte(c)
+		case '}':
+			if braceDepth > 0 {
+				braceDepth--
+			}
+			cur.WriteByte(c)
+		case '(':
+			parenDepth++
+			cur.WriteByte(c)
+		case ')':
+			if parenDepth > 0 {
+				parenDepth--
+			}
+			cur.WriteByte(c)
+		case ',':
+			if braceDepth == 0 && parenDepth == 0 {
+				flush()
+			} else {
+				cur.WriteByte(c)
+			}
+		default:
+			cur.WriteByte(c)
+		}
+	}
+	flush()
+	return out
+}
+
+func parseIndexedField(raw string) (base string, idx int, ok bool) {
+	open := strings.IndexByte(raw, '[')
+	if open <= 0 || !strings.HasSuffix(raw, "]") {
+		return raw, 0, false
+	}
+	n, err := strconv.Atoi(raw[open+1 : len(raw)-1])
+	if err != nil || n < 0 || n > 64 {
+		return raw, 0, false
+	}
+	return raw[:open], n, true
+}
+
+func setIndexedSlice(dst *[]string, idx int, val string) {
+	if idx < 0 || idx > 64 {
+		return
+	}
+	for len(*dst) <= idx {
+		*dst = append(*dst, "")
+	}
+	(*dst)[idx] = val
+}
+
+func sanitizeLabelServiceName(raw string) string {
+	var sb strings.Builder
+	for i := 0; i < len(raw); i++ {
+		c := raw[i]
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-' {
+			sb.WriteByte(c)
+		} else {
+			sb.WriteByte('-')
+		}
+	}
+	return strings.Trim(sb.String(), "-")
 }

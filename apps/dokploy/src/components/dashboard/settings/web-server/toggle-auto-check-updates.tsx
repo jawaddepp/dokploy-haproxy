@@ -3,13 +3,21 @@ import { Label } from "~/components/ui/label";
 import { Switch } from "~/components/ui/switch";
 
 export const ToggleAutoCheckUpdates = ({ disabled }: { disabled: boolean }) => {
-	const [enabled, setEnabled] = useState<boolean>(
-		localStorage.getItem("enableAutoCheckUpdates") === "true",
-	);
+	const [enabled, setEnabled] = useState<boolean>(() => {
+		if (typeof window === "undefined") return false;
+		try {
+			return window.localStorage.getItem("enableAutoCheckUpdates") === "true";
+		} catch {
+			return false;
+		}
+	});
 
 	const handleToggle = (checked: boolean) => {
 		setEnabled(checked);
-		localStorage.setItem("enableAutoCheckUpdates", String(checked));
+		if (typeof window === "undefined") return;
+		try {
+			window.localStorage.setItem("enableAutoCheckUpdates", String(checked));
+		} catch {}
 	};
 
 	return (

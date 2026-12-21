@@ -21,6 +21,7 @@ export const setupDrawerLogsWebSocketServer = (
 	const wssTerm = new WebSocketServer({
 		noServer: true,
 		path: "/drawer-logs",
+		maxPayload: 2 * 1024 * 1024,
 	});
 
 	// Set up tRPC WebSocket handler with fail-closed authenticated context.

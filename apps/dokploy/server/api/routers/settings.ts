@@ -180,6 +180,36 @@ const resolveTraefikFilePath = (
 	return resolved;
 };
 
+const isSensitiveProxyKeyFile = (resolvedPath: string): boolean => {
+	const normalized = resolvedPath.replace(/\\/g, "/").toLowerCase();
+	const base = path.posix.basename(normalized);
+	if (base === "acme.json" || base.endsWith(".key") || base.endsWith(".pem")) {
+		return true;
+	}
+	return normalized.includes("/certificates/");
+};
+
+const resolveSafeOpenApiHost = (rawHost: string | undefined): string => {
+	if (!rawHost) return "localhost:3000";
+	const trimmed = rawHost.trim();
+	if (!trimmed || /[\s\x00-\x1f\x7f]/.test(trimmed)) return "localhost:3000";
+	try {
+		const parsed = new URL(`http://${trimmed}`);
+		if (
+			parsed.pathname !== "/" ||
+			parsed.search !== "" ||
+			parsed.hash !== "" ||
+			parsed.username !== "" ||
+			parsed.password !== ""
+		) {
+			return "localhost:3000";
+		}
+		return parsed.host;
+	} catch {
+		return "localhost:3000";
+	}
+};
+
 const traefikUpdateLocks = new Map<string, symbol>();
 const traefikUpdateErrors = new Map<string, string>();
 
@@ -209,12 +239,12 @@ export const settingsRouter = createTRPCRouter({
 		if (IS_CLOUD) {
 			return true;
 		}
-		await reloadDockerResource("dokploy");
 		await audit(ctx, {
 			action: "reload",
 			resourceType: "settings",
 			resourceName: "dokploy",
 		});
+		await reloadDockerResource("dokploy");
 		return true;
 	}),
 	cleanAllDeploymentQueue: adminProcedure.mutation(async ({ ctx }) => {
@@ -310,21 +340,26 @@ export const settingsRouter = createTRPCRouter({
 			}
 
 			// Synchronize `api.insecure` in traefik.yml so HAProxy actually opens/closes fe_dashboard on :8080
-			// when port 8080 is toggled. Snapshot previous config so we can roll back if recreate fails.
+			// when port 8080 is toggled. Capture previous `api.insecure` value so rollback preserves any concurrent edits.
 			const { MAIN_TRAEFIK_PATH } = paths(!!input.serverId);
 			const mainConfigPath = path.join(MAIN_TRAEFIK_PATH, "traefik.yml");
-			let prevRawMain: string | null = null;
+			let prevApiInsecure: unknown;
+			let hadPrevApiKey = false;
 			let wroteMainConfig = false;
 			try {
-				prevRawMain = input.serverId
+				const prevRawMain = input.serverId
 					? await readConfigInPath(mainConfigPath, input.serverId)
 					: readMainConfig();
 				if (prevRawMain) {
 					const parsed = (parse(prevRawMain) ?? {}) as Record<string, any>;
-					parsed.api = {
-						...(typeof parsed.api === "object" && parsed.api !== null
+					const prevApi =
+						typeof parsed.api === "object" && parsed.api !== null
 							? parsed.api
-							: {}),
+							: undefined;
+					hadPrevApiKey = Boolean(prevApi && "insecure" in prevApi);
+					prevApiInsecure = prevApi?.insecure;
+					parsed.api = {
+						...(prevApi ?? {}),
 						insecure: input.enableDashboard,
 					};
 					const updatedYaml = stringify(parsed);
@@ -356,16 +391,33 @@ export const settingsRouter = createTRPCRouter({
 				serverId: input.serverId,
 			}).catch(async (err) => {
 				console.error("toggleDashboard background writeTraefikSetup:", err);
-				if (wroteMainConfig && prevRawMain !== null) {
+				if (wroteMainConfig) {
 					try {
-						if (input.serverId) {
-							await writeTraefikConfigInPath(
-								mainConfigPath,
-								prevRawMain,
-								input.serverId,
-							);
-						} else {
-							writeMainConfig(prevRawMain);
+						const latestRaw = input.serverId
+							? await readConfigInPath(mainConfigPath, input.serverId)
+							: readMainConfig();
+						if (latestRaw) {
+							const latestParsed = (parse(latestRaw) ?? {}) as Record<string, any>;
+							const apiObj =
+								typeof latestParsed.api === "object" && latestParsed.api !== null
+									? { ...latestParsed.api }
+									: {};
+							if (hadPrevApiKey) {
+								apiObj.insecure = prevApiInsecure;
+							} else {
+								delete apiObj.insecure;
+							}
+							latestParsed.api = apiObj;
+							const restoredYaml = stringify(latestParsed);
+							if (input.serverId) {
+								await writeTraefikConfigInPath(
+									mainConfigPath,
+									restoredYaml,
+									input.serverId,
+								);
+							} else {
+								writeMainConfig(restoredYaml);
+							}
 						}
 					} catch (rollbackErr) {
 						console.error(
@@ -810,6 +862,8 @@ export const settingsRouter = createTRPCRouter({
 			void spawnAsync("docker", [
 				"service",
 				"update",
+				"--detach",
+				"--with-registry-auth",
 				"--force",
 				"--image",
 				`${imageRepo}:${data.latestVersion}`,
@@ -865,6 +919,16 @@ export const settingsRouter = createTRPCRouter({
 				}
 			}
 			const safePath = resolveTraefikFilePath(input.path, input?.serverId);
+			if (
+				isSensitiveProxyKeyFile(safePath) &&
+				ctx.user.role !== "owner" &&
+				ctx.user.role !== "admin"
+			) {
+				throw new TRPCError({
+					code: "FORBIDDEN",
+					message: "Only owners and admins can modify TLS private key or ACME state files",
+				});
+			}
 			await writeTraefikConfigInPath(
 				safePath,
 				input.traefikConfig,
@@ -893,6 +957,16 @@ export const settingsRouter = createTRPCRouter({
 			}
 
 			const safePath = resolveTraefikFilePath(input.path, input.serverId);
+			if (
+				isSensitiveProxyKeyFile(safePath) &&
+				ctx.user.role !== "owner" &&
+				ctx.user.role !== "admin"
+			) {
+				throw new TRPCError({
+					code: "FORBIDDEN",
+					message: "Only owners and admins can read TLS private key or ACME state files",
+				});
+			}
 			return readConfigInPath(safePath, input.serverId);
 		}),
 	getIp: protectedProcedure.query(async () => {
@@ -931,7 +1005,7 @@ export const settingsRouter = createTRPCRouter({
 				?.trim()
 				.toLowerCase();
 			const protocol = firstProto === "https" ? "https" : "http";
-			const host = ctx.req.headers.host || "localhost:3000";
+			const host = resolveSafeOpenApiHost(ctx.req.headers.host);
 			const url = `${protocol}://${host}/api`;
 			const { generateOpenApiDocument } = await import("@dokploy/trpc-openapi");
 			const openApiDocument = generateOpenApiDocument(appRouter, {
@@ -1359,6 +1433,30 @@ export const settingsRouter = createTRPCRouter({
 				const ownedPublishedPorts = new Set(
 					currentPorts.map((p) => p.publishedPort),
 				);
+
+				const seenPublished = new Set<string>();
+				for (const port of input.additionalPorts) {
+					const proto = port.protocol ?? "tcp";
+					if (
+						(port.publishedPort === 80 && proto === "tcp") ||
+						(port.publishedPort === 443 && (proto === "tcp" || proto === "udp")) ||
+						(port.targetPort === 80 && proto === "tcp") ||
+						(port.targetPort === 443 && (proto === "tcp" || proto === "udp"))
+					) {
+						throw new TRPCError({
+							code: "BAD_REQUEST",
+							message: `Port ${port.publishedPort}/${proto} is reserved for standard HTTP/HTTPS traffic`,
+						});
+					}
+					const key = `${port.publishedPort}/${proto}`;
+					if (seenPublished.has(key)) {
+						throw new TRPCError({
+							code: "BAD_REQUEST",
+							message: `Duplicate published port mapping ${key}`,
+						});
+					}
+					seenPublished.add(key);
+				}
 
 				for (const port of input.additionalPorts) {
 					if (ownedPublishedPorts.has(port.publishedPort)) {

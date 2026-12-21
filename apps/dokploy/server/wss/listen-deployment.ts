@@ -72,12 +72,12 @@ const resolveExpectedServerId = (
 			b.libsql ||
 			b.compose
 		) {
+			// Matches createDeploymentBackup: libsql backups always write logs locally (null).
 			return (
 				b.postgres?.serverId ??
 				b.mysql?.serverId ??
 				b.mariadb?.serverId ??
 				b.mongo?.serverId ??
-				b.libsql?.serverId ??
 				b.compose?.serverId ??
 				null
 			);
@@ -104,17 +104,9 @@ const resolveExpectedServerId = (
 			vb.redis ||
 			vb.libsql
 		) {
-			return (
-				vb.application?.serverId ??
-				vb.compose?.serverId ??
-				vb.postgres?.serverId ??
-				vb.mysql?.serverId ??
-				vb.mariadb?.serverId ??
-				vb.mongo?.serverId ??
-				vb.redis?.serverId ??
-				vb.libsql?.serverId ??
-				null
-			);
+			// Matches createDeploymentVolumeBackup: only application/compose volume backups write logs remotely;
+			// database volume backups write their log files on the local Dokploy server (null).
+			return vb.application?.serverId ?? vb.compose?.serverId ?? null;
 		}
 	}
 	// Server-setup deployments write their log file on the local Dokploy host.
@@ -130,6 +122,7 @@ export const setupDeploymentLogsWebSocketServer = (
 	const wssTerm = new WebSocketServer({
 		noServer: true,
 		path: "/listen-deployment",
+		maxPayload: 64 * 1024,
 	});
 
 	server.on("upgrade", (req, socket, head) => {

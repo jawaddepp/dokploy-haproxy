@@ -112,6 +112,8 @@ func (s *Server) handleReady(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusServiceUnavailable)
 		if reason == "" {
 			reason = "not ready"
+		} else {
+			reason = redactErrorText(reason)
 		}
 		_, _ = io.WriteString(w, reason+"\n")
 		return
@@ -120,10 +122,19 @@ func (s *Server) handleReady(w http.ResponseWriter, _ *http.Request) {
 	_, _ = io.WriteString(w, "READY\n")
 }
 
+type versionProvider interface {
+	HAProxyVersion() string
+}
+
 func (s *Server) handleVersion(w http.ResponseWriter, _ *http.Request) {
-	st := s.provider.HAProxyStatus()
+	ver := ""
+	if vp, ok := s.provider.(versionProvider); ok {
+		ver = vp.HAProxyVersion()
+	} else {
+		ver = s.provider.HAProxyStatus().Version
+	}
 	writeJSON(w, map[string]any{
-		"Version":  st.Version,
+		"Version":  ver,
 		"Codename": "dokploy-haproxy",
 		"Engine":   "haproxy",
 	})
@@ -313,6 +324,21 @@ func redactMiddlewares(src map[string]*config.HTTPMiddleware) map[string]*config
 			fa.Address = redactURLSecrets(fa.Address)
 			cp.ForwardAuth = &fa
 		}
+		if mw.RedirectRegex != nil {
+			rr := *mw.RedirectRegex
+			rr.Replacement = redactURLSecrets(rr.Replacement)
+			cp.RedirectRegex = &rr
+		}
+		if mw.ReplacePath != nil {
+			rp := *mw.ReplacePath
+			rp.Path = redactURLSecrets(rp.Path)
+			cp.ReplacePath = &rp
+		}
+		if mw.ReplacePathRegex != nil {
+			rpr := *mw.ReplacePathRegex
+			rpr.Replacement = redactURLSecrets(rpr.Replacement)
+			cp.ReplacePathRegex = &rpr
+		}
 		if mw.Headers != nil && (len(mw.Headers.CustomRequestHeaders) > 0 || len(mw.Headers.CustomResponseHeaders) > 0) {
 			hdrs := *mw.Headers
 			if len(mw.Headers.CustomRequestHeaders) > 0 {
@@ -497,12 +523,12 @@ func redactMatcherArgs(args string) string {
 		spans = append(spans, argSpan{raw: tok, quote: '`', val: tok})
 		i = j
 	}
-	if len(spans) == 2 && isSensitiveHeaderName(spans[0].val) {
+	if len(spans) == 2 && isSensitiveMatcherKey(spans[0].val, spans[0].quote) {
 		q := string(spans[1].quote)
 		return spans[0].raw + ", " + q + "[redacted]" + q
 	}
 	if len(spans) == 1 {
-		if eq := strings.IndexByte(spans[0].val, '='); eq > 0 && isSensitiveHeaderName(spans[0].val[:eq]) {
+		if eq := strings.IndexByte(spans[0].val, '='); eq > 0 && isSensitiveMatcherKey(spans[0].val[:eq], spans[0].quote) {
 			q := string(spans[0].quote)
 			return q + spans[0].val[:eq] + "=[redacted]" + q
 		}
@@ -511,6 +537,37 @@ func redactMatcherArgs(args string) string {
 		return "`[redacted]`"
 	}
 	return args
+}
+
+func unescapeQuotedMatcherString(s string) string {
+	var sb strings.Builder
+	sb.Grow(len(s))
+	for i := 0; i < len(s); i++ {
+		if s[i] == '\\' && i+1 < len(s) {
+			i++
+		}
+		sb.WriteByte(s[i])
+	}
+	return sb.String()
+}
+
+func isSensitiveMatcherKey(raw string, quote byte) bool {
+	if isSensitiveHeaderName(raw) {
+		return true
+	}
+	candidate := raw
+	if quote != '`' && strings.ContainsRune(candidate, '\\') {
+		candidate = unescapeQuotedMatcherString(candidate)
+		if isSensitiveHeaderName(candidate) {
+			return true
+		}
+	}
+	if dec, err := url.QueryUnescape(candidate); err == nil && dec != candidate {
+		if isSensitiveHeaderName(dec) {
+			return true
+		}
+	}
+	return false
 }
 
 func redactRawQueryString(rawQuery string) (string, bool) {
@@ -552,56 +609,83 @@ func redactRawQueryString(rawQuery string) (string, bool) {
 	return sb.String(), changed
 }
 
+func indexUnescapedHash(s string) int {
+	for i := 0; i < len(s); i++ {
+		if s[i] == '\\' && i+1 < len(s) {
+			i++
+			continue
+		}
+		if s[i] == '#' {
+			return i
+		}
+	}
+	return -1
+}
+
 func redactURLSecrets(rawURL string) string {
 	if rawURL == "" {
 		return rawURL
 	}
-	u, err := url.Parse(rawURL)
-	if err != nil {
-		// Fail closed on unparseable URLs: scrub inline credentials and sensitive query params manually.
-		scrubbed := rawURL
-		if schemeIdx := strings.Index(scrubbed, "://"); schemeIdx >= 0 {
-			afterScheme := scrubbed[schemeIdx+3:]
-			slashIdx := strings.IndexAny(afterScheme, "/?#")
-			authority := afterScheme
-			rest := ""
-			if slashIdx >= 0 {
-				authority = afterScheme[:slashIdx]
-				rest = afterScheme[slashIdx:]
-			}
-			if atIdx := strings.LastIndexByte(authority, '@'); atIdx >= 0 {
-				scrubbed = scrubbed[:schemeIdx+3] + "redacted:redacted@" + authority[atIdx+1:] + rest
-			}
-		}
-		if qIdx := strings.IndexByte(scrubbed, '?'); qIdx >= 0 {
-			fragIdx := strings.IndexByte(scrubbed[qIdx+1:], '#')
-			queryPart := scrubbed[qIdx+1:]
-			fragPart := ""
-			if fragIdx >= 0 {
-				queryPart = scrubbed[qIdx+1 : qIdx+1+fragIdx]
-				fragPart = scrubbed[qIdx+1+fragIdx:]
-			}
-			if rq, changed := redactRawQueryString(queryPart); changed {
-				scrubbed = scrubbed[:qIdx+1] + rq + fragPart
-			}
-		}
-		return scrubbed
+	// Preserve surrounding single/double quotes (e.g. HAProxy-escaped config tokens).
+	quotePrefix, quoteSuffix := "", ""
+	inner := rawURL
+	if len(inner) >= 2 && ((inner[0] == '"' && inner[len(inner)-1] == '"') || (inner[0] == '\'' && inner[len(inner)-1] == '\'')) {
+		quotePrefix = inner[:1]
+		quoteSuffix = inner[len(inner)-1:]
+		inner = inner[1 : len(inner)-1]
 	}
-	changed := false
-	if u.User != nil {
-		u.User = url.UserPassword("redacted", "redacted")
-		changed = true
-	}
-	if u.RawQuery != "" {
-		if rq, qChanged := redactRawQueryString(u.RawQuery); qChanged {
-			u.RawQuery = rq
-			changed = true
+	// HAProxy escapes `#` as `\#`; avoid letting url.Parse truncate query params at `\#`.
+	hasEscapedHash := strings.Contains(inner, `\#`)
+	if !hasEscapedHash {
+		if u, err := url.Parse(inner); err == nil {
+			changed := false
+			if u.User != nil {
+				u.User = url.UserPassword("redacted", "redacted")
+				changed = true
+			}
+			if u.RawQuery != "" {
+				if rq, qChanged := redactRawQueryString(u.RawQuery); qChanged {
+					u.RawQuery = rq
+					changed = true
+				}
+			}
+			if !changed {
+				return rawURL
+			}
+			return quotePrefix + u.String() + quoteSuffix
 		}
 	}
-	if !changed {
-		return rawURL
+	// Fail closed on unparseable URLs or HAProxy-escaped `\#` tokens: scrub inline credentials and sensitive query params manually.
+	scrubbed := inner
+	if schemeIdx := strings.Index(scrubbed, "://"); schemeIdx >= 0 {
+		afterScheme := scrubbed[schemeIdx+3:]
+		slashIdx := strings.IndexAny(afterScheme, "/?")
+		if hashIdx := indexUnescapedHash(afterScheme); hashIdx >= 0 && (slashIdx < 0 || hashIdx < slashIdx) {
+			slashIdx = hashIdx
+		}
+		authority := afterScheme
+		rest := ""
+		if slashIdx >= 0 {
+			authority = afterScheme[:slashIdx]
+			rest = afterScheme[slashIdx:]
+		}
+		if atIdx := strings.LastIndexByte(authority, '@'); atIdx >= 0 {
+			scrubbed = scrubbed[:schemeIdx+3] + "redacted:redacted@" + authority[atIdx+1:] + rest
+		}
 	}
-	return u.String()
+	if qIdx := strings.IndexByte(scrubbed, '?'); qIdx >= 0 {
+		fragIdx := indexUnescapedHash(scrubbed[qIdx+1:])
+		queryPart := scrubbed[qIdx+1:]
+		fragPart := ""
+		if fragIdx >= 0 {
+			queryPart = scrubbed[qIdx+1 : qIdx+1+fragIdx]
+			fragPart = scrubbed[qIdx+1+fragIdx:]
+		}
+		if rq, changed := redactRawQueryString(queryPart); changed {
+			scrubbed = scrubbed[:qIdx+1] + rq + fragPart
+		}
+	}
+	return quotePrefix + scrubbed + quoteSuffix
 }
 
 func redactServices(src map[string]*config.HTTPService) map[string]*config.HTTPService {
@@ -653,8 +737,44 @@ func isSensitiveHeaderName(k string) bool {
 	return strings.Contains(lk, "token") || strings.Contains(lk, "secret") || strings.Contains(lk, "key") || strings.Contains(lk, "password") || strings.Contains(lk, "auth")
 }
 
+func redactErrorText(s string) string {
+	if s == "" {
+		return s
+	}
+	redacted := redactRuleSecrets(s)
+	// Scrub any inline URLs/credentials/sensitive query tokens embedded inside error or warning strings.
+	var out strings.Builder
+	out.Grow(len(redacted))
+	i := 0
+	for i < len(redacted) {
+		if redacted[i] == ' ' || redacted[i] == '\t' || redacted[i] == '\n' || redacted[i] == '\r' {
+			out.WriteByte(redacted[i])
+			i++
+			continue
+		}
+		start := i
+		for i < len(redacted) && redacted[i] != ' ' && redacted[i] != '\t' && redacted[i] != '\n' && redacted[i] != '\r' {
+			i++
+		}
+		tok := redacted[start:i]
+		if strings.Contains(tok, "://") || strings.Contains(tok, "?") {
+			tok = redactURLSecrets(tok)
+		}
+		out.WriteString(tok)
+	}
+	return out.String()
+}
+
 func (s *Server) handleHAProxyStatus(w http.ResponseWriter, _ *http.Request) {
 	st := s.provider.HAProxyStatus()
+	st.LastError = redactErrorText(st.LastError)
+	certs := s.provider.CertSummary()
+	certs.LastError = redactErrorText(certs.LastError)
+	rawWarns := s.provider.Warnings()
+	warns := make([]string, len(rawWarns))
+	for i, wMsg := range rawWarns {
+		warns[i] = redactErrorText(wMsg)
+	}
 	dyn := s.provider.CurrentDynamic()
 	routers, services, middlewares := 0, 0, 0
 	if dyn != nil && dyn.HTTP != nil {
@@ -668,9 +788,9 @@ func (s *Server) handleHAProxyStatus(w http.ResponseWriter, _ *http.Request) {
 		"routers":      routers,
 		"services":     services,
 		"middlewares":  middlewares,
-		"certificates": s.provider.CertSummary(),
+		"certificates": certs,
 		"tuning":       s.provider.CurrentTuning(),
-		"warnings":     s.provider.Warnings(),
+		"warnings":     warns,
 	})
 }
 
@@ -696,12 +816,24 @@ func redactGeneratedConfig(cfg string) string {
 		} else if strings.HasPrefix(lower, "acl __stealth_valid_cookie ") {
 			lines[i] = indent + "acl __stealth_valid_cookie req.cook(__dokploy_gate) -m str -- <REDACTED>"
 		} else if strings.HasPrefix(lower, "http-request ") || strings.HasPrefix(lower, "http-response ") {
-			fields := strings.Fields(trimmed)
-			if len(fields) >= 4 {
-				act := strings.ToLower(fields[1])
-				if (act == "set-header" || act == "add-header" || act == "replace-header" || act == "replace-value") && isSensitiveHeaderName(fields[2]) {
-					lines[i] = fmt.Sprintf("%s%s %s %s <REDACTED>", indent, fields[0], fields[1], fields[2])
+			tokens := splitHAProxyTokens(trimmed)
+			if len(tokens) >= 4 {
+				act := strings.ToLower(tokens[1])
+				if (act == "set-header" || act == "add-header" || act == "replace-header" || act == "replace-value") && isSensitiveHeaderName(tokens[2]) {
+					lines[i] = fmt.Sprintf("%s%s %s %s <REDACTED>", indent, tokens[0], tokens[1], tokens[2])
+				} else if act == "replace-header" && strings.EqualFold(tokens[2], "X-Dokploy-Redir") && len(tokens) >= 5 {
+					tokens[4] = redactURLSecrets(tokens[4])
+					lines[i] = indent + strings.Join(tokens, " ")
+				} else if act == "replace-path" && len(tokens) >= 4 {
+					tokens[3] = redactURLSecrets(tokens[3])
+					lines[i] = indent + strings.Join(tokens, " ")
+				} else if act == "redirect" && len(tokens) >= 4 && strings.EqualFold(tokens[2], "location") {
+					tokens[3] = redactURLSecrets(tokens[3])
+					lines[i] = indent + strings.Join(tokens, " ")
 				}
+			} else if len(tokens) >= 3 && strings.EqualFold(tokens[1], "set-path") {
+				tokens[2] = redactURLSecrets(tokens[2])
+				lines[i] = indent + strings.Join(tokens, " ")
 			}
 		} else if strings.HasPrefix(lower, "http-check send ") {
 			lines[i] = indent + redactHTTPCheckSendLine(trimmed)

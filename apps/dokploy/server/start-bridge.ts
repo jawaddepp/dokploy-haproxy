@@ -1,6 +1,8 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
-import { Readable } from "node:stream";
+import { Readable, Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
+
+const MAX_START_BODY_BYTES = 10 * 1024 * 1024;
 
 interface FetchHandler {
 	fetch: (request: Request) => Response | Promise<Response>;
@@ -82,74 +84,155 @@ export const createStartBridge = (handler: FetchHandler) => {
 		res.once("close", onClientClose);
 
 		try {
-			const method = req.method ?? "GET";
+			const method = (req.method ?? "GET").toUpperCase();
 			const hasBody = method !== "GET" && method !== "HEAD";
-			const request = new Request(url, {
-				method,
-				headers,
-				signal: abortController.signal,
-				...(hasBody
-					? {
-							body: Readable.toWeb(req) as unknown as ReadableStream,
-							duplex: "half",
-						}
-					: {}),
-			} as RequestInit);
+			let bodyLimiter: Transform | null = null;
+			let bodyLimitTripped = false;
+			let onReqError: ((err: Error) => void) | null = null;
+			let onReqAborted: (() => void) | null = null;
 
-			let response: Response;
+			if (hasBody) {
+				const rawLen = req.headers["content-length"];
+				const lenStr = (Array.isArray(rawLen) ? rawLen[0] : rawLen)?.trim();
+				if (lenStr && /^\d+$/.test(lenStr)) {
+					const declared = Number.parseInt(lenStr, 10);
+					if (Number.isFinite(declared) && declared > MAX_START_BODY_BYTES) {
+						if (!res.headersSent) {
+							res.writeHead(413, {
+								"content-type": "text/plain",
+								connection: "close",
+							});
+							res.once("finish", () => {
+								if (!req.destroyed) req.destroy();
+							});
+							res.end("Payload too large");
+						}
+						return;
+					}
+				}
+				let streamedBytes = 0;
+				bodyLimiter = new Transform({
+					transform(chunk, _encoding, callback) {
+						const size = Buffer.isBuffer(chunk)
+							? chunk.byteLength
+							: Buffer.byteLength(chunk);
+						streamedBytes += size;
+						if (streamedBytes > MAX_START_BODY_BYTES) {
+							if (!bodyLimitTripped) {
+								bodyLimitTripped = true;
+								req.unpipe(bodyLimiter!);
+								req.pause();
+								abortController.abort();
+								if (!res.headersSent) {
+									res.writeHead(413, {
+										"content-type": "text/plain",
+										connection: "close",
+									});
+									res.once("finish", () => {
+										if (!req.destroyed) req.destroy();
+									});
+									res.end("Payload too large");
+									const timer = setTimeout(() => {
+										if (!req.destroyed) req.destroy();
+									}, 100);
+									timer.unref?.();
+								} else if (!req.destroyed) {
+									req.destroy();
+								}
+							}
+							callback(new Error("Payload too large"));
+							return;
+						}
+						callback(null, chunk);
+					},
+				});
+				onReqError = (err: Error) => {
+					if (bodyLimiter && !bodyLimiter.destroyed) bodyLimiter.destroy(err);
+				};
+				onReqAborted = () => {
+					if (bodyLimiter && !bodyLimiter.destroyed) bodyLimiter.destroy();
+				};
+				req.once("error", onReqError);
+				req.once("aborted", onReqAborted);
+				req.pipe(bodyLimiter);
+			}
+
 			try {
-				response = await handler.fetch(request);
-			} catch (error) {
-				if (abortController.signal.aborted || res.destroyed) {
+				const request = new Request(url, {
+					method,
+					headers,
+					signal: abortController.signal,
+					...(hasBody && bodyLimiter
+						? {
+								body: Readable.toWeb(bodyLimiter) as unknown as ReadableStream,
+								duplex: "half",
+							}
+						: {}),
+				} as RequestInit);
+
+				let response: Response;
+				try {
+					response = await handler.fetch(request);
+				} catch (error) {
+					if (bodyLimitTripped || abortController.signal.aborted || res.destroyed) {
+						return;
+					}
+					throw error;
+				}
+				if (
+					bodyLimitTripped ||
+					abortController.signal.aborted ||
+					res.destroyed ||
+					res.writableEnded ||
+					res.closed
+				) {
+					void response.body?.cancel().catch(() => {});
 					return;
 				}
-				throw error;
-			}
-			if (
-				abortController.signal.aborted ||
-				res.destroyed ||
-				res.writableEnded ||
-				res.closed
-			) {
-				void response.body?.cancel().catch(() => {});
-				return;
-			}
 
-			const outHeaders: Record<string, string | string[]> = {};
-			response.headers.forEach((value, key) => {
-				const lk = key.toLowerCase();
-				if (lk === "set-cookie" || HOP_BY_HOP_RESPONSE_HEADERS.has(lk)) return;
-				outHeaders[key] = value;
-			});
-			const newCookies = response.headers.getSetCookie();
-			const existingCookies = res.getHeader("set-cookie");
-			const mergedCookies: string[] = [];
-			if (typeof existingCookies === "string") {
-				mergedCookies.push(existingCookies);
-			} else if (Array.isArray(existingCookies)) {
-				for (const c of existingCookies) mergedCookies.push(String(c));
-			}
-			for (const c of newCookies) mergedCookies.push(c);
-			if (mergedCookies.length > 0) {
-				outHeaders["set-cookie"] = mergedCookies;
-			}
-
-			res.writeHead(response.status, outHeaders);
-			if (response.body) {
-				const stream = Readable.fromWeb(response.body as never);
-				const onStreamClose = () => {
-					if (!stream.destroyed) stream.destroy();
-				};
-				res.once("close", onStreamClose);
-				try {
-					await pipeline(stream, res);
-				} catch {
-					if (!res.destroyed) res.destroy();
-				} finally {
-					res.off("close", onStreamClose);
+				const outHeaders: Record<string, string | string[]> = {};
+				response.headers.forEach((value, key) => {
+					const lk = key.toLowerCase();
+					if (lk === "set-cookie" || HOP_BY_HOP_RESPONSE_HEADERS.has(lk)) return;
+					outHeaders[key] = value;
+				});
+				const newCookies = response.headers.getSetCookie();
+				const existingCookies = res.getHeader("set-cookie");
+				const mergedCookies: string[] = [];
+				if (typeof existingCookies === "string") {
+					mergedCookies.push(existingCookies);
+				} else if (Array.isArray(existingCookies)) {
+					for (const c of existingCookies) mergedCookies.push(String(c));
 				}
-			} else {
-				res.end();
+				for (const c of newCookies) mergedCookies.push(c);
+				if (mergedCookies.length > 0) {
+					outHeaders["set-cookie"] = mergedCookies;
+				}
+
+				res.writeHead(response.status, outHeaders);
+				if (response.body) {
+					const stream = Readable.fromWeb(response.body as never);
+					const onStreamClose = () => {
+						if (!stream.destroyed) stream.destroy();
+					};
+					res.once("close", onStreamClose);
+					try {
+						await pipeline(stream, res);
+					} catch {
+						if (!res.destroyed) res.destroy();
+					} finally {
+						res.off("close", onStreamClose);
+					}
+				} else {
+					res.end();
+				}
+			} finally {
+				if (onReqError) req.off("error", onReqError);
+				if (onReqAborted) req.off("aborted", onReqAborted);
+				if (bodyLimiter) {
+					req.unpipe(bodyLimiter);
+					if (!bodyLimiter.destroyed) bodyLimiter.destroy();
+				}
 			}
 		} finally {
 			res.off("close", onClientClose);

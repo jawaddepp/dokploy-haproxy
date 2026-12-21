@@ -855,6 +855,13 @@ func ConvertAndEscapeRegexReplacement(goRepl string) (string, error) {
 // ConvertAndShiftRegexReplacement converts Go replacement syntax ($1, ${1}, $$) into unquoted HAProxy
 // replace-path/replace-header syntax, shifting positive capture group indices by groupShift and mapping $0/${0} to zeroRepl.
 func ConvertAndShiftRegexReplacement(goRepl string, groupShift int, zeroRepl string) (string, error) {
+	return ConvertAndShiftRegexReplacementBounded(goRepl, groupShift, -1, zeroRepl)
+}
+
+// ConvertAndShiftRegexReplacementBounded behaves like ConvertAndShiftRegexReplacement, and when maxGroup >= 0
+// expands out-of-range capture group references (grp > maxGroup) to empty string (matching Go Regexp.Expand)
+// so they never collide with synthetic outer capture groups added for substring replacement.
+func ConvertAndShiftRegexReplacementBounded(goRepl string, groupShift, maxGroup int, zeroRepl string) (string, error) {
 	if HasControlChars(goRepl) {
 		return "", fmt.Errorf("replacement contains forbidden control characters")
 	}
@@ -880,6 +887,8 @@ func ConvertAndShiftRegexReplacement(goRepl string, groupShift int, zeroRepl str
 					}
 					if grp == 0 {
 						sb.WriteString(zeroRepl)
+					} else if maxGroup >= 0 && grp > maxGroup {
+						// Out-of-range capture group expands to "" (matches Go/Traefik).
 					} else {
 						shifted := grp + groupShift
 						if shifted > 9 {
@@ -909,6 +918,8 @@ func ConvertAndShiftRegexReplacement(goRepl string, groupShift int, zeroRepl str
 							}
 							if grp == 0 {
 								sb.WriteString(zeroRepl)
+							} else if maxGroup >= 0 && grp > maxGroup {
+								// Out-of-range capture group expands to "" (matches Go/Traefik).
 							} else {
 								shifted := grp + groupShift
 								if shifted > 9 {

@@ -8,6 +8,13 @@ on:
       - "scripts/build-haproxy.sh"
       - "apps/haproxy/scripts/network_test.sh"
       - ".github/workflows/verify-scripts.yml"
+  pull_request:
+    branches: [main, canary]
+    paths:
+      - "install.sh"
+      - "scripts/build-haproxy.sh"
+      - "apps/haproxy/scripts/network_test.sh"
+      - ".github/workflows/verify-scripts.yml"
   workflow_dispatch:
 
 permissions:
@@ -19,7 +26,7 @@ concurrency:
 
 jobs:
   verify-scripts:
-    name: Shellcheck & Installer Tests
+    name: Shellcheck & Multi-Shell Installer Tests
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -27,8 +34,14 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Verify installer, build script, and unit tests
+      - name: Verify syntax, ShellCheck, and host tests
         run: |
           sh -n install.sh
           bash -n scripts/build-haproxy.sh
+          shellcheck -S warning install.sh scripts/build-haproxy.sh apps/haproxy/scripts/network_test.sh
           sh apps/haproxy/scripts/network_test.sh
+
+      - name: Run installer tests on Debian (dash + mawk) and Alpine (ash + BusyBox awk)
+        run: |
+          docker run --rm -v "$PWD:/work:ro" -w /work debian:12-slim sh apps/haproxy/scripts/network_test.sh
+          docker run --rm -v "$PWD:/work:ro" -w /work alpine:3.21 sh apps/haproxy/scripts/network_test.sh

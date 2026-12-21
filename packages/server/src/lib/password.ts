@@ -98,21 +98,24 @@ export const verifyPassword = async (
 			// fall through to 72-byte truncation checks when the password exceeds the limit.
 		}
 		const utf8Bytes = Buffer.from(password, "utf8");
-		if (utf8Bytes.length > BCRYPT_MAX_BYTES) {
+		if (utf8Bytes.length > BCRYPT_MAX_BYTES && /^\$2[aby]\$/.test(hash)) {
+			const truncated = truncateToBcryptLimit(password);
 			try {
-				if (await bunPassword.verify(truncateToBcryptLimit(password), hash)) {
+				if (await bunPassword.verify(truncated, hash)) {
 					return true;
 				}
 			} catch {
 				// Ignore and try raw 72-byte slice next (matches OpenBSD/Node mid-codepoint truncation).
 			}
-			try {
-				return await bunPassword.verify(
-					utf8Bytes.subarray(0, BCRYPT_MAX_BYTES),
-					hash,
-				);
-			} catch {
-				return false;
+			if (Buffer.byteLength(truncated, "utf8") < BCRYPT_MAX_BYTES) {
+				try {
+					return await bunPassword.verify(
+						utf8Bytes.subarray(0, BCRYPT_MAX_BYTES),
+						hash,
+					);
+				} catch {
+					return false;
+				}
 			}
 		}
 		return false;

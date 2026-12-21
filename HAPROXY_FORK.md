@@ -37,7 +37,7 @@ bash scripts/build-haproxy.sh
 In addition to all `traefik.*` labels, containers and Compose services can tune HAProxy natively:
 
 - `haproxy.enable=true`
-- `haproxy.balance=leastconn|roundrobin|source|uri|random`
+- `haproxy.balance=leastconn|roundrobin|source|uri|random|first|static-rr`
 - `haproxy.maxconn=5000`
 - `haproxy.backend.proto=h2` (gRPC / HTTP/2 backend)
 - `haproxy.timeout.server=120s`
@@ -66,14 +66,14 @@ trustedProxies: []
 ```
 
 - Each peer shares its HTTP and HTTPS counters across sites. HAProxy tracks IPv4 per `/32` and IPv6 per `/64` (`src,ipmask(32,64)`) in a bounded table with 30-second expiry so IPv6 suffix rotation cannot bypass ceilings or churn the table. Rates use rolling 10-second windows. A multiplexed TLS passthrough listener has a separate connection table so internal forwarding does not charge the client twice.
-- Excess connections are silently dropped (including pre-handshake `quic-initial dgram-drop` for HTTP/3). Excess requests and error floods receive HTTP 429 (`http-request return`, which does not feed back into `http_err_rate`), or a silent drop in Ghost Mode. The error limit applies to the request following the ceiling. Route-specific `rateLimit` and `inFlightReq` policies keep their own counters.
+- Excess connections are silently dropped (including pre-handshake `quic-initial dgram-drop` for HTTP/3). Excess requests and error floods receive HTTP 429 (`http-request return`, which does not feed back into `http_err_rate`), or a silent drop in Ghost Mode. The error limit applies to the request following the ceiling. Route-specific `rateLimit` and `inFlightReq` policies keep their own counters (`inFlightReq` tracks concurrent active requests per source IP, including multiplexed HTTP/2 and HTTP/3 streams).
 - Loopback, `trustedProxies`, and the entry point's `forwardedHeaders.trustedIPs` bypass edge limits. Entry points using `proxyProtocol` track decoded end-user IPs at `tcp-request session` (never auto-exempting `proxyProtocol.trustedIPs`, since `src` is already the real client). Only add addresses you operate to `trustedProxies`. This list does not grant permission to supply forwarded headers. Clients behind NAT or a shared IPv6 `/64` share the same limits.
 - Set a ceiling to `0` to disable that check. `enableFloodProtection: false` removes the edge table and its tracking rules. The independent `maxServerConn` cap still applies and an explicit positive `haproxy.maxconn` service label takes precedence.
 - Table capacity accepts 1,024 to 1,000,000 entries. Connection ceilings accept up to 1,000,000 and rate ceilings up to 10,000,000. The proxy list accepts up to 256 IPs or CIDRs. Invalid tuning edits retain the last applied file-level override layer while fresh `traefik.yml` changes still apply.
 
 ### Linux and container sizing
 
-The installer sets supported kernel queue limits and raises the UDP socket buffer ceilings to at least 16 MiB. It selects BBR with fq when BBR is available, enables SYN cookies and TCP Fast Open, and expands the standard ephemeral port range to 16384–65535 (preserving wider operator ranges). TCP TIME_WAIT reuse is enabled only with TCP timestamps. Namespaced TCP sysctls (`somaxconn`, `tcp_syncookies`, `tcp_max_syn_backlog`, `tcp_fastopen`, `tcp_slow_start_after_idle`, `tcp_tw_reuse`, `ip_local_port_range`) are also propagated directly into the `dokploy-haproxy` container network namespace (`install.sh` probes each sysctl dynamically against the host kernel, while panel-managed recreates via `proxy-config.ts` apply the container defaults and fall back automatically on restricted hosts). Set `DOKPLOY_SKIP_SYSCTL=1` to manage them yourself. An unchanged host profile skips `sysctl --system` unless `DOKPLOY_FORCE_SYSCTL=1` is set.
+The installer sets supported kernel queue limits and raises the UDP socket buffer ceilings to at least 16 MiB. It selects BBR with fq when BBR is available, enables SYN cookies and TCP Fast Open, and expands the standard ephemeral port range to 16384–65535 (preserving wider operator ranges). TCP TIME_WAIT reuse is enabled only with TCP timestamps. Namespaced TCP sysctls (`somaxconn`, `tcp_syncookies`, `tcp_max_syn_backlog`, `tcp_fastopen`, `tcp_slow_start_after_idle`, `tcp_tw_reuse`, `ip_local_port_range`) are also propagated directly into the `dokploy-haproxy` container network namespace (`install.sh` and remote server provisioning in `server-setup.ts` apply the same host TCP/QUIC sysctls, clamp `nofile` against `/proc/sys/fs/nr_open`, and probe each container sysctl dynamically against the host kernel, while panel-managed recreates via `proxy-config.ts` apply the container defaults and fall back automatically on restricted hosts). Set `DOKPLOY_SKIP_SYSCTL=1` to manage them yourself. An unchanged host profile skips `sysctl --system` unless `DOKPLOY_FORCE_SYSCTL=1` is set.
 
 The runtime image uses the HAProxy base image’s CA trust store and the Go builder’s IANA timezone files. With both base images and Go modules cached, the build can run offline (requires Docker 23+ / BuildKit).
 

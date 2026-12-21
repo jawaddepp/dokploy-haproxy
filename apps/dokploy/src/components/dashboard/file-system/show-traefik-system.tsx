@@ -25,6 +25,10 @@ interface Props {
 export const ShowTraefikSystem = ({ serverId }: Props) => {
 	const [file, setFile] = React.useState<null | string>(null);
 
+	React.useEffect(() => {
+		setFile(null);
+	}, [serverId]);
+
 	const {
 		data: directories,
 		isLoading,

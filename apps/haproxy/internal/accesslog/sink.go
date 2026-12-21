@@ -73,6 +73,7 @@ type Sink struct {
 	mu              sync.Mutex
 	wg              sync.WaitGroup
 	closeOnce       sync.Once
+	closed          bool
 	stopCh          chan struct{}
 	stopOnce        sync.Once
 	listen          string
@@ -103,6 +104,9 @@ func NewSink(listenAddr string) *Sink {
 func (s *Sink) SetOutputFile(path string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.closed {
+		return nil
+	}
 	if s.filePath == path && (path == "" || s.file != nil) {
 		return nil
 	}
@@ -118,7 +122,7 @@ func (s *Sink) SetOutputFile(path string) error {
 func (s *Sink) Reopen() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.filePath == "" {
+	if s.closed || s.filePath == "" {
 		return nil
 	}
 	s.closeFileLocked()
@@ -228,15 +232,20 @@ func (s *Sink) Start(ctx context.Context) error {
 			line := string(buf[:n])
 			entry, ok := s.ParseSyslogMessage(line, time.Now().UTC())
 			if !ok {
+				if strings.TrimSpace(line) != "" {
+					s.droppedCount.Add(1)
+				}
 				continue
 			}
 			encoded, err := json.Marshal(entry)
 			if err != nil {
+				s.droppedCount.Add(1)
 				continue
 			}
 			record := append(encoded, '\n')
 			s.mu.Lock()
 			if s.writer != nil {
+				prevBuffered := s.writer.Buffered()
 				if _, wErr := s.writer.Write(record); wErr != nil {
 					s.writeErrors.Add(1)
 					s.droppedCount.Add(s.bufferedEntries + 1)
@@ -244,6 +253,11 @@ func (s *Sink) Start(ctx context.Context) error {
 					if s.file != nil {
 						s.writer.Reset(s.file)
 					}
+				} else if curBuffered := s.writer.Buffered(); curBuffered == 0 {
+					s.bufferedEntries = 0
+				} else if curBuffered < prevBuffered+len(record) {
+					// bufio.Writer auto-flushed older records; only the newly buffered remainder is pending.
+					s.bufferedEntries = 1
 				} else {
 					s.bufferedEntries++
 				}
@@ -268,6 +282,7 @@ func (s *Sink) Close() {
 		}
 		s.wg.Wait()
 		s.mu.Lock()
+		s.closed = true
 		s.closeFileLocked()
 		s.mu.Unlock()
 	})

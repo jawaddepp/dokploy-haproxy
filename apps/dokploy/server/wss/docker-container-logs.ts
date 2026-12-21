@@ -28,6 +28,7 @@ export const setupDockerContainerLogsWebSocketServer = (
 	const wssTerm = new WebSocketServer({
 		noServer: true,
 		path: "/docker-container-logs",
+		maxPayload: 64 * 1024,
 	});
 
 	server.on("upgrade", (req, socket, head) => {

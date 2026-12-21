@@ -20,6 +20,7 @@ import {
 	isUpgradeHandled,
 	markUpgradeHandled,
 	parseWssRequestUrl,
+	rawDataToUtf8,
 	rejectUpgrade,
 } from "./utils";
 
@@ -45,14 +46,27 @@ type ServerMessage =
 	| { type: "exit"; exitCode: number; timedOut: boolean }
 	| { type: "error"; message: string };
 
+const MAX_SANDBOX_WS_BUFFERED_BYTES = 2_000_000;
+
 const send = (ws: WebSocket, message: ServerMessage) => {
-	if (ws.readyState === ws.OPEN) ws.send(JSON.stringify(message));
+	if (ws.readyState !== ws.OPEN) return;
+	if (
+		(message.type === "stdout" || message.type === "stderr") &&
+		ws.bufferedAmount >= MAX_SANDBOX_WS_BUFFERED_BYTES
+	) {
+		return;
+	}
+	ws.send(JSON.stringify(message));
 };
 
 export const setupSandboxExecWebSocketServer = (
 	server: http.Server<typeof http.IncomingMessage, typeof http.ServerResponse>,
 ) => {
-	const wss = new WebSocketServer({ noServer: true, path: "/sandbox-exec" });
+	const wss = new WebSocketServer({
+		noServer: true,
+		path: "/sandbox-exec",
+		maxPayload: 64 * 1024,
+	});
 
 	server.on("upgrade", (req, socket, head) => {
 		if (isUpgradeHandled(socket) || socket.destroyed) {
@@ -117,7 +131,7 @@ export const setupSandboxExecWebSocketServer = (
 		const handle = async (raw: RawData) => {
 			let parsed: z.infer<typeof execMessage>;
 			try {
-				parsed = execMessage.parse(JSON.parse(raw.toString()));
+				parsed = execMessage.parse(JSON.parse(rawDataToUtf8(raw)));
 			} catch (error) {
 				send(ws, {
 					type: "error",

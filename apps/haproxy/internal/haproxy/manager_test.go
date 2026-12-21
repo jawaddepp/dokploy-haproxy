@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync/atomic"
@@ -200,8 +201,8 @@ func TestDumpServerStateRejectsInvalidHeader(t *testing.T) {
 		AdminSock:   sockPath,
 		ServerState: statePath,
 	})
-	// Simulate running cmd pointer for dumpServerState check.
-	mgr.cmd = nil
+	// Simulate running cmd pointer for dumpServerState check so it actually queries the admin socket.
+	mgr.cmd = &exec.Cmd{}
 	mgr.dumpServerState()
 	got, _ := os.ReadFile(statePath)
 	if string(got) != "1\nvalid-existing-state\n" {
