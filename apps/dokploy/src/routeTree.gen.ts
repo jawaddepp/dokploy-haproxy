@@ -30,6 +30,7 @@ import { Route as DashboardProjectsRouteImport } from './routes/dashboard/projec
 import { Route as DashboardRequestsRouteImport } from './routes/dashboard/requests'
 import { Route as DashboardSchedulesRouteImport } from './routes/dashboard/schedules'
 import { Route as DashboardSwarmRouteImport } from './routes/dashboard/swarm'
+import { Route as DashboardTraefikRouteImport } from './routes/dashboard/traefik'
 import { Route as DashboardSandboxesIndexRouteImport } from './routes/dashboard/sandboxes/index'
 import { Route as DashboardSandboxesSandboxIdRouteImport } from './routes/dashboard/sandboxes/$sandboxId'
 import { Route as DashboardSettingsAiRouteImport } from './routes/dashboard/settings/ai'
@@ -172,6 +173,11 @@ const DashboardSchedulesRoute = DashboardSchedulesRouteImport.update({
 const DashboardSwarmRoute = DashboardSwarmRouteImport.update({
   id: '/swarm',
   path: '/swarm',
+  getParentRoute: () => DashboardRouteRoute,
+} as any)
+const DashboardTraefikRoute = DashboardTraefikRouteImport.update({
+  id: '/traefik',
+  path: '/traefik',
   getParentRoute: () => DashboardRouteRoute,
 } as any)
 const DashboardSandboxesIndexRoute = DashboardSandboxesIndexRouteImport.update({
@@ -429,6 +435,7 @@ export interface FileRoutesByFullPath {
   '/dashboard/requests': typeof DashboardRequestsRoute
   '/dashboard/schedules': typeof DashboardSchedulesRoute
   '/dashboard/swarm': typeof DashboardSwarmRoute
+  '/dashboard/traefik': typeof DashboardTraefikRoute
   '/dashboard/sandboxes/$sandboxId': typeof DashboardSandboxesSandboxIdRoute
   '/dashboard/settings/ai': typeof DashboardSettingsAiRoute
   '/dashboard/settings/audit-logs': typeof DashboardSettingsAuditLogsRoute
@@ -489,6 +496,7 @@ export interface FileRoutesByTo {
   '/dashboard/requests': typeof DashboardRequestsRoute
   '/dashboard/schedules': typeof DashboardSchedulesRoute
   '/dashboard/swarm': typeof DashboardSwarmRoute
+  '/dashboard/traefik': typeof DashboardTraefikRoute
   '/dashboard/sandboxes/$sandboxId': typeof DashboardSandboxesSandboxIdRoute
   '/dashboard/settings/ai': typeof DashboardSettingsAiRoute
   '/dashboard/settings/audit-logs': typeof DashboardSettingsAuditLogsRoute
@@ -550,6 +558,7 @@ export interface FileRoutesById {
   '/dashboard/requests': typeof DashboardRequestsRoute
   '/dashboard/schedules': typeof DashboardSchedulesRoute
   '/dashboard/swarm': typeof DashboardSwarmRoute
+  '/dashboard/traefik': typeof DashboardTraefikRoute
   '/dashboard/sandboxes/$sandboxId': typeof DashboardSandboxesSandboxIdRoute
   '/dashboard/settings/ai': typeof DashboardSettingsAiRoute
   '/dashboard/settings/audit-logs': typeof DashboardSettingsAuditLogsRoute
@@ -612,6 +621,7 @@ export interface FileRouteTypes {
     | '/dashboard/requests'
     | '/dashboard/schedules'
     | '/dashboard/swarm'
+    | '/dashboard/traefik'
     | '/dashboard/sandboxes/$sandboxId'
     | '/dashboard/settings/ai'
     | '/dashboard/settings/audit-logs'
@@ -672,6 +682,7 @@ export interface FileRouteTypes {
     | '/dashboard/requests'
     | '/dashboard/schedules'
     | '/dashboard/swarm'
+    | '/dashboard/traefik'
     | '/dashboard/sandboxes/$sandboxId'
     | '/dashboard/settings/ai'
     | '/dashboard/settings/audit-logs'
@@ -732,6 +743,7 @@ export interface FileRouteTypes {
     | '/dashboard/requests'
     | '/dashboard/schedules'
     | '/dashboard/swarm'
+    | '/dashboard/traefik'
     | '/dashboard/sandboxes/$sandboxId'
     | '/dashboard/settings/ai'
     | '/dashboard/settings/audit-logs'
@@ -931,6 +943,13 @@ declare module '@tanstack/react-router' {
       path: '/swarm'
       fullPath: '/dashboard/swarm'
       preLoaderRoute: typeof DashboardSwarmRouteImport
+      parentRoute: typeof DashboardRouteRoute
+    }
+    '/dashboard/traefik': {
+      id: '/dashboard/traefik'
+      path: '/traefik'
+      fullPath: '/dashboard/traefik'
+      preLoaderRoute: typeof DashboardTraefikRouteImport
       parentRoute: typeof DashboardRouteRoute
     }
     '/dashboard/sandboxes/': {
@@ -1207,6 +1226,7 @@ interface DashboardRouteRouteChildren {
   DashboardRequestsRoute: typeof DashboardRequestsRoute
   DashboardSchedulesRoute: typeof DashboardSchedulesRoute
   DashboardSwarmRoute: typeof DashboardSwarmRoute
+  DashboardTraefikRoute: typeof DashboardTraefikRoute
   DashboardSandboxesSandboxIdRoute: typeof DashboardSandboxesSandboxIdRoute
   DashboardSettingsAiRoute: typeof DashboardSettingsAiRoute
   DashboardSettingsAuditLogsRoute: typeof DashboardSettingsAuditLogsRoute
@@ -1258,6 +1278,7 @@ const DashboardRouteRouteChildren: DashboardRouteRouteChildren = {
   DashboardRequestsRoute: DashboardRequestsRoute,
   DashboardSchedulesRoute: DashboardSchedulesRoute,
   DashboardSwarmRoute: DashboardSwarmRoute,
+  DashboardTraefikRoute: DashboardTraefikRoute,
   DashboardSandboxesSandboxIdRoute: DashboardSandboxesSandboxIdRoute,
   DashboardSettingsAiRoute: DashboardSettingsAiRoute,
   DashboardSettingsAuditLogsRoute: DashboardSettingsAuditLogsRoute,

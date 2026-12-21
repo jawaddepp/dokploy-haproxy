@@ -2,6 +2,7 @@ import {
 	chmodSync,
 	existsSync,
 	mkdirSync,
+	readdirSync,
 	readFileSync,
 	rmSync,
 	statSync,
@@ -380,6 +381,27 @@ const recreateStandaloneTraefik = async ({
 		currentInfo?.NetworkSettings?.Networks ?? {},
 	).filter(([name]) => !SYSTEM_NETWORKS.has(name));
 
+	const buildEndpointConfig = (endpoint: {
+		Aliases?: string[] | null;
+		IPAMConfig?: { IPv4Address?: string; IPv6Address?: string } | null;
+	}) => {
+		const aliases = endpoint.Aliases?.filter((a: string) => a !== oldShortId);
+		const ipam: { IPv4Address?: string; IPv6Address?: string } = {};
+		if (endpoint.IPAMConfig?.IPv4Address) {
+			ipam.IPv4Address = endpoint.IPAMConfig.IPv4Address;
+		}
+		if (endpoint.IPAMConfig?.IPv6Address) {
+			ipam.IPv6Address = endpoint.IPAMConfig.IPv6Address;
+		}
+		return {
+			...(aliases?.length ? { Aliases: aliases } : {}),
+			...(Object.keys(ipam).length > 0 ? { IPAMConfig: ipam } : {}),
+		};
+	};
+	const hasStaticIPAM = (endpoint: {
+		IPAMConfig?: { IPv4Address?: string; IPv6Address?: string } | null;
+	}) => Boolean(endpoint.IPAMConfig?.IPv4Address || endpoint.IPAMConfig?.IPv6Address);
+
 	let created: Container | undefined;
 	let movedAside = false;
 	let activeSettings = settings;
@@ -388,17 +410,58 @@ const recreateStandaloneTraefik = async ({
 		created = container;
 		return container;
 	};
-	const connectOtherNetworks = async (container: Container) => {
+	// Connect dynamic-IP extra networks before stopping the old container, and defer
+	// static-IPAM networks (e.g. gateway-edge 10.120.52.2) until after the old container
+	// stops so Docker does not reject duplicate static IP reservations.
+	const connectOtherNetworks = async (
+		container: Container,
+		includeStaticIPAM: boolean,
+	) => {
 		for (const [, endpoint] of otherNetworks) {
-			const aliases = endpoint.Aliases?.filter(
-				(a: string) => a !== oldShortId,
-			);
+			const isStatic = hasStaticIPAM(endpoint);
+			if (isStatic !== includeStaticIPAM) continue;
 			await docker.getNetwork(endpoint.NetworkID).connect({
 				Container: container.id,
-				EndpointConfig: aliases?.length ? { Aliases: aliases } : {},
+				EndpointConfig: buildEndpointConfig(endpoint),
 			});
 		}
 	};
+	// Ensure local haproxy.yml & custom certificate YAMLs reference /etc/dokploy/haproxy/
+	// before mounting /etc/dokploy/haproxy/dynamic into the new container (handles seamless
+	// upgrades from pre-rename Update Server installs).
+	if (!serverId) {
+		try {
+			const staticPath = path.join(MAIN_TRAEFIK_PATH, "haproxy.yml");
+			if (existsSync(staticPath)) {
+				const raw = readFileSync(staticPath, "utf8");
+				if (raw.includes("/etc/dokploy/traefik/")) {
+					writeFileSync(
+						staticPath,
+						raw.replaceAll("/etc/dokploy/traefik/", "/etc/dokploy/haproxy/"),
+						"utf8",
+					);
+				}
+			}
+			const certsDir = path.join(DYNAMIC_TRAEFIK_PATH, "certificates");
+			if (existsSync(certsDir)) {
+				for (const entry of readdirSync(certsDir, { withFileTypes: true })) {
+					if (!entry.isDirectory()) continue;
+					const certYml = path.join(certsDir, entry.name, "certificate.yml");
+					if (!existsSync(certYml)) continue;
+					const raw = readFileSync(certYml, "utf8");
+					if (raw.includes("/etc/dokploy/traefik/")) {
+						writeFileSync(
+							certYml,
+							raw.replaceAll("/etc/dokploy/traefik/", "/etc/dokploy/haproxy/"),
+							"utf8",
+						);
+					}
+				}
+			}
+		} catch (migErr) {
+			console.warn("Legacy proxy path rewrite skipped:", migErr);
+		}
+	}
 	const createWithKernelFallback = async () => {
 		while (true) {
 			try {
@@ -417,7 +480,7 @@ const recreateStandaloneTraefik = async ({
 		// Fall back selectively (ulimits vs sysctls) on restricted hosts (LXC/rootless/low fs.nr_open)
 		// without retrying createContainer if a subsequent network.connect fails.
 		created = await createWithKernelFallback();
-		await connectOtherNetworks(created);
+		await connectOtherNetworks(created, false);
 		if (current) {
 			await docker
 				.getContainer(PREVIOUS_PROXY_CONTAINER_NAME)
@@ -428,6 +491,7 @@ const recreateStandaloneTraefik = async ({
 			movedAside = true;
 			await sleep(5000);
 		}
+		await connectOtherNetworks(created, true);
 		await created.rename({ name: containerName });
 		while (true) {
 			try {
@@ -442,7 +506,8 @@ const recreateStandaloneTraefik = async ({
 				created = undefined;
 				activeSettings = fallback;
 				created = await createWithKernelFallback();
-				await connectOtherNetworks(created);
+				await connectOtherNetworks(created, false);
+				await connectOtherNetworks(created, true);
 				await created.rename({ name: containerName });
 			}
 		}

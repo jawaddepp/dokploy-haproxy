@@ -438,7 +438,26 @@ const setupDirectories = () => {
 		.join(" && ");
 	const chmodCommand = `chmod 700 "${SSH_PATH}"`;
 
+	// Migrate legacy /etc/dokploy/traefik -> /etc/dokploy/haproxy BEFORE mkdir -p creates
+	// an empty /etc/dokploy/haproxy directory (otherwise [ ! -d "/etc/dokploy/haproxy" ] is always false).
+	const migrateLegacyCommand = `
+	if [ -d "/etc/dokploy/traefik" ] && [ ! -e "/etc/dokploy/haproxy" ]; then
+		mv "/etc/dokploy/traefik" "/etc/dokploy/haproxy"
+	fi
+	if [ -f "/etc/dokploy/haproxy/traefik.yml" ] && [ ! -f "/etc/dokploy/haproxy/haproxy.yml" ]; then
+		mv "/etc/dokploy/haproxy/traefik.yml" "/etc/dokploy/haproxy/haproxy.yml"
+		sed -i 's|/etc/dokploy/traefik/|/etc/dokploy/haproxy/|g' "/etc/dokploy/haproxy/haproxy.yml"
+	fi
+	if [ -d "/etc/dokploy/haproxy/dynamic/certificates" ]; then
+		for cert_yml in /etc/dokploy/haproxy/dynamic/certificates/*/certificate.yml; do
+			[ -f "$cert_yml" ] || continue
+			sed -i 's|/etc/dokploy/traefik/|/etc/dokploy/haproxy/|g' "$cert_yml"
+		done
+	fi
+	`;
+
 	const command = `
+	${migrateLegacyCommand}
 	${createDirsCommand}
 	${chmodCommand}
 	`;
@@ -746,12 +765,18 @@ export const createServerTraefikConfig = (
 	const configPath = `${traefikDir}/haproxy.yml`;
 
 	return `
-	if [ "${traefikDir}" = "/etc/dokploy/haproxy" ] && [ -d "/etc/dokploy/traefik" ] && [ ! -d "/etc/dokploy/haproxy" ]; then
+	if [ "${traefikDir}" = "/etc/dokploy/haproxy" ] && [ -d "/etc/dokploy/traefik" ] && [ ! -e "/etc/dokploy/haproxy" ]; then
 		mv "/etc/dokploy/traefik" "/etc/dokploy/haproxy"
-		if [ -f "/etc/dokploy/haproxy/traefik.yml" ] && [ ! -f "/etc/dokploy/haproxy/haproxy.yml" ]; then
-			mv "/etc/dokploy/haproxy/traefik.yml" "/etc/dokploy/haproxy/haproxy.yml"
-			sed -i 's|/etc/dokploy/traefik/|/etc/dokploy/haproxy/|g' "/etc/dokploy/haproxy/haproxy.yml"
-		fi
+	fi
+	if [ "${traefikDir}" = "/etc/dokploy/haproxy" ] && [ -f "/etc/dokploy/haproxy/traefik.yml" ] && [ ! -f "/etc/dokploy/haproxy/haproxy.yml" ]; then
+		mv "/etc/dokploy/haproxy/traefik.yml" "/etc/dokploy/haproxy/haproxy.yml"
+		sed -i 's|/etc/dokploy/traefik/|/etc/dokploy/haproxy/|g' "/etc/dokploy/haproxy/haproxy.yml"
+	fi
+	if [ "${traefikDir}" = "/etc/dokploy/haproxy" ] && [ -d "/etc/dokploy/haproxy/dynamic/certificates" ]; then
+		for cert_yml in /etc/dokploy/haproxy/dynamic/certificates/*/certificate.yml; do
+			[ -f "$cert_yml" ] || continue
+			sed -i 's|/etc/dokploy/traefik/|/etc/dokploy/haproxy/|g' "$cert_yml"
+		done
 	fi
 	mkdir -p "${traefikDir}/dynamic"
 	if [ ! -f "${traefikDir}/dynamic/acme.json" ]; then

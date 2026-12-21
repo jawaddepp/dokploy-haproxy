@@ -709,6 +709,12 @@ with open(p, "w") as f:
         mv "${PROXY_DIR}/traefik.yml" "${PROXY_DIR}/haproxy.yml"
         sed -i 's|/etc/dokploy/traefik/|/etc/dokploy/haproxy/|g' "${PROXY_DIR}/haproxy.yml"
     fi
+    if [ -d "${DYNAMIC_DIR}/certificates" ]; then
+        for cert_yml in "${DYNAMIC_DIR}/certificates"/*/certificate.yml; do
+            [ -f "$cert_yml" ] || continue
+            sed -i 's|/etc/dokploy/traefik/|/etc/dokploy/haproxy/|g' "$cert_yml"
+        done
+    fi
     mkdir -p \
         "$DOKPLOY_DIR" \
         "$PROXY_DIR" \

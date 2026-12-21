@@ -27,7 +27,7 @@ COPY --from=builder /out/zoneinfo /usr/share/zoneinfo
 RUN apk add --no-cache tini \
     && test -s /etc/ssl/certs/ca-certificates.crt \
     && test -s /usr/share/zoneinfo/UTC \
-    && mkdir -p /var/lib/dokploy-haproxy/certs /var/lib/dokploy-haproxy/maps /var/run/haproxy /usr/local/share/dokploy-haproxy /etc/traefik /etc/dokploy/traefik/dynamic \
+    && mkdir -p /var/lib/dokploy-haproxy/certs /var/lib/dokploy-haproxy/maps /var/run/haproxy /usr/local/share/dokploy-haproxy /etc/haproxy /etc/dokploy/haproxy/dynamic \
     && chmod 700 /var/lib/dokploy-haproxy/certs
 
 ENV GOMEMLIMIT=64MiB \
