@@ -122,7 +122,7 @@ const extractCookieValues = (
 };
 
 const VALID_DEPLOY_WEBHOOK_RE =
-	/^\/api\/deploy\/(?:compose\/)?[A-Za-z0-9._~-]+$/;
+	/^\/api\/deploy\/(?:compose\/)?(?!\.{1,2}$)[A-Za-z0-9._~-]+$/;
 
 const computeGateToken = (secret: string, entryPath: string): string => {
 	const payload = `dokploy-entry-gate:v1:${entryPath}`;

@@ -154,17 +154,17 @@ func TestAppendCrtListEntryDetectsSNIChange(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	changed, err := mgr.appendCrtListEntry(certPath, []string{"app.example.org"})
+	changed, _, err := mgr.appendCrtListEntry(certPath, []string{"app.example.org"})
 	if err != nil || changed {
 		t.Fatalf("new entry should report existingSNIChanged=false, got changed=%v err=%v", changed, err)
 	}
 	// Identical renewal keeps existingSNIChanged=false (zero-reload eligible)
-	changed, err = mgr.appendCrtListEntry(certPath, []string{"app.example.org"})
+	changed, _, err = mgr.appendCrtListEntry(certPath, []string{"app.example.org"})
 	if err != nil || changed {
 		t.Fatalf("unchanged SNI list should report existingSNIChanged=false, got changed=%v err=%v", changed, err)
 	}
 	// Adding a SAN to an existing cert MUST report existingSNIChanged=true so HAProxy reloads crt-list
-	changed, err = mgr.appendCrtListEntry(certPath, []string{"app.example.org", "www.example.org"})
+	changed, _, err = mgr.appendCrtListEntry(certPath, []string{"app.example.org", "www.example.org"})
 	if err != nil || !changed {
 		t.Fatalf("modified SNI list must report existingSNIChanged=true, got changed=%v err=%v", changed, err)
 	}
@@ -272,7 +272,7 @@ func TestAppendCrtListEntryPropagatesReadError(t *testing.T) {
 		CertsDir:    filepath.Join(dir, "certs"),
 		CrtListPath: badPath,
 	})
-	if _, err := mgr.appendCrtListEntry(filepath.Join(dir, "certs", "a.pem"), []string{"a.example.org"}); err == nil {
+	if _, _, err := mgr.appendCrtListEntry(filepath.Join(dir, "certs", "a.pem"), []string{"a.example.org"}); err == nil {
 		t.Fatalf("expected appendCrtListEntry to propagate non-ENOENT read error")
 	}
 }

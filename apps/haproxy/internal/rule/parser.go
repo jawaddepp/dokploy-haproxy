@@ -2,7 +2,6 @@ package rule
 
 import (
 	"fmt"
-	"regexp"
 	"strings"
 )
 
@@ -426,10 +425,6 @@ func ExtractHosts(ruleStr string) []string {
 	return hosts
 }
 
-// v2PlaceholderRe converts Traefik v2 `{name:pattern}` placeholders in HostRegexp/PathRegexp.
-var v2PlaceholderRe = regexp.MustCompile(`\{([a-zA-Z0-9_-]+):([^}]+)\}`)
-var v2BarePlaceholderRe = regexp.MustCompile(`\{([a-zA-Z0-9_-]+)\}`)
-
 func ConvertTraefikRegexp(pattern string) string {
 	return convertTraefikRegexp(pattern, false)
 }
@@ -439,30 +434,183 @@ func ConvertTraefikRegexpNonCapturing(pattern string) string {
 	return convertTraefikRegexp(pattern, true)
 }
 
+func isPlaceholderIdent(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-') {
+			return false
+		}
+	}
+	return true
+}
+
+func isQuantifierBody(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if (s[i] < '0' || s[i] > '9') && s[i] != ',' {
+			return false
+		}
+	}
+	return true
+}
+
+// convertTraefikRegexp scans braces with nesting awareness so nested quantifiers like
+// `{id:[0-9]{1,4}}` and Unicode property escapes like `\p{L}` are preserved accurately.
 func convertTraefikRegexp(pattern string, nonCapturing bool) string {
 	if !strings.Contains(pattern, "{") {
 		return pattern
 	}
-	groupRepl := "($2)"
+	openGroup := "("
 	bareRepl := "([^/]+)"
 	if nonCapturing {
-		groupRepl = "(?:$2)"
+		openGroup = "(?:"
 		bareRepl = "(?:[^/]+)"
 	}
-	res := v2PlaceholderRe.ReplaceAllString(pattern, groupRepl)
-	res = v2BarePlaceholderRe.ReplaceAllStringFunc(res, func(match string) string {
-		inner := match[1 : len(match)-1]
-		isDigits := true
-		for i := 0; i < len(inner); i++ {
-			if (inner[i] < '0' || inner[i] > '9') && inner[i] != ',' {
-				isDigits = false
-				break
+
+	var out strings.Builder
+	out.Grow(len(pattern))
+	inClass := false
+	for i := 0; i < len(pattern); i++ {
+		c := pattern[i]
+		if c == '\\' && i+1 < len(pattern) {
+			next := pattern[i+1]
+			// Preserve Unicode property escapes \p{...} and \P{...} verbatim.
+			if !inClass && (next == 'p' || next == 'P') && i+2 < len(pattern) && pattern[i+2] == '{' {
+				end := strings.IndexByte(pattern[i+3:], '}')
+				if end >= 0 {
+					out.WriteString(pattern[i : i+3+end+1])
+					i = i + 3 + end
+					continue
+				}
+			}
+			out.WriteByte(c)
+			out.WriteByte(next)
+			i++
+			continue
+		}
+		if c == '[' && !inClass {
+			inClass = true
+			out.WriteByte(c)
+			continue
+		}
+		if c == ']' && inClass {
+			inClass = false
+			out.WriteByte(c)
+			continue
+		}
+		if c == '{' && !inClass {
+			// Scan for matching closing brace with nesting awareness (ignoring escaped braces).
+			depth := 1
+			j := i + 1
+			innerClass := false
+			for j < len(pattern) && depth > 0 {
+				ch := pattern[j]
+				if ch == '\\' && j+1 < len(pattern) {
+					j += 2
+					continue
+				}
+				if ch == '[' && !innerClass {
+					innerClass = true
+				} else if ch == ']' && innerClass {
+					innerClass = false
+				} else if !innerClass {
+					if ch == '{' {
+						depth++
+					} else if ch == '}' {
+						depth--
+						if depth == 0 {
+							break
+						}
+					}
+				}
+				j++
+			}
+			if depth == 0 {
+				inner := pattern[i+1 : j]
+				if colon := strings.IndexByte(inner, ':'); colon > 0 && isPlaceholderIdent(inner[:colon]) && colon+1 < len(inner) {
+					out.WriteString(openGroup)
+					out.WriteString(inner[colon+1:])
+					out.WriteByte(')')
+					i = j
+					continue
+				}
+				if !isQuantifierBody(inner) && isPlaceholderIdent(inner) {
+					out.WriteString(bareRepl)
+					i = j
+					continue
+				}
 			}
 		}
-		if isDigits {
-			return match
+		out.WriteByte(c)
+	}
+	return out.String()
+}
+
+// MakeRegexpNonCapturing rewrites unescaped capturing groups `(` outside character classes
+// into non-capturing `(?:` so caller-added outer capture groups keep deterministic indices.
+func MakeRegexpNonCapturing(pattern string) string {
+	if !strings.Contains(pattern, "(") {
+		return pattern
+	}
+	var out strings.Builder
+	out.Grow(len(pattern) + 8)
+	inClass := false
+	for i := 0; i < len(pattern); i++ {
+		c := pattern[i]
+		if c == '\\' && i+1 < len(pattern) {
+			out.WriteByte(c)
+			out.WriteByte(pattern[i+1])
+			i++
+			continue
 		}
-		return bareRepl
-	})
-	return res
+		if c == '[' && !inClass {
+			inClass = true
+			out.WriteByte(c)
+			continue
+		}
+		if c == ']' && inClass {
+			inClass = false
+			out.WriteByte(c)
+			continue
+		}
+		if c == '(' && !inClass {
+			if i+1 < len(pattern) && pattern[i+1] == '?' {
+				// Convert named capturing groups `(?P<name>...)`, `(?<name>...)`, `(?'name'...)` into `(?:...)`
+				// while preserving non-capturing `(?:`, inline flags `(?i)`, lookarounds `(?=`, `(?!`, `(?<=`, `(?<!`.
+				if i+2 < len(pattern) {
+					next := pattern[i+2]
+					if next == 'P' && i+3 < len(pattern) && pattern[i+3] == '<' {
+						if end := strings.IndexByte(pattern[i+4:], '>'); end > 0 {
+							out.WriteString("(?:")
+							i = i + 4 + end
+							continue
+						}
+					} else if next == '<' && i+3 < len(pattern) && pattern[i+3] != '=' && pattern[i+3] != '!' {
+						if end := strings.IndexByte(pattern[i+3:], '>'); end > 0 {
+							out.WriteString("(?:")
+							i = i + 3 + end
+							continue
+						}
+					} else if next == '\'' {
+						if end := strings.IndexByte(pattern[i+3:], '\''); end > 0 {
+							out.WriteString("(?:")
+							i = i + 3 + end
+							continue
+						}
+					}
+				}
+				out.WriteByte(c)
+			} else {
+				out.WriteString("(?:")
+			}
+			continue
+		}
+		out.WriteByte(c)
+	}
+	return out.String()
 }

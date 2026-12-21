@@ -53,12 +53,14 @@ const mockValidateRequest = vi.hoisted(() => vi.fn());
 const mockFindServerById = vi.hoisted(() => vi.fn());
 const mockFindDeploymentByLogPath = vi.hoisted(() => vi.fn());
 const mockCheckServiceAccess = vi.hoisted(() => vi.fn());
+const mockGetAccessibleServerIds = vi.hoisted(() => vi.fn());
 vi.mock("@dokploy/server", () => ({
 	isAuditStreamEnabled: () => false,
 	IS_CLOUD: false,
 	validateRequest: mockValidateRequest,
 	findServerById: mockFindServerById,
 	findDeploymentByLogPath: mockFindDeploymentByLogPath,
+	getAccessibleServerIds: mockGetAccessibleServerIds,
 }));
 vi.mock("@dokploy/server/services/permission", () => ({
 	checkServicePermissionAndAccess: mockCheckServiceAccess,
@@ -96,6 +98,7 @@ beforeEach(async () => {
 	// accessible service. Individual tests override as needed.
 	mockFindDeploymentByLogPath.mockResolvedValue({ applicationId: "app-1" });
 	mockCheckServiceAccess.mockResolvedValue(undefined);
+	mockGetAccessibleServerIds.mockResolvedValue(new Set(["srv-1"]));
 	server = http.createServer();
 	setupDeploymentLogsWebSocketServer(server);
 	await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
@@ -176,5 +179,19 @@ describe("deployment logs websocket (#5518)", () => {
 		await closeClient(ws);
 		await new Promise((r) => setTimeout(r, 1100));
 		expect(children[0]!.signals).toEqual(["SIGTERM", "SIGKILL"]);
+	});
+
+	it("rejects cross-server log reads when requested serverId does not match deployment server", async () => {
+		mockValidateRequest.mockResolvedValue(AUTH);
+		mockFindDeploymentByLogPath.mockResolvedValue({
+			applicationId: "app-1",
+			application: { serverId: "srv-1", buildServerId: null },
+		});
+		const ws = await connect("&serverId=srv-2");
+		const closeCode = await new Promise<number>((resolve) => {
+			ws.once("close", (code) => resolve(code));
+		});
+		expect(closeCode).toBe(4003);
+		expect(mockFindServerById).not.toHaveBeenCalled();
 	});
 });

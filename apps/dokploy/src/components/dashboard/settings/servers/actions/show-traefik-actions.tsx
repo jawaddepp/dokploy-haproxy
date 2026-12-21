@@ -34,6 +34,11 @@ export const ShowTraefikActions = ({ serverId }: Props) => {
 		api.settings.haveTraefikDashboardPortEnabled.useQuery({
 			serverId,
 		});
+	const { data: proxyOverview } = api.settings.getTraefikOverview.useQuery({
+		serverId,
+	});
+	const activeProxyContainerName =
+		proxyOverview?.engine === "traefik" ? "dokploy-traefik" : "dokploy-haproxy";
 
 	const {
 		execute: executeWithHealthCheck,
@@ -110,7 +115,7 @@ export const ShowTraefikActions = ({ serverId }: Props) => {
 						<span>Reload</span>
 					</DropdownMenuItem>
 					<ShowModalLogs
-						appName="dokploy-haproxy"
+						appName={activeProxyContainerName}
 						serverId={serverId}
 						type="standalone"
 					>

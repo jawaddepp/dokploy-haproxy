@@ -9,11 +9,15 @@ import { hasPlanOverWss, isSignInBlockedOverWss } from "./plan";
 import {
 	auditWssConnection,
 	handleWssConnection,
+	isAllowedWssOrigin,
 	isValidContainerId,
 	isValidShell,
+	markUpgradeHandled,
 	parseResizeMessage,
 	parseTerminalSize,
 	parseWssRequestUrl,
+	rejectUpgrade,
+	SSH_KEEPALIVE_CONFIG,
 } from "./utils";
 
 export const setupDockerContainerTerminalWebSocketServer = (
@@ -27,7 +31,7 @@ export const setupDockerContainerTerminalWebSocketServer = (
 	server.on("upgrade", (req, socket, head) => {
 		const url = parseWssRequestUrl(req);
 		if (!url) {
-			socket.destroy();
+			rejectUpgrade(socket, 400, "Bad Request");
 			return;
 		}
 		const { pathname } = url;
@@ -36,6 +40,11 @@ export const setupDockerContainerTerminalWebSocketServer = (
 			return;
 		}
 		if (pathname === "/docker-container-terminal") {
+			markUpgradeHandled(socket);
+			if (!isAllowedWssOrigin(req)) {
+				rejectUpgrade(socket, 403, "Forbidden");
+				return;
+			}
 			wssTerm.handleUpgrade(req, socket, head, function done(ws) {
 				wssTerm.emit("connection", ws, req);
 			});
@@ -196,7 +205,13 @@ export const setupDockerContainerTerminalWebSocketServer = (
 						}
 						conn.end();
 					})
+					.once("close", () => {
+						if (ws.readyState === ws.OPEN) {
+							ws.close();
+						}
+					})
 					.connect({
+						...SSH_KEEPALIVE_CONFIG,
 						host: server.ipAddress,
 						port: server.port,
 						username: server.username,

@@ -153,7 +153,7 @@ export const spawnPty = (
 				exitListeners.push(listener);
 			},
 			write(data) {
-				if (exited) return;
+				if (exited || terminalClosed) return;
 				try {
 					proc.terminal?.write(data);
 				} catch {
@@ -161,7 +161,7 @@ export const spawnPty = (
 				}
 			},
 			resize(nextCols, nextRows) {
-				if (exited) return;
+				if (exited || terminalClosed) return;
 				try {
 					proc.terminal?.resize(nextCols, nextRows);
 				} catch {

@@ -21,12 +21,35 @@ jobs:
       - uses: pnpm/action-setup@v6
       - uses: actions/setup-node@v7
         with:
-          node-version: 24.22.1
+          node-version: 26.15.1
           cache: "pnpm"
 
       - run: pnpm install --frozen-lockfile
-      - run: pnpm server:build
+      - if: matrix.job != 'build'
+        run: pnpm server:build
       - run: pnpm ${{ matrix.job }}
+      - if: matrix.job == 'test'
+        name: Smoke-test native Bun 1.5 APIs (password, entry-gate, PTY)
+        run: |
+          docker run --rm -v "$PWD:/work" -w /work oven/bun:1.5.0-slim bun -e '
+            import { hashPassword, verifyPassword } from "./packages/server/src/lib/password.ts";
+            import { createEntryGate } from "./apps/dokploy/server/entry-gate.ts";
+            import { spawnPty } from "./apps/dokploy/server/wss/bun-pty.ts";
+            const h = await hashPassword("SmokePass123!");
+            if (!(await verifyPassword("SmokePass123!", h))) throw new Error("password verify failed");
+            if (await verifyPassword("WrongPass!", h)) throw new Error("wrong password accepted");
+            const g = createEntryGate({ entryPath: "smokeTestPath99", secret: "test-secret" });
+            if (!g.enabled || !g.cookieValue) throw new Error("entry-gate failed");
+            const pty = spawnPty("/bin/sh", ["-c", "echo bun-pty-ok"]);
+            let out = "";
+            await new Promise<void>((res, rej) => {
+              const t = setTimeout(() => rej(new Error("pty timeout")), 5000);
+              pty.onData((d) => { out += d; });
+              pty.onExit(() => { clearTimeout(t); res(); });
+            });
+            if (!out.includes("bun-pty-ok")) throw new Error("pty output mismatch: " + out);
+            console.log("Bun 1.5 native smoke tests passed");
+          '
 
   verify-haproxy:
     name: Verify HAProxy Control Plane & Installer

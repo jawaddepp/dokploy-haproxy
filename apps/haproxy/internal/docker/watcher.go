@@ -27,40 +27,53 @@ var (
 )
 
 type Watcher struct {
-	mu                sync.Mutex
-	socketPath        string
-	defaultNetwork    string
-	exposedByDefault  bool
-	enableDocker      bool
-	enableSwarm       bool
-	defaultRule       string
-	lastInternalNets  map[string]bool
-	hasInternalNets   bool
-	lastDockerDyn     *config.DynamicConfig
-	hasDockerSnapshot bool
-	lastSwarmDyn      *config.DynamicConfig
-	hasSwarmSnapshot  bool
-	client            *http.Client
-	streamClient      *http.Client
+	mu                     sync.Mutex
+	socketPath             string
+	defaultNetwork         string
+	dockerNetwork          string
+	swarmNetwork           string
+	exposedByDefault       bool
+	dockerExposedByDefault bool
+	swarmExposedByDefault  bool
+	enableDocker           bool
+	enableSwarm            bool
+	defaultRule            string
+	lastInternalNets       map[string]bool
+	hasInternalNets        bool
+	lastProxyNets          map[string]bool
+	lastDockerDyn          *config.DynamicConfig
+	hasDockerSnapshot      bool
+	lastSwarmDyn           *config.DynamicConfig
+	hasSwarmSnapshot       bool
+	client                 *http.Client
+	streamClient           *http.Client
 }
 
 type Options struct {
-	SocketPath       string
-	DefaultNetwork   string
-	ExposedByDefault bool
-	EnableDocker     bool
-	EnableSwarm      bool
-	DefaultRule      string
+	SocketPath             string
+	DefaultNetwork         string
+	DockerNetwork          string
+	SwarmNetwork           string
+	ExposedByDefault       bool
+	DockerExposedByDefault bool
+	SwarmExposedByDefault  bool
+	EnableDocker           bool
+	EnableSwarm            bool
+	DefaultRule            string
 }
 
 func (w *Watcher) Options() Options {
 	return Options{
-		SocketPath:       w.socketPath,
-		DefaultNetwork:   w.defaultNetwork,
-		ExposedByDefault: w.exposedByDefault,
-		EnableDocker:     w.enableDocker,
-		EnableSwarm:      w.enableSwarm,
-		DefaultRule:      w.defaultRule,
+		SocketPath:             w.socketPath,
+		DefaultNetwork:         w.defaultNetwork,
+		DockerNetwork:          w.dockerNetwork,
+		SwarmNetwork:           w.swarmNetwork,
+		ExposedByDefault:       w.exposedByDefault,
+		DockerExposedByDefault: w.dockerExposedByDefault,
+		SwarmExposedByDefault:  w.swarmExposedByDefault,
+		EnableDocker:           w.enableDocker,
+		EnableSwarm:            w.enableSwarm,
+		DefaultRule:            w.defaultRule,
 	}
 }
 
@@ -73,6 +86,16 @@ func NewWatcher(opts Options) *Watcher {
 	if opts.DefaultNetwork == "" {
 		opts.DefaultNetwork = "dokploy-network"
 	}
+	dockerNet := opts.DockerNetwork
+	if dockerNet == "" {
+		dockerNet = opts.DefaultNetwork
+	}
+	swarmNet := opts.SwarmNetwork
+	if swarmNet == "" {
+		swarmNet = opts.DefaultNetwork
+	}
+	dockerExposed := opts.DockerExposedByDefault || (!opts.SwarmExposedByDefault && opts.ExposedByDefault)
+	swarmExposed := opts.SwarmExposedByDefault || (!opts.DockerExposedByDefault && opts.ExposedByDefault)
 
 	dial := func(ctx context.Context, _, _ string) (net.Conn, error) {
 		d := net.Dialer{Timeout: 5 * time.Second}
@@ -80,12 +103,16 @@ func NewWatcher(opts Options) *Watcher {
 	}
 
 	return &Watcher{
-		socketPath:       sock,
-		defaultNetwork:   opts.DefaultNetwork,
-		exposedByDefault: opts.ExposedByDefault,
-		enableDocker:     opts.EnableDocker,
-		enableSwarm:      opts.EnableSwarm,
-		defaultRule:      opts.DefaultRule,
+		socketPath:             sock,
+		defaultNetwork:         opts.DefaultNetwork,
+		dockerNetwork:          dockerNet,
+		swarmNetwork:           swarmNet,
+		exposedByDefault:       opts.ExposedByDefault,
+		dockerExposedByDefault: dockerExposed,
+		swarmExposedByDefault:  swarmExposed,
+		enableDocker:           opts.EnableDocker,
+		enableSwarm:            opts.EnableSwarm,
+		defaultRule:            opts.DefaultRule,
 		client: &http.Client{
 			Timeout: 10 * time.Second,
 			Transport: &http.Transport{
@@ -167,20 +194,20 @@ func (w *Watcher) Watch(ctx context.Context, onChange func()) {
 	endpoint := "http://docker/events?filters=" + filters
 	backoff := time.Second
 
-	firstConnect := true
+	needsResync := false
 	for {
 		if ctx.Err() != nil {
 			return
 		}
 		started := time.Now()
-		connected, _ := w.streamEvents(ctx, endpoint, onChange, !firstConnect)
+		connected, _ := w.streamEvents(ctx, endpoint, onChange, needsResync)
 		if ctx.Err() != nil {
 			return
 		}
-		if connected {
-			firstConnect = false
-		}
-		if time.Since(started) > 30*time.Second {
+		// Any failed connect or dropped stream requires an immediate resync on the next successful connection
+		// (including recovering from a Docker outage at controller startup).
+		needsResync = true
+		if connected && time.Since(started) > 30*time.Second {
 			backoff = time.Second
 		}
 		select {
@@ -239,7 +266,7 @@ func (w *Watcher) streamEvents(ctx context.Context, endpoint string, onChange fu
 			continue
 		}
 		// Skip container events for unlabeled containers when exposedByDefault=false to avoid churn during builds/crons.
-		if evt.Type == "container" && !w.exposedByDefault && len(evt.Actor.Attributes) > 0 {
+		if evt.Type == "container" && !w.dockerExposedByDefault && len(evt.Actor.Attributes) > 0 {
 			if !isEnabled(evt.Actor.Attributes, false) {
 				continue
 			}
@@ -288,10 +315,13 @@ func (w *Watcher) Discover(ctx context.Context) (*config.DynamicConfig, []string
 			if w.hasDockerSnapshot && w.lastDockerDyn != nil {
 				config.MergeDynamic(out, w.lastDockerDyn, "docker")
 			}
+			if len(w.lastProxyNets) > 0 {
+				proxyNets = w.lastProxyNets
+			}
 			w.mu.Unlock()
 		} else {
 			dockerDoc := config.NewDynamicConfig()
-			proxyNets = detectProxyNetworks(containers, w.defaultNetwork)
+			proxyNets = detectProxyNetworks(containers, w.dockerNetwork)
 			sort.Slice(containers, func(i, j int) bool { return containers[i].ID < containers[j].ID })
 			for _, c := range containers {
 				if strings.ToLower(c.State) != "running" {
@@ -301,10 +331,10 @@ func (w *Watcher) Discover(ctx context.Context) (*config.DynamicConfig, []string
 				if strings.Contains(strings.ToLower(c.Status), "(unhealthy)") {
 					continue
 				}
-				if !isEnabled(c.Labels, w.exposedByDefault) {
+				if !isEnabled(c.Labels, w.dockerExposedByDefault) {
 					continue
 				}
-				targetNet, explicitNet := w.resolveNetworkName(c.Labels, "traefik.docker.network")
+				targetNet, explicitNet := w.resolveNetworkName(c.Labels, "traefik.docker.network", w.dockerNetwork)
 				ip := pickContainerIP(c, targetNet, explicitNet, netInv.internalByName, proxyNets)
 				if ip == "" {
 					continue
@@ -317,6 +347,9 @@ func (w *Watcher) Discover(ctx context.Context) (*config.DynamicConfig, []string
 			w.mu.Lock()
 			w.lastDockerDyn = dockerDoc
 			w.hasDockerSnapshot = true
+			if len(proxyNets) > 0 {
+				w.lastProxyNets = proxyNets
+			}
 			w.mu.Unlock()
 			config.MergeDynamic(out, dockerDoc, "docker")
 		}
@@ -332,8 +365,26 @@ discoverSwarm:
 			w.mu.Unlock()
 			return out, errs
 		}
-		if len(proxyNets) == 0 && w.defaultNetwork != "" {
-			proxyNets = map[string]bool{w.defaultNetwork: true}
+		// In Swarm-only mode (enableDocker == false), still discover the proxy's actual attached networks
+		// so secondary shared overlay networks work and non-routable system networks are excluded.
+		if len(proxyNets) == 0 {
+			if containers, cErr := w.listContainers(ctx); cErr == nil {
+				proxyNets = detectProxyNetworks(containers, w.swarmNetwork)
+				if len(proxyNets) > 0 {
+					w.mu.Lock()
+					w.lastProxyNets = proxyNets
+					w.mu.Unlock()
+				}
+			} else {
+				w.mu.Lock()
+				if len(w.lastProxyNets) > 0 {
+					proxyNets = w.lastProxyNets
+				}
+				w.mu.Unlock()
+			}
+		}
+		if len(proxyNets) == 0 && w.swarmNetwork != "" {
+			proxyNets = map[string]bool{w.swarmNetwork: true}
 		}
 		services, err := w.listSwarmServices(ctx)
 		if err != nil {
@@ -349,7 +400,7 @@ discoverSwarm:
 			swarmDoc := config.NewDynamicConfig()
 			sort.Slice(services, func(i, j int) bool { return services[i].ID < services[j].ID })
 			for _, svc := range services {
-				if !isEnabled(svc.Spec.Labels, w.exposedByDefault) {
+				if !isEnabled(svc.Spec.Labels, w.swarmExposedByDefault) {
 					continue
 				}
 				// In Docker Swarm, service name resolves via Docker embedded DNS (127.0.0.11) on overlay networks.
@@ -357,7 +408,7 @@ discoverSwarm:
 				if host == "" {
 					continue
 				}
-				targetNet, explicitNet := w.resolveNetworkName(svc.Spec.Labels, "traefik.swarm.network")
+				targetNet, explicitNet := w.resolveNetworkName(svc.Spec.Labels, "traefik.swarm.network", w.swarmNetwork)
 				if !swarmServiceHasAllowedNetwork(svc, targetNet, explicitNet, netInv, proxyNets) {
 					continue
 				}
@@ -473,8 +524,20 @@ func (w *Watcher) listNetworkInventory(ctx context.Context) (networkInventory, e
 	return inv, nil
 }
 
+// isSystemNonRoutableNetwork excludes Docker/Swarm control networks (ingress routing mesh,
+// docker_gwbridge, host, none) that never provide service-to-service proxy routing and must never
+// bypass internal-network isolation.
+func isSystemNonRoutableNetwork(name string) bool {
+	switch strings.ToLower(strings.TrimSpace(name)) {
+	case "ingress", "docker_gwbridge", "host", "none":
+		return true
+	default:
+		return false
+	}
+}
+
 // swarmServiceHasAllowedNetwork verifies that a Swarm service (VIP or DNSRR) is attached to
-// at least one non-internal network shared with the proxy (honoring explicit network labels).
+// at least one non-internal, routable network shared with the proxy (honoring explicit network labels).
 func swarmServiceHasAllowedNetwork(svc swarmService, preferredNet string, explicitNet bool, inv networkInventory, proxyNets map[string]bool) bool {
 	var attached []string
 	seen := make(map[string]bool)
@@ -501,7 +564,7 @@ func swarmServiceHasAllowedNetwork(svc swarmService, preferredNet string, explic
 		if mapped, ok := inv.nameByID[ref]; ok {
 			name = mapped
 		}
-		if inv.internalByID[ref] || inv.internalByName[name] {
+		if isSystemNonRoutableNetwork(name) || inv.internalByID[ref] || inv.internalByName[name] {
 			continue
 		}
 		if explicitNet {
@@ -512,17 +575,26 @@ func swarmServiceHasAllowedNetwork(svc swarmService, preferredNet string, explic
 			}
 			continue
 		}
-		if len(proxyNets) == 0 || proxyNets[name] || name == preferredNet {
+		if len(proxyNets) == 0 || proxyNets[name] {
 			return true
 		}
 	}
 	return false
 }
 
-// detectProxyNetworks discovers the Docker networks attached to this proxy container so we never
+// detectProxyNetworks discovers the routable Docker networks attached to this proxy container so we never
 // route to containers on isolated networks that HAProxy cannot (and must not) reach.
 // Fails closed to defaultNetwork when self-identity cannot be resolved.
 func detectProxyNetworks(containers []dockerContainer, defaultNetwork string) map[string]bool {
+	extractRoutable := func(c dockerContainer) map[string]bool {
+		nets := make(map[string]bool, len(c.NetworkSettings.Networks))
+		for name := range c.NetworkSettings.Networks {
+			if !isSystemNonRoutableNetwork(name) {
+				nets[name] = true
+			}
+		}
+		return nets
+	}
 	candidates := selfContainerIDCandidates()
 	// First pass: prefer exact 64-char container ID matches (never ambiguous).
 	for _, id := range candidates {
@@ -531,11 +603,7 @@ func detectProxyNetworks(containers []dockerContainer, defaultNetwork string) ma
 		}
 		for _, c := range containers {
 			if c.ID == id {
-				nets := make(map[string]bool, len(c.NetworkSettings.Networks))
-				for name := range c.NetworkSettings.Networks {
-					nets[name] = true
-				}
-				if len(nets) > 0 {
+				if nets := extractRoutable(c); len(nets) > 0 {
 					return nets
 				}
 			}
@@ -548,17 +616,13 @@ func detectProxyNetworks(containers []dockerContainer, defaultNetwork string) ma
 		}
 		for _, c := range containers {
 			if strings.HasPrefix(c.ID, id) {
-				nets := make(map[string]bool, len(c.NetworkSettings.Networks))
-				for name := range c.NetworkSettings.Networks {
-					nets[name] = true
-				}
-				if len(nets) > 0 {
+				if nets := extractRoutable(c); len(nets) > 0 {
 					return nets
 				}
 			}
 		}
 	}
-	if defaultNetwork != "" {
+	if defaultNetwork != "" && !isSystemNonRoutableNetwork(defaultNetwork) {
 		return map[string]bool{defaultNetwork: true}
 	}
 	return nil
@@ -588,24 +652,27 @@ func selfContainerIDCandidates() []string {
 	return out
 }
 
-func (w *Watcher) resolveNetworkName(labels map[string]string, labelKey string) (string, bool) {
+func (w *Watcher) resolveNetworkName(labels map[string]string, labelKey, fallbackNet string) (string, bool) {
 	if v := strings.TrimSpace(labels["haproxy.network"]); v != "" {
 		return v, true
 	}
 	if v := strings.TrimSpace(labels[labelKey]); v != "" {
 		return v, true
 	}
+	if fallbackNet != "" {
+		return fallbackNet, false
+	}
 	return w.defaultNetwork, false
 }
 
 // pickContainerIP enforces strict network isolation:
-// 1. Never selects an IP from any Docker network marked `internal: true`.
+// 1. Never selects an IP from any Docker network marked `internal: true` or non-routable system networks.
 // 2. If the container explicitly pinned `traefik.docker.network` / `haproxy.network`, strictly requires that network.
 // 3. Otherwise prefers defaultNetwork (`dokploy-network`), and falls back ONLY to non-internal networks
 //    shared with the proxy container (preserving Dokploy `isolatedDeployment` networks while isolating internal-only containers).
 func pickContainerIP(c dockerContainer, preferredNetwork string, explicitNetwork bool, internalNets, proxyNets map[string]bool) string {
 	isAllowedNet := func(name string) bool {
-		if internalNets[name] {
+		if isSystemNonRoutableNetwork(name) || internalNets[name] {
 			return false
 		}
 		if len(proxyNets) > 0 && !proxyNets[name] {
@@ -655,12 +722,18 @@ func pickContainerIP(c dockerContainer, preferredNetwork string, explicitNetwork
 }
 
 func pickDefaultPort(ports []dockerPort) int {
+	minPort := 0
 	for _, p := range ports {
 		if p.Type == "" || p.Type == "tcp" {
-			if p.PrivatePort > 0 {
-				return p.PrivatePort
+			if p.PrivatePort > 0 && p.PrivatePort <= 65535 {
+				if minPort == 0 || p.PrivatePort < minPort {
+					minPort = p.PrivatePort
+				}
 			}
 		}
+	}
+	if minPort > 0 {
+		return minPort
 	}
 	return 80
 }
@@ -794,7 +867,7 @@ func ParseLabels(resourceName, targetHost string, defaultPort int, labels map[st
 				}
 				switch rest {
 				case "loadbalancer.server.port":
-					if p, err := strconv.Atoi(val); err == nil && p > 0 {
+					if p, err := strconv.Atoi(val); err == nil && p > 0 && p <= 65535 {
 						svcPorts[name] = p
 					}
 				case "loadbalancer.server.scheme":

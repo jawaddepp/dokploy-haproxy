@@ -334,3 +334,133 @@ func TestPositiveDurationsChunkedMatchersAndValidMapHost(t *testing.T) {
 		}
 	}
 }
+
+func TestDeepAuditCompilerHardening(t *testing.T) {
+	if got := NormalizeHostASCII("Panel.Example.COM."); got != "panel.example.com" {
+		t.Fatalf("trailing dot not stripped: %q", got)
+	}
+	if ValidateHostname("example.com:8080") {
+		t.Fatalf("unbracketed host:port must be rejected by ValidateHostname")
+	}
+	if !ValidateHostname("2001:db8::1") || !ValidateHostname("[2001:db8::1]") {
+		t.Fatalf("valid IPv6 literals should pass ValidateHostname")
+	}
+	longComp := "compression type " + strings.Repeat("text/plain ", 50)
+	if _, err := SanitizeCustomDefaultsDirective(longComp); err == nil {
+		t.Fatalf("overlong CustomDefaults directive must be rejected")
+	}
+
+	static := &config.StaticConfig{
+		EntryPoints: map[string]*config.EntryPoint{
+			"web":       {Address: ":80"},
+			"websecure": {Address: ":443"},
+		},
+	}
+	dyn := config.NewDynamicConfig()
+	dyn.HTTP.Services["dokploy-service-app@file"] = &config.HTTPService{
+		Provider:     "file",
+		LoadBalancer: &config.HTTPLoadBalancer{Servers: []config.HTTPServer{{URL: "http://dokploy:3000"}}},
+	}
+	dyn.HTTP.Routers["dokploy-router-app@file"] = &config.HTTPRouter{
+		Provider:    "file",
+		EntryPoints: []string{"web"},
+		Rule:        "Host(`panel.example.com`)",
+		Service:     "dokploy-service-app",
+	}
+	dyn.HTTP.Services["multi@file"] = &config.HTTPService{
+		Provider: "file",
+		LoadBalancer: &config.HTTPLoadBalancer{
+			PassHostHeader: config.BoolPtr(false),
+			Servers: []config.HTTPServer{
+				{URL: "http://a.internal:8080", Weight: 1},
+				{URL: "http://b.internal:8080", Weight: 2},
+			},
+		},
+	}
+	dyn.HTTP.Middlewares["empty-redir@file"] = &config.HTTPMiddleware{
+		Provider:      "file",
+		RedirectRegex: &config.RedirectRegexMW{Regex: "^/old", Replacement: ""},
+	}
+	dyn.HTTP.Middlewares["all-excl-comp@file"] = &config.HTTPMiddleware{
+		Provider: "file",
+		Compress: &config.CompressMW{
+			ExcludedContentTypes: []string{
+				"text/html", "text/plain", "text/css", "text/javascript", "text/xml",
+				"application/javascript", "application/x-javascript", "application/json",
+				"application/xml", "application/rss+xml", "application/atom+xml",
+				"application/wasm", "image/svg+xml", "font/ttf", "font/otf",
+				"application/vnd.ms-fontobject",
+			},
+		},
+	}
+	dyn.HTTP.Middlewares["hdrs@file"] = &config.HTTPMiddleware{
+		Provider: "file",
+		Headers: &config.HeadersMW{
+			SSLRedirect:                  true,
+			STSSeconds:                   31536000,
+			AccessControlAllowOriginList: []string{"https://app.example.com"},
+		},
+	}
+	dyn.HTTP.Middlewares["spr@file"] = &config.HTTPMiddleware{
+		Provider:         "file",
+		StripPrefixRegex: &config.StripPrefixRegexMW{Regex: []string{"/v(1|2)/{id:[0-9]{1,4}}", "/api"}},
+	}
+	dyn.HTTP.Routers["app@file"] = &config.HTTPRouter{
+		Provider:    "file",
+		EntryPoints: []string{"web"},
+		Rule:        "Host(`app.example.com`)",
+		Service:     "multi",
+		Middlewares: []string{"empty-redir", "all-excl-comp", "hdrs", "spr"},
+	}
+	// TCP router attempting L7 HTTP matcher MUST be rejected (including its backend).
+	dyn.TCP.Services["tcpsvc@file"] = &config.TCPService{
+		Provider:     "file",
+		LoadBalancer: &config.TCPLoadBalancer{Servers: []config.TCPServer{{Address: "10.0.0.5:5432"}}},
+	}
+	dyn.TCP.Routers["bad-l7-tcp@file"] = &config.TCPRouter{
+		Provider:    "file",
+		EntryPoints: []string{"websecure"},
+		Rule:        "HostSNI(`db.example.com`) && Header(`X-Hack`, `1`)",
+		Service:     "tcpsvc",
+		TLS:         &config.TCPRouterTLS{Passthrough: true},
+	}
+	// Untrusted Docker SNI passthrough with non-HostSNI/ClientIP matcher MUST be rejected.
+	dyn.TCP.Routers["bad-untrusted-sni@docker"] = &config.TCPRouter{
+		Provider:    "docker",
+		EntryPoints: []string{"websecure"},
+		Rule:        "HostSNI(`evil.example.com`) && Method(`GET`)",
+		Service:     "tcpsvc@file",
+		TLS:         &config.TCPRouterTLS{Passthrough: true},
+	}
+
+	res, err := Compile(static, dyn, config.DefaultTuning(), Options{
+		StealthDropUnmatched: true,
+		StealthAllowWebhooks: true,
+		StealthEntryPath:     "secretPath1234",
+		StealthGateCookie:    "gateToken1234",
+	})
+	if err != nil {
+		t.Fatalf("Compile failed: %v", err)
+	}
+	for _, needle := range []string{
+		`acl __stealth_wh_deploy path_reg ^/api/deploy/(compose/)?([A-Za-z0-9_~-][A-Za-z0-9._~-]*|\.[A-Za-z0-9_~-][A-Za-z0-9._~-]*|\.\.[A-Za-z0-9._~-]+)$`,
+		"compression type application/x-dokploy-no-compress",
+		"req.fhdr(Origin) -m str -- https://app.example.com",
+		"{ req.fhdr_cnt(Origin) eq 1 }",
+		"http-request redirect scheme https code 301 if !{ ssl_fc } !{ req.hdr(X-Forwarded-Proto) -i https }",
+		"http-request set-var(txn.hsts_https) int(1) if { ssl_fc } || { req.hdr(X-Forwarded-Proto) -i https }",
+		"http-response set-header Strict-Transport-Security \"max-age=31536000\" if { var(txn.hsts_https) -m int eq 1 }",
+		"^(?:/v(?:1|2)/(?:[0-9]{1,4}))(.*)",
+		"check inter 5s fall 2 rise 1",
+		"{ var(txn.rr) -m int lt 1 }",
+	} {
+		if !strings.Contains(res.Config, needle) {
+			t.Errorf("expected %q in config:\n%s", needle, res.Config)
+		}
+	}
+	for _, forbidden := range []string{"be_tcp_bad-l7-tcp", "be_tcp_bad-untrusted-sni"} {
+		if strings.Contains(res.Config, forbidden) {
+			t.Errorf("unexpected %q leaked into config:\n%s", forbidden, res.Config)
+		}
+	}
+}

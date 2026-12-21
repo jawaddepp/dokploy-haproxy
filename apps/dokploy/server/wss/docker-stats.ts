@@ -12,7 +12,13 @@ import { WebSocketServer } from "ws";
 import { canAccessDockerOverWss, isServiceContainerName } from "./authorize";
 import { findServiceAppName } from "./container-ownership";
 import { hasPlanOverWss, isSignInBlockedOverWss } from "./plan";
-import { handleWssConnection, parseWssRequestUrl } from "./utils";
+import {
+	handleWssConnection,
+	isAllowedWssOrigin,
+	markUpgradeHandled,
+	parseWssRequestUrl,
+	rejectUpgrade,
+} from "./utils";
 
 type AppType = "application" | "stack" | "docker-compose";
 const VALID_APP_TYPES = new Set<AppType>([
@@ -49,6 +55,7 @@ const findRemoteSwarmNode = async (
 	try {
 		const { stdout } = await execAsync(
 			`docker service ps ${quote([serviceName])} --filter "desired-state=running" --no-trunc --format '{"ID":"{{.ID}}","Node":"{{.Node}}","CurrentState":"{{.CurrentState}}"}'`,
+			{ timeout: 10_000 },
 		);
 
 		for (const line of stdout.trim().split("\n")) {
@@ -78,7 +85,7 @@ export const setupDockerStatsMonitoringSocketServer = (
 	server.on("upgrade", (req, socket, head) => {
 		const url = parseWssRequestUrl(req);
 		if (!url) {
-			socket.destroy();
+			rejectUpgrade(socket, 400, "Bad Request");
 			return;
 		}
 		const { pathname } = url;
@@ -87,6 +94,11 @@ export const setupDockerStatsMonitoringSocketServer = (
 			return;
 		}
 		if (pathname === "/listen-docker-stats-monitoring") {
+			markUpgradeHandled(socket);
+			if (!isAllowedWssOrigin(req)) {
+				rejectUpgrade(socket, 403, "Forbidden");
+				return;
+			}
 			wssTerm.handleUpgrade(req, socket, head, function done(ws) {
 				wssTerm.emit("connection", ws, req);
 			});
@@ -188,10 +200,13 @@ interface StatsTopicKey {
 interface StatsTopic {
 	subscribers: Set<import("ws").WebSocket>;
 	intervalId: ReturnType<typeof setInterval>;
+	heartbeatId: ReturnType<typeof setInterval>;
 	isPolling: boolean;
 }
 
 const MAX_WS_BUFFERED_BYTES = 1_000_000;
+const STATS_HEARTBEAT_MS = 30_000;
+const wsAliveState = new WeakMap<import("ws").WebSocket, boolean>();
 
 const subscribeStatsTopic = (
 	activeStatsTopics: Map<string, StatsTopic>,
@@ -205,6 +220,23 @@ const subscribeStatsTopic = (
 		const newTopic: StatsTopic = {
 			subscribers: new Set(),
 			isPolling: false,
+			heartbeatId: setInterval(() => {
+				for (const client of Array.from(newTopic.subscribers)) {
+					if (client.readyState !== client.OPEN) {
+						continue;
+					}
+					if (wsAliveState.get(client) === false) {
+						client.terminate();
+						continue;
+					}
+					wsAliveState.set(client, false);
+					try {
+						client.ping();
+					} catch {
+						client.terminate();
+					}
+				}
+			}, STATS_HEARTBEAT_MS),
 			intervalId: setInterval(async () => {
 				if (newTopic.isPolling || newTopic.subscribers.size === 0) {
 					return;
@@ -273,6 +305,7 @@ const subscribeStatsTopic = (
 						}
 						const { stdout, stderr } = await execAsync(
 							`docker stats ${container.Id} --no-stream --format '{"BlockIO":"{{.BlockIO}}","CPUPerc":"{{.CPUPerc}}","Container":"{{.Container}}","ID":"{{.ID}}","MemPerc":"{{.MemPerc}}","MemUsage":"{{.MemUsage}}","Name":"{{.Name}}","NetIO":"{{.NetIO}}"}'`,
+							{ timeout: 10_000 },
 						);
 						if (stderr) {
 							console.error("Docker stats error:", stderr);
@@ -308,6 +341,10 @@ const subscribeStatsTopic = (
 		topic = newTopic;
 	}
 
+	wsAliveState.set(ws, true);
+	ws.on("pong", () => {
+		wsAliveState.set(ws, true);
+	});
 	topic.subscribers.add(ws);
 	const currentTopic = topic;
 	let unsubscribed = false;
@@ -317,6 +354,7 @@ const subscribeStatsTopic = (
 		currentTopic.subscribers.delete(ws);
 		if (currentTopic.subscribers.size === 0) {
 			clearInterval(currentTopic.intervalId);
+			clearInterval(currentTopic.heartbeatId);
 			if (activeStatsTopics.get(topicKey) === currentTopic) {
 				activeStatsTopics.delete(topicKey);
 			}

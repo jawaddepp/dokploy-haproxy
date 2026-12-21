@@ -31,14 +31,20 @@ import (
 )
 
 const (
-	InternalTokenHeader = "X-Dokploy-Internal-Token"
-	maxUsersFileBytes   = 1024 * 1024
+	InternalTokenHeader     = "X-Dokploy-Internal-Token"
+	maxUsersFileBytes       = 1024 * 1024
+	maxBasicAuthPasswordLen = 256
+	maxForwardAuthDenyBody  = 8192
 )
 
+type forwardAuthCtxKey struct{}
+
 var (
-	validACMETokenRe = regexp.MustCompile(`^[A-Za-z0-9_\-]{1,256}$`)
-	// Dummy bcrypt cost-10 hash used to equalize timing when a username is not found.
+	validACMETokenRe   = regexp.MustCompile(`^[A-Za-z0-9_\-]{1,256}$`)
+	validHeaderFieldRe = regexp.MustCompile(`^[A-Za-z0-9\-_]{1,128}$`)
+	// Dummy hashes matching each supported htpasswd family to equalize timing against username enumeration.
 	dummyBcryptHash = []byte("$2a$10$7EqJtq98hPqEX7fNZaFWoOhi5E2I7sH9A8vQ5nZ9lF1K3jX6e9G2S")
+	dummyAPR1Salt   = "Dokploy1"
 	hopByHopHeaders = map[string]bool{
 		"connection":               true,
 		"keep-alive":               true,
@@ -55,7 +61,64 @@ var (
 		"x-dokploy-scheme":         true,
 		"x-dokploy-host":           true,
 	}
+	// Headers that forwardAuth authResponseHeadersRegex MUST NEVER strip or overwrite on incoming requests.
+	protectedRequestHeaders = map[string]bool{
+		"connection":          true,
+		"keep-alive":          true,
+		"proxy-authenticate":  true,
+		"proxy-authorization": true,
+		"te":                  true,
+		"trailer":             true,
+		"transfer-encoding":   true,
+		"upgrade":             true,
+		"content-length":      true,
+		"host":                true,
+		"cookie":              true,
+		"x-forwarded-for":     true,
+		"x-forwarded-proto":   true,
+		"x-forwarded-host":    true,
+		"x-forwarded-port":    true,
+		"x-real-ip":           true,
+		"forwarded":           true,
+	}
+	framingOnlyHeaders = map[string]bool{
+		"connection":          true,
+		"keep-alive":          true,
+		"proxy-authenticate":  true,
+		"proxy-authorization": true,
+		"te":                  true,
+		"trailer":             true,
+		"transfer-encoding":   true,
+		"upgrade":             true,
+		"content-length":      true,
+		"host":                true,
+	}
+	blockedMetadataNets = func() []*net.IPNet {
+		cidrs := []string{
+			"fd00:ec2::254/128",  // AWS IPv6 IMDS
+			"100.100.100.200/32", // Alibaba Cloud IMDS
+		}
+		out := make([]*net.IPNet, 0, len(cidrs))
+		for _, c := range cidrs {
+			if _, n, err := net.ParseCIDR(c); err == nil {
+				out = append(out, n)
+			}
+		}
+		return out
+	}()
+	cgnatNet = func() *net.IPNet {
+		_, n, _ := net.ParseCIDR("100.64.0.0/10")
+		return n
+	}()
 )
+
+func isProtectedHeaderName(lh string) bool {
+	return protectedRequestHeaders[lh] || strings.HasPrefix(lh, "x-dokploy-")
+}
+
+func isFramingHeaderName(lh string) bool {
+	return framingOnlyHeaders[lh] || strings.HasPrefix(lh, "x-dokploy-")
+}
 
 type cachedUsersFile struct {
 	size        int64
@@ -73,6 +136,7 @@ type Server struct {
 	basicAuths              map[string]*config.BasicAuthMW
 	basicAuthsDigest        string
 	forwardAuths            map[string]*config.ForwardAuthMW
+	forwardAuthProviders    map[string]string
 	fwdRegexes              map[string]*regexp.Regexp
 	fwdRegexErrs            map[string]error
 	errorsMWs               map[string]*config.ErrorsMW
@@ -102,20 +166,21 @@ func NewServerWithToken(addr, internalToken string) *Server {
 	noRedirect := func(*http.Request, []*http.Request) error {
 		return http.ErrUseLastResponse
 	}
-	semSize := runtime.GOMAXPROCS(0)
-	if semSize < 2 {
-		semSize = 2
+	semSize := runtime.GOMAXPROCS(0) * 2
+	if semSize < 4 {
+		semSize = 4
 	}
-	if semSize > 8 {
-		semSize = 8
+	if semSize > 16 {
+		semSize = 16
 	}
 	s := &Server{
-		addr:            addr,
-		internalToken:   internalToken,
-		AllowedUsersDir: "/etc/dokploy/traefik/dynamic",
-		basicAuths:      make(map[string]*config.BasicAuthMW),
-		forwardAuths:    make(map[string]*config.ForwardAuthMW),
-		fwdRegexes:      make(map[string]*regexp.Regexp),
+		addr:                 addr,
+		internalToken:        internalToken,
+		AllowedUsersDir:      "/etc/dokploy/traefik/dynamic",
+		basicAuths:           make(map[string]*config.BasicAuthMW),
+		forwardAuths:         make(map[string]*config.ForwardAuthMW),
+		forwardAuthProviders: make(map[string]string),
+		fwdRegexes:           make(map[string]*regexp.Regexp),
 		fwdRegexErrs:    make(map[string]error),
 		errorsMWs:       make(map[string]*config.ErrorsMW),
 		acmeTokens:      make(map[string]string),
@@ -149,10 +214,28 @@ func NewServerWithToken(addr, internalToken string) *Server {
 	return s
 }
 
+func isBlockedForwardAuthHost(host string, untrustedProvider bool) bool {
+	h := strings.TrimRight(strings.ToLower(strings.TrimSpace(host)), ".")
+	if h == "" || h == "metadata.google.internal" || h == "metadata" {
+		return true
+	}
+	if untrustedProvider {
+		switch h {
+		case "dokploy", "tasks.dokploy", "dokploy-haproxy", "dokploy-traefik", "dokploy-postgres", "tasks.dokploy-postgres":
+			return true
+		}
+	}
+	return false
+}
+
 func (s *Server) safeForwardAuthDialContext(ctx context.Context, network, addr string) (net.Conn, error) {
 	host, port, err := net.SplitHostPort(addr)
 	if err != nil {
 		return nil, err
+	}
+	untrustedProvider, _ := ctx.Value(forwardAuthCtxKey{}).(bool)
+	if isBlockedForwardAuthHost(host, untrustedProvider) {
+		return nil, fmt.Errorf("forwardAuth target host %q is blocked", host)
 	}
 	ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
 	if err != nil {
@@ -165,7 +248,7 @@ func (s *Server) safeForwardAuthDialContext(ctx context.Context, network, addr s
 	var lastErr error
 	for _, ipAddr := range ips {
 		ip := ipAddr.IP
-		if isBlockedForwardAuthIP(ip, s.AllowLoopbackForTesting) {
+		if isBlockedForwardAuthIPForProvider(ip, s.AllowLoopbackForTesting, untrustedProvider) {
 			lastErr = fmt.Errorf("forwardAuth target IP %s is blocked", ip.String())
 			continue
 		}
@@ -182,14 +265,28 @@ func (s *Server) safeForwardAuthDialContext(ctx context.Context, network, addr s
 }
 
 func isBlockedForwardAuthIP(ip net.IP, allowLoopback bool) bool {
+	return isBlockedForwardAuthIPForProvider(ip, allowLoopback, false)
+}
+
+func isBlockedForwardAuthIPForProvider(ip net.IP, allowLoopback, blockPrivate bool) bool {
 	if ip == nil {
 		return true
 	}
 	if ip.IsUnspecified() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsMulticast() {
 		return true
 	}
+	for _, mnet := range blockedMetadataNets {
+		if mnet.Contains(ip) {
+			return true
+		}
+	}
 	if !allowLoopback && ip.IsLoopback() {
 		return true
+	}
+	if blockPrivate && !allowLoopback {
+		if ip.IsPrivate() || (cgnatNet != nil && cgnatNet.Contains(ip)) {
+			return true
+		}
 	}
 	return false
 }
@@ -197,6 +294,7 @@ func isBlockedForwardAuthIP(ip net.IP, allowLoopback bool) bool {
 func (s *Server) UpdateMiddlewares(dyn *config.DynamicConfig) {
 	basic := make(map[string]*config.BasicAuthMW)
 	fwd := make(map[string]*config.ForwardAuthMW)
+	fwdProv := make(map[string]string)
 	fwdRx := make(map[string]*regexp.Regexp)
 	fwdRxErr := make(map[string]error)
 	errs := make(map[string]*config.ErrorsMW)
@@ -211,6 +309,7 @@ func (s *Server) UpdateMiddlewares(dyn *config.DynamicConfig) {
 			}
 			if mw.ForwardAuth != nil {
 				fwd[name] = mw.ForwardAuth
+				fwdProv[name] = mw.Provider
 				if mw.ForwardAuth.AuthResponseHeadersRegex != "" {
 					// Always compile case-insensitively because Go canonicalizes HTTP header names.
 					rx, err := regexp.Compile("(?i)" + mw.ForwardAuth.AuthResponseHeadersRegex)
@@ -232,6 +331,7 @@ func (s *Server) UpdateMiddlewares(dyn *config.DynamicConfig) {
 	s.mu.Lock()
 	s.basicAuths = basic
 	s.forwardAuths = fwd
+	s.forwardAuthProviders = fwdProv
 	s.fwdRegexes = fwdRx
 	s.fwdRegexErrs = fwdRxErr
 	s.errorsMWs = errs
@@ -377,12 +477,13 @@ func (s *Server) handleBasicAuth(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("X-Auth-Realm", realm)
 
 	username, password, ok := r.BasicAuth()
-	if !ok {
+	if !ok || len(password) > maxBasicAuthPasswordLen {
 		w.WriteHeader(http.StatusUnauthorized)
 		return
 	}
 
-	cacheKey := hashKey(mwName, username+"\x00"+password)
+	fileStamp := s.usersFileStamp(mw.UsersFile)
+	cacheKey := hashKey(mwName+"\x00"+fileStamp, username+"\x00"+password)
 	s.mu.RLock()
 	ce, hit := s.cache[cacheKey]
 	s.mu.RUnlock()
@@ -403,13 +504,20 @@ func (s *Server) handleBasicAuth(w http.ResponseWriter, r *http.Request) {
 	entries := s.collectBasicAuthUsers(mw)
 	matched := false
 	userFound := false
+	hasBcrypt := false
+	hasAPR1 := false
 	for _, entry := range entries {
 		idx := strings.IndexByte(entry, ':')
 		if idx <= 0 {
 			continue
 		}
 		u := entry[:idx]
-		hash := entry[idx+1:]
+		hash := strings.ReplaceAll(strings.TrimSpace(entry[idx+1:]), "$$", "$")
+		if strings.HasPrefix(hash, "$2a$") || strings.HasPrefix(hash, "$2b$") || strings.HasPrefix(hash, "$2y$") {
+			hasBcrypt = true
+		} else if strings.HasPrefix(hash, "$apr1$") {
+			hasAPR1 = true
+		}
 		if subtle.ConstantTimeCompare([]byte(u), []byte(username)) != 1 {
 			continue
 		}
@@ -420,8 +528,19 @@ func (s *Server) handleBasicAuth(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if !userFound {
-		// Equalize response timing against username enumeration.
-		_ = bcrypt.CompareHashAndPassword(dummyBcryptHash, []byte(password))
+		// Equalize response timing against username enumeration matching the configured hash family.
+		switch {
+		case hasBcrypt || (!hasAPR1 && len(entries) == 0):
+			pwBytes := []byte(password)
+			if len(pwBytes) > 72 {
+				pwBytes = pwBytes[:72]
+			}
+			_ = bcrypt.CompareHashAndPassword(dummyBcryptHash, pwBytes)
+		case hasAPR1:
+			_ = computeAPR1MD5(password, dummyAPR1Salt)
+		default:
+			_ = sha1.Sum([]byte(password))
+		}
 	}
 
 	if !matched {
@@ -443,11 +562,41 @@ func (s *Server) writeBasicAuthOK(w http.ResponseWriter, mw *config.BasicAuthMW,
 	if mw.RemoveHeader {
 		w.Header().Set("X-Dokploy-Remove-Header", "true")
 	}
-	if mw.HeaderField != "" {
-		w.Header().Set("X-Dokploy-Header-Field", mw.HeaderField)
+	hf := strings.TrimSpace(mw.HeaderField)
+	if hf != "" && validHeaderFieldRe.MatchString(hf) && !isFramingHeaderName(strings.ToLower(hf)) {
+		w.Header().Set("X-Dokploy-Header-Field", hf)
 		w.Header().Set("X-Dokploy-Auth-User", username)
 	}
 	w.WriteHeader(http.StatusOK)
+}
+
+func (s *Server) usersFileStamp(rawPath string) string {
+	if rawPath == "" {
+		return ""
+	}
+	s.mu.RLock()
+	baseDir := s.AllowedUsersDir
+	s.mu.RUnlock()
+	if baseDir == "" {
+		return ""
+	}
+	resolvedBase, err := filepath.EvalSymlinks(baseDir)
+	if err != nil {
+		return ""
+	}
+	resolvedPath, err := filepath.EvalSymlinks(rawPath)
+	if err != nil {
+		return ""
+	}
+	rel, err := filepath.Rel(resolvedBase, resolvedPath)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(os.PathSeparator)) {
+		return ""
+	}
+	fi, err := os.Stat(resolvedPath)
+	if err != nil || !fi.Mode().IsRegular() {
+		return ""
+	}
+	return fmt.Sprintf("%s:%d:%d", resolvedPath, fi.Size(), fi.ModTime().UnixNano())
 }
 
 func sanitizeRealm(realm string) string {
@@ -646,6 +795,7 @@ func (s *Server) handleForwardAuth(w http.ResponseWriter, r *http.Request) {
 
 	s.mu.RLock()
 	mw := s.forwardAuths[mwName]
+	mwProv := s.forwardAuthProviders[mwName]
 	respRegex := s.fwdRegexes[mwName]
 	respRegexErr := s.fwdRegexErrs[mwName]
 	var errMW *config.ErrorsMW
@@ -678,7 +828,9 @@ func (s *Server) handleForwardAuth(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	req, err := http.NewRequestWithContext(r.Context(), http.MethodGet, targetURL.String(), nil)
+	untrustedProvider := mwProv == "docker" || mwProv == "swarm"
+	reqCtx := context.WithValue(r.Context(), forwardAuthCtxKey{}, untrustedProvider)
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, targetURL.String(), nil)
 	if err != nil {
 		w.WriteHeader(http.StatusBadGateway)
 		return
@@ -741,23 +893,30 @@ func (s *Server) handleForwardAuth(w http.ResponseWriter, r *http.Request) {
 
 	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
 		// Prevent client header spoofing: strip every configured authResponseHeader
-		// (and any incoming client header matching authResponseHeadersRegex) BEFORE copying verified headers.
+		// (and any non-protected incoming header matching authResponseHeadersRegex) BEFORE copying verified headers.
 		delSet := make(map[string]bool)
 		var delList []string
-		addDel := func(h string) {
+		addDel := func(h string, fromRegex bool) {
 			lh := strings.ToLower(strings.TrimSpace(h))
-			if lh != "" && !delSet[lh] {
-				delSet[lh] = true
-				delList = append(delList, lh)
+			if lh == "" || delSet[lh] {
+				return
 			}
+			if fromRegex && isProtectedHeaderName(lh) {
+				return
+			}
+			if !fromRegex && isFramingHeaderName(lh) {
+				return
+			}
+			delSet[lh] = true
+			delList = append(delList, lh)
 		}
 		for _, hdr := range mw.AuthResponseHeaders {
-			addDel(hdr)
+			addDel(hdr, false)
 		}
 		if respRegex != nil {
 			for k := range r.Header {
 				if respRegex.MatchString(k) {
-					addDel(k)
+					addDel(k, true)
 				}
 			}
 		}
@@ -769,7 +928,7 @@ func (s *Server) handleForwardAuth(w http.ResponseWriter, r *http.Request) {
 		copied := make(map[string]bool)
 		for _, hdr := range mw.AuthResponseHeaders {
 			lh := strings.ToLower(strings.TrimSpace(hdr))
-			if lh == "" || copied[lh] {
+			if lh == "" || copied[lh] || isFramingHeaderName(lh) {
 				continue
 			}
 			if vals := resp.Header.Values(hdr); len(vals) > 0 {
@@ -782,7 +941,7 @@ func (s *Server) handleForwardAuth(w http.ResponseWriter, r *http.Request) {
 		if respRegex != nil {
 			for k, vals := range resp.Header {
 				lk := strings.ToLower(k)
-				if !copied[lk] && respRegex.MatchString(k) && len(vals) > 0 {
+				if !copied[lk] && !isProtectedHeaderName(lk) && respRegex.MatchString(k) && len(vals) > 0 {
 					copied[lk] = true
 					for _, v := range vals {
 						w.Header().Add("X-Copy-Back-"+k, v)
@@ -832,7 +991,8 @@ func (s *Server) handleForwardAuth(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	w.WriteHeader(resp.StatusCode)
-	_, _ = io.Copy(w, io.LimitReader(resp.Body, 256*1024))
+	// Cap denial body to fit safely inside HAProxy's 16 KiB tune.bufsize - tune.maxrewrite reply buffer.
+	_, _ = io.Copy(w, io.LimitReader(resp.Body, maxForwardAuthDenyBody))
 }
 
 func statusMatchesRanges(code int, ranges []string) bool {

@@ -146,7 +146,12 @@ func (c *controller) setWarnings(warnings []string) {
 func (c *controller) reconcile(ctx context.Context) {
 	var warnings []string
 
-	staticCfg, err := config.LoadStaticConfig(c.staticPath)
+	c.mu.RLock()
+	hadPrevStatic := c.lastGoodStatic != nil
+	hadPrevTuning := c.lastGoodFileTuning != nil
+	c.mu.RUnlock()
+
+	staticCfg, err := config.LoadStaticConfigGuarded(c.staticPath, hadPrevStatic)
 	if err != nil {
 		log.Printf("[ctrl] static config error: %v", err)
 		warnings = append(warnings, err.Error())
@@ -181,7 +186,7 @@ func (c *controller) reconcile(ctx context.Context) {
 	tuning := config.DefaultTuning().Merge(staticCfg.HAProxy)
 	var nextFileTuning *config.TuningConfig
 	fileTuningOK := false
-	if fileTuning, tErr := config.LoadTuningConfig(c.tuningPath); tErr != nil {
+	if fileTuning, tErr := config.LoadTuningConfigGuarded(c.tuningPath, hadPrevTuning); tErr != nil {
 		warnings = append(warnings, tErr.Error())
 		c.mu.RLock()
 		prevFileTuning := c.lastGoodFileTuning
@@ -342,6 +347,8 @@ func buildDockerOptions(static *config.StaticConfig) docker.Options {
 	opts := docker.Options{
 		SocketPath:     "/var/run/docker.sock",
 		DefaultNetwork: "dokploy-network",
+		DockerNetwork:  "dokploy-network",
+		SwarmNetwork:   "dokploy-network",
 	}
 	if static == nil || static.Providers == nil {
 		return opts
@@ -353,15 +360,19 @@ func buildDockerOptions(static *config.StaticConfig) docker.Options {
 		}
 		if d.Network != "" {
 			opts.DefaultNetwork = d.Network
+			opts.DockerNetwork = d.Network
 		}
 		if d.ExposedByDefault != nil {
 			opts.ExposedByDefault = *d.ExposedByDefault
+			opts.DockerExposedByDefault = *d.ExposedByDefault
 		}
 		if d.DefaultRule != "" {
 			opts.DefaultRule = d.DefaultRule
 		}
 		if d.SwarmMode {
 			opts.EnableSwarm = true
+			opts.SwarmNetwork = opts.DockerNetwork
+			opts.SwarmExposedByDefault = opts.DockerExposedByDefault
 		}
 	}
 	if s := static.Providers.Swarm; s != nil {
@@ -369,11 +380,17 @@ func buildDockerOptions(static *config.StaticConfig) docker.Options {
 		if s.Endpoint != "" {
 			opts.SocketPath = s.Endpoint
 		}
-		if s.Network != "" && opts.DefaultNetwork == "dokploy-network" {
-			opts.DefaultNetwork = s.Network
+		if s.Network != "" {
+			opts.SwarmNetwork = s.Network
+			if static.Providers.Docker == nil || static.Providers.Docker.Network == "" {
+				opts.DefaultNetwork = s.Network
+			}
 		}
-		if s.ExposedByDefault != nil && static.Providers.Docker == nil {
-			opts.ExposedByDefault = *s.ExposedByDefault
+		if s.ExposedByDefault != nil {
+			opts.SwarmExposedByDefault = *s.ExposedByDefault
+			if static.Providers.Docker == nil {
+				opts.ExposedByDefault = *s.ExposedByDefault
+			}
 		}
 		if s.DefaultRule != "" && opts.DefaultRule == "" {
 			opts.DefaultRule = s.DefaultRule
@@ -517,13 +534,6 @@ func main() {
 	})
 	authSrv := auth.NewServerWithToken("127.0.0.1:9401", internalToken)
 	logSink := accesslog.NewSink("127.0.0.1:9514")
-	acmeMgr := acme.NewManager(acme.Options{
-		CertsDir:     "/var/lib/dokploy-haproxy/certs",
-		CrtListPath:  "/var/lib/dokploy-haproxy/crt-list.txt",
-		HTTPProvider: authSrv,
-		Pusher:       hapMgr,
-	})
-
 	ctrl := &controller{
 		staticPath:    *staticPath,
 		dynamicDir:    *dynamicDir,
@@ -531,11 +541,18 @@ func main() {
 		luaAuthPath:   *luaAuthPath,
 		sniSockPrefix: sniPrefix,
 		haproxyMgr:    hapMgr,
-		acmeMgr:       acmeMgr,
 		authSrv:       authSrv,
 		logSink:       logSink,
 		reconcileCh:   make(chan struct{}, 1),
 	}
+	acmeMgr := acme.NewManager(acme.Options{
+		CertsDir:       "/var/lib/dokploy-haproxy/certs",
+		CrtListPath:    "/var/lib/dokploy-haproxy/crt-list.txt",
+		HTTPProvider:   authSrv,
+		Pusher:         hapMgr,
+		OnReloadNeeded: ctrl.triggerReconcile,
+	})
+	ctrl.acmeMgr = acmeMgr
 	ctrl.apiSrv = api.NewServer("127.0.0.1:9402", ctrl)
 
 	if err := authSrv.Start(); err != nil {
@@ -627,8 +644,9 @@ func main() {
 			cancel()
 			// 2. Drain and stop HAProxy while authSrv, apiSrv, and logSink stay alive for in-flight requests.
 			hapMgr.Stop()
-			// 3. Flush access logs and gracefully stop internal control-plane HTTP servers.
+			// 3. Flush access logs synchronously and gracefully stop internal control-plane HTTP servers.
 			sinkCancel()
+			logSink.Close()
 			shutCtx, shutCancel := context.WithTimeout(context.Background(), 5*time.Second)
 			_ = authSrv.Shutdown(shutCtx)
 			_ = ctrl.apiSrv.Shutdown(shutCtx)
@@ -671,7 +689,7 @@ func pollFilesystemMetadata(ctx context.Context, staticPath, dynamicDir, tuningP
 				continue
 			}
 			if info, err := os.Stat(single); err == nil {
-				entries = append(entries, fmt.Sprintf("%s|%d|%d", single, info.Size(), info.ModTime().UnixNano()))
+				entries = append(entries, fmt.Sprintf("%s|%s", single, config.FileIdentity(info)))
 			}
 		}
 		_ = filepath.WalkDir(dynamicDir, func(p string, d fs.DirEntry, err error) error {
@@ -682,7 +700,7 @@ func pollFilesystemMetadata(ctx context.Context, staticPath, dynamicDir, tuningP
 				return nil
 			}
 			if info, statErr := d.Info(); statErr == nil {
-				entries = append(entries, fmt.Sprintf("%s|%v|%d|%d", p, d.IsDir(), info.Size(), info.ModTime().UnixNano()))
+				entries = append(entries, fmt.Sprintf("%s|%v|%s", p, d.IsDir(), config.FileIdentity(info)))
 			}
 			return nil
 		})

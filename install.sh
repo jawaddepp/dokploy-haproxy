@@ -66,6 +66,7 @@ rand_magic_path() {
 normalize_and_validate_entry_path() {
     raw="$1"
     cleaned="$(printf '%s' "$raw" | sed 's:^/*::; s:/*$::')"
+    LC_ALL=C
     case "$cleaned" in
         *[!A-Za-z0-9._~-]*|"")
             fail "DOKPLOY_ENTRY_PATH must contain only [A-Za-z0-9._~-] characters (no slashes or spaces)."
@@ -75,7 +76,7 @@ normalize_and_validate_entry_path() {
     if [ "$len" -lt 8 ] || [ "$len" -gt 128 ]; then
         fail "DOKPLOY_ENTRY_PATH must be between 8 and 128 characters long (got ${len})."
     fi
-    lower="$(printf '%s' "$cleaned" | tr '[:upper:]' '[:lower:]')"
+    lower="$(printf '%s' "$cleaned" | LC_ALL=C tr '[:upper:]' '[:lower:]')"
     case "$lower" in
         api|assets|dashboard|register|login|logout|swagger|invitation|accept-invitation|reset-password|send-reset-password|sign-in-requirement|ownership-transfer|drawer-logs|docker-container-logs|docker-container-terminal|docker-stats|terminal|listen-deployment|sandbox-exec|.well-known)
             fail "DOKPLOY_ENTRY_PATH '${cleaned}' is a reserved route name. Choose another value."
@@ -89,6 +90,13 @@ is_valid_ip() {
     if [ -z "$val" ]; then
         return 1
     fi
+    # Reject embedded CR/LF so multiline input can never fool line-oriented validators.
+    nl="$(printf '\n_')"
+    nl="${nl%_}"
+    cr="$(printf '\r')"
+    case "$val" in
+        *"$nl"*|*"$cr"*) return 1 ;;
+    esac
     # Strict IPv4 validation (four 0..255 octets)
     if printf '%s\n' "$val" | awk -F. 'NF==4 { for(i=1;i<=4;i++){ if($i !~ /^[0-9]+$/ || $i+0 < 0 || $i+0 > 255) exit 1 } exit 0 } { exit 1 }'; then
         return 0
@@ -154,9 +162,20 @@ detect_private_ip() {
     ip_addr=""
     if command_exists ip; then
         ip_addr="$(ip -4 route get 1.1.1.1 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="src") {print $(i+1); exit}}' || true)"
+        if [ -z "$ip_addr" ]; then
+            ip_addr="$(ip -6 route get 2606:4700:4700::1111 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="src") {print $(i+1); exit}}' || true)"
+        fi
     fi
     if [ -z "$ip_addr" ] && command_exists hostname; then
-        ip_addr="$(hostname -I 2>/dev/null | awk '{print $1}' || true)"
+        for cand in $(hostname -I 2>/dev/null || true); do
+            case "$cand" in
+                127.*|172.17.*|fe80:*|::1) continue ;;
+            esac
+            if is_valid_ip "$cand"; then
+                ip_addr="$cand"
+                break
+            fi
+        done
     fi
     if is_valid_ip "$ip_addr"; then
         printf '%s' "$ip_addr"
@@ -167,12 +186,14 @@ detect_private_ip() {
 
 detect_public_ip() {
     pub=""
-    for url in "https://ifconfig.io" "https://icanhazip.com" "https://api.ipify.org"; do
-        pub="$(curl -4 -fsS --max-time 5 "$url" 2>/dev/null | tr -d ' \r\n' || true)"
-        if is_valid_ip "$pub"; then
-            printf '%s' "$pub"
-            return 0
-        fi
+    for flag in -4 -6; do
+        for url in "https://ifconfig.io" "https://icanhazip.com" "https://api.ipify.org"; do
+            pub="$(curl "$flag" -fsS --max-time 5 "$url" 2>/dev/null | tr -d ' \r\n' || true)"
+            if is_valid_ip "$pub"; then
+                printf '%s' "$pub"
+                return 0
+            fi
+        done
     done
     printf '%s' ""
 }
@@ -402,6 +423,13 @@ main() {
         fail "HAPROXY_NOFILE must be a non-negative integer (got '${REQ_NOFILE}')."
     fi
 
+    # Preserve existing DOKPLOY_ENTRY_ALLOW_WEBHOOKS from live proxy when not explicitly overridden in env.
+    if [ -z "${DOKPLOY_ENTRY_ALLOW_WEBHOOKS+x}" ] && docker container inspect dokploy-haproxy >/dev/null 2>&1; then
+        prev_wh="$(docker container inspect --format '{{range .Config.Env}}{{println .}}{{end}}' dokploy-haproxy 2>/dev/null | awk -F= '$1=="DOKPLOY_ENTRY_ALLOW_WEBHOOKS"{print $2; exit}' || true)"
+        if [ -n "$prev_wh" ]; then
+            DOKPLOY_ENTRY_ALLOW_WEBHOOKS="$prev_wh"
+        fi
+    fi
     case "$(printf '%s' "${DOKPLOY_ENTRY_ALLOW_WEBHOOKS:-false}" | tr '[:upper:]' '[:lower:]')" in
         1|true) ALLOW_WEBHOOKS="true" ;;
         *)      ALLOW_WEBHOOKS="false" ;;
@@ -432,10 +460,20 @@ with open(p, "w") as f:
             fi
             if command_exists systemctl; then
                 systemctl restart docker
+            elif command_exists rc-service; then
+                rc-service docker restart
             elif command_exists service; then
                 service docker restart
             fi
-            sleep 2
+            d_wait=0
+            while [ "$d_wait" -lt 30 ]; do
+                if docker info >/dev/null 2>&1; then
+                    break
+                fi
+                d_wait=$((d_wait + 1))
+                sleep 1
+            done
+            docker info >/dev/null 2>&1 || fail "Docker daemon did not become ready after restarting to disable live-restore."
         fi
         log "Initializing Docker Swarm on ${ADVERTISE_ADDR}..."
         docker swarm init --advertise-addr "$ADVERTISE_ADDR" >/dev/null
@@ -472,13 +510,52 @@ with open(p, "w") as f:
     chmod 600 "${DYNAMIC_DIR}/acme.json"
 
     if [ ! -s "$PG_PASS_FILE" ]; then
-        (umask 077 && rand_hex 24 > "$PG_PASS_FILE")
-        chmod 600 "$PG_PASS_FILE"
+        if docker service inspect dokploy-postgres >/dev/null 2>&1; then
+            # Recover password from legacy dokploy-postgres (env var or existing Swarm secret) instead of breaking DB auth.
+            legacy_pg_pass="$(docker service inspect --format '{{range .Spec.TaskTemplate.ContainerSpec.Env}}{{println .}}{{end}}' dokploy-postgres 2>/dev/null | awk -F= '$1=="POSTGRES_PASSWORD"{sub(/^POSTGRES_PASSWORD=/,""); print; exit}' || true)"
+            if [ -z "$legacy_pg_pass" ]; then
+                pg_cid="$(docker ps --filter "name=^/?dokploy-postgres\." -q 2>/dev/null | head -n 1 || true)"
+                if [ -n "$pg_cid" ]; then
+                    legacy_pg_pass="$(docker exec "$pg_cid" sh -c 'cat /run/secrets/dokploy_postgres_password 2>/dev/null || printf "%s" "${POSTGRES_PASSWORD:-}"' 2>/dev/null | tr -d '\r\n' || true)"
+                fi
+            fi
+            if [ -n "$legacy_pg_pass" ]; then
+                (umask 077 && printf '%s\n' "$legacy_pg_pass" > "$PG_PASS_FILE")
+                chmod 600 "$PG_PASS_FILE"
+                ok "Recovered existing PostgreSQL password into ${PG_PASS_FILE}."
+            elif ! docker secret inspect dokploy_postgres_password >/dev/null 2>&1; then
+                fail "Existing dokploy-postgres service found without ${PG_PASS_FILE} or dokploy_postgres_password secret. Restore ${PG_PASS_FILE} and re-run."
+            else
+                fail "${PG_PASS_FILE} is missing while dokploy-postgres is running. Restore ${PG_PASS_FILE} (or ensure dokploy-postgres is running to recover it) and re-run."
+            fi
+        else
+            (umask 077 && rand_hex 24 > "$PG_PASS_FILE")
+            chmod 600 "$PG_PASS_FILE"
+        fi
     fi
+    chmod 600 "$PG_PASS_FILE"
+
     if [ ! -s "$AUTH_SECRET_FILE" ]; then
-        (umask 077 && rand_hex 32 > "$AUTH_SECRET_FILE")
-        chmod 600 "$AUTH_SECRET_FILE"
+        if docker secret inspect dokploy_better_auth_secret >/dev/null 2>&1; then
+            # Never generate a mismatched auth secret while Swarm holds dokploy_better_auth_secret (would cause Edge Ghost Mode cookie lockout).
+            dokploy_cid="$(docker ps --filter "name=^/?dokploy\." -q 2>/dev/null | head -n 1 || true)"
+            recovered_auth=""
+            if [ -n "$dokploy_cid" ]; then
+                recovered_auth="$(docker exec "$dokploy_cid" cat /run/secrets/dokploy_better_auth_secret 2>/dev/null | tr -d '\r\n' || true)"
+            fi
+            if [ -n "$recovered_auth" ]; then
+                (umask 077 && printf '%s\n' "$recovered_auth" > "$AUTH_SECRET_FILE")
+                chmod 600 "$AUTH_SECRET_FILE"
+                ok "Recovered existing auth secret from running dokploy container into ${AUTH_SECRET_FILE}."
+            else
+                fail "${AUTH_SECRET_FILE} is missing while Docker secret 'dokploy_better_auth_secret' already exists. Refusing to generate a mismatched secret that would break Ghost Mode. Restore ${AUTH_SECRET_FILE} or remove the stale secret after stopping dokploy."
+            fi
+        else
+            (umask 077 && rand_hex 32 > "$AUTH_SECRET_FILE")
+            chmod 600 "$AUTH_SECRET_FILE"
+        fi
     fi
+    chmod 600 "$AUTH_SECRET_FILE"
 
     ENTRY_PATH_CHANGED=0
     ENTRY_PATH_GENERATED=0
@@ -506,6 +583,7 @@ with open(p, "w") as f:
             chmod 600 "$ENTRY_STAGE_FILE"
         fi
     elif [ -s "$ENTRY_PATH_FILE" ]; then
+        chmod 600 "$ENTRY_PATH_FILE"
         MAGIC_PATH="$(normalize_and_validate_entry_path "$(tr -d '\r\n' < "$ENTRY_PATH_FILE")")"
         ok "Reusing existing fixed secret entry path from ${ENTRY_PATH_FILE}."
     else
@@ -628,6 +706,19 @@ EOF
         esac
     fi
 
+    # Capture any user-configured proxy env vars & extra published ports (e.g. :8080 dashboard, ACME DNS credentials)
+    # BEFORE recreating dokploy-haproxy so idempotent re-runs never discard operator settings.
+    PRESERVED_PROXY_ENV_FILE=""
+    PRESERVED_PROXY_PORTS=""
+    if docker container inspect dokploy-haproxy >/dev/null 2>&1; then
+        PRESERVED_PROXY_ENV_FILE="$(umask 077 && mktemp /tmp/dokploy-proxy-env.XXXXXX)"
+        docker container inspect --format '{{range .Config.Env}}{{println .}}{{end}}' dokploy-haproxy 2>/dev/null | \
+            awk -F= 'NF && $1!="PATH" && $1!="DOKPLOY_ENTRY_ALLOW_WEBHOOKS" && $1!="HAPROXY_VERSION" && $1!="HAPROXY_SHA256" && $1!="HAPROXY_URL" && $1!="HAPROXY_UID" && $1!="HAPROXY_GID" { print }' > "$PRESERVED_PROXY_ENV_FILE" || true
+        PRESERVED_PROXY_PORTS="$(docker container inspect --format '{{range $p, $conf := .HostConfig.PortBindings}}{{range $conf}}{{if .HostPort}}{{.HostPort}}:{{$p}} {{end}}{{end}}{{end}}' dokploy-haproxy 2>/dev/null | \
+            tr ' ' '\n' | awk 'NF && $0!="80:80/tcp" && $0!="443:443/tcp" && $0!="443:443/udp" && !seen[$0]++' || true)"
+    fi
+    trap 'if [ -n "${ENTRY_STAGE_FILE:-}" ]; then rm -f "$ENTRY_STAGE_FILE"; fi; if [ -n "${PRESERVED_PROXY_ENV_FILE:-}" ]; then rm -f "$PRESERVED_PROXY_ENV_FILE"; fi' EXIT
+
     # Build validated docker run argument list cleanly via POSIX positional parameters (preserves spaces in port range).
     set -- \
         --name dokploy-haproxy \
@@ -644,6 +735,14 @@ EOF
         -v "${ENTRY_PATH_FILE}:/etc/dokploy/entry-path:ro" \
         -v "${AUTH_SECRET_FILE}:/etc/dokploy/.better_auth_secret:ro" \
         -v /var/run/docker.sock:/var/run/docker.sock
+    if [ -n "$PRESERVED_PROXY_ENV_FILE" ] && [ -s "$PRESERVED_PROXY_ENV_FILE" ]; then
+        set -- --env-file "$PRESERVED_PROXY_ENV_FILE" "$@"
+    fi
+    if [ -n "$PRESERVED_PROXY_PORTS" ]; then
+        for port_spec in $PRESERVED_PROXY_PORTS; do
+            set -- -p "$port_spec" "$@"
+        done
+    fi
     if [ -n "$PROBE_NOFILE" ]; then
         set -- --ulimit "nofile=${PROBE_NOFILE}:${PROBE_NOFILE}" "$@"
     fi
@@ -730,12 +829,18 @@ EOF
     SWARM_PROXY_REMOVED=0
     if docker service inspect dokploy-traefik >/dev/null 2>&1; then
         EXTRA_PROXY_NETS="${EXTRA_PROXY_NETS} $(docker service inspect --format '{{range .Spec.TaskTemplate.Networks}}{{.Target}} {{end}}' dokploy-traefik 2>/dev/null || true)"
+        for cid in $(docker ps --filter "name=^/?dokploy-traefik\." -q 2>/dev/null || true); do
+            EXTRA_PROXY_NETS="${EXTRA_PROXY_NETS} $(docker inspect --format '{{range $k, $v := .NetworkSettings.Networks}}{{$k}} {{end}}' "$cid" 2>/dev/null || true)"
+        done
         log "Removing legacy dokploy-traefik Swarm service..."
         docker service rm dokploy-traefik >/dev/null 2>&1 || true
         SWARM_PROXY_REMOVED=1
     fi
     if docker service inspect dokploy-haproxy >/dev/null 2>&1; then
         EXTRA_PROXY_NETS="${EXTRA_PROXY_NETS} $(docker service inspect --format '{{range .Spec.TaskTemplate.Networks}}{{.Target}} {{end}}' dokploy-haproxy 2>/dev/null || true)"
+        for cid in $(docker ps --filter "name=^/?dokploy-haproxy\." -q 2>/dev/null || true); do
+            EXTRA_PROXY_NETS="${EXTRA_PROXY_NETS} $(docker inspect --format '{{range $k, $v := .NetworkSettings.Networks}}{{$k}} {{end}}' "$cid" 2>/dev/null || true)"
+        done
         log "Removing existing dokploy-haproxy Swarm service..."
         docker service rm dokploy-haproxy >/dev/null 2>&1 || true
         SWARM_PROXY_REMOVED=1
@@ -761,7 +866,7 @@ EOF
         log "Recreating dokploy-haproxy container with ${HAPROXY_IMAGE_FULL}..."
         docker rm -f dokploy-haproxy >/dev/null 2>&1 || true
     fi
-    EXTRA_PROXY_NETS="$(printf '%s\n' $EXTRA_PROXY_NETS | awk -v skip_id="$DOKPLOY_NET_ID" 'NF && $0 != "dokploy-network" && $0 != skip_id && !seen[$0]++')"
+    EXTRA_PROXY_NETS="$(printf '%s\n' $EXTRA_PROXY_NETS | awk -v skip_id="$DOKPLOY_NET_ID" 'NF && $0 != "dokploy-network" && $0 != skip_id && $0 != "ingress" && $0 != "docker_gwbridge" && $0 != "bridge" && $0 != "host" && $0 != "none" && !seen[$0]++')"
 
     log "Starting dokploy-haproxy (HAProxy 3.5 with Edge Ghost Mode)..."
     docker run -d "$@" "$HAPROXY_IMAGE_FULL" >/dev/null
@@ -849,7 +954,7 @@ EOF
     printf '  Unauthorized Traffic   : %s\n' "$root_status"
     printf '  Port 3000 Exposure     : CLOSED (internal dokploy-network only)\n'
     printf '  TLS Unknown SNI (:443) : STRICT-SNI REJECT (0 certs exposed)\n'
-    printf '  Reverse Proxy Engine   : HAProxy 3.5.1 (HTTP/2, HTTP/3 QUIC, Gzip)\n'
+    printf '  Reverse Proxy Engine   : %s (HTTP/2, HTTP/3 QUIC, Gzip)\n' "$HAPROXY_IMAGE_FULL"
     printf '  Saved Entry Path File  : %s (chmod 600)\n' "$ENTRY_PATH_FILE"
     printf '======================================================================\n'
     printf '  Keep your secret URL safe. To view it later, run:\n'

@@ -92,16 +92,19 @@ type Manager struct {
 	certsDir       string
 	crtListPath    string
 	defaultCert    string
-	httpProvider   challenge.Provider
-	pusher         CertPusher
-	lastCrtHash    string
-	writtenHashes  map[string]string           // certPath -> sha256(combined PEM) to avoid redundant disk writes
-	lastGoodStores map[string]traefikAcmeStore // storePath -> last valid parsed acme.json snapshot
-	summary        api.CertSummary
-	desired        map[string]desiredCert // key: resolver + "|" + main
-	resolvers      map[string]*config.ACMEConfig
-	backoff        map[string]backoffState
-	notifyCh       chan struct{}
+	httpProvider          challenge.Provider
+	pusher                CertPusher
+	onReloadNeeded        func()
+	extraAllowedCertRoots []string
+	lastCrtHash           string
+	writtenHashes         map[string]string           // certPath -> sha256(combined PEM) to avoid redundant disk writes
+	lastGoodStores        map[string]traefikAcmeStore // storePath -> last valid parsed acme.json snapshot
+	summary               api.CertSummary
+	lastSyncError         string
+	desired               map[string]desiredCert // key: resolver + "|" + main
+	resolvers             map[string]*config.ACMEConfig
+	backoff               map[string]backoffState // key: resolver + "|" + main
+	notifyCh              chan struct{}
 }
 
 type desiredCert struct {
@@ -116,10 +119,12 @@ type backoffState struct {
 }
 
 type Options struct {
-	CertsDir     string
-	CrtListPath  string
-	HTTPProvider challenge.Provider
-	Pusher       CertPusher
+	CertsDir              string
+	CrtListPath           string
+	HTTPProvider          challenge.Provider
+	Pusher                CertPusher
+	OnReloadNeeded        func()
+	ExtraAllowedCertRoots []string
 }
 
 func NewManager(opts Options) *Manager {
@@ -130,17 +135,19 @@ func NewManager(opts Options) *Manager {
 		opts.CrtListPath = "/var/lib/dokploy-haproxy/crt-list.txt"
 	}
 	return &Manager{
-		certsDir:       opts.CertsDir,
-		crtListPath:    opts.CrtListPath,
-		defaultCert:    filepath.Join(opts.CertsDir, "default.pem"),
-		httpProvider:   opts.HTTPProvider,
-		pusher:         opts.Pusher,
-		writtenHashes:  make(map[string]string),
-		lastGoodStores: make(map[string]traefikAcmeStore),
-		desired:        make(map[string]desiredCert),
-		resolvers:      make(map[string]*config.ACMEConfig),
-		backoff:        make(map[string]backoffState),
-		notifyCh:       make(chan struct{}, 1),
+		certsDir:              opts.CertsDir,
+		crtListPath:           opts.CrtListPath,
+		defaultCert:           filepath.Join(opts.CertsDir, "default.pem"),
+		httpProvider:          opts.HTTPProvider,
+		pusher:                opts.Pusher,
+		onReloadNeeded:        opts.OnReloadNeeded,
+		extraAllowedCertRoots: append([]string(nil), opts.ExtraAllowedCertRoots...),
+		writtenHashes:         make(map[string]string),
+		lastGoodStores:        make(map[string]traefikAcmeStore),
+		desired:               make(map[string]desiredCert),
+		resolvers:             make(map[string]*config.ACMEConfig),
+		backoff:               make(map[string]backoffState),
+		notifyCh:              make(chan struct{}, 1),
 	}
 }
 
@@ -215,8 +222,8 @@ func (m *Manager) SyncStaticAndCustom(static *config.StaticConfig, dynamic *conf
 		if defStore := dynamic.TLS.Stores["default"]; defStore != nil && defStore.DefaultCertificate != nil {
 			ref := defStore.DefaultCertificate
 			if ref.CertFile != "" && ref.KeyFile != "" {
-				certPEM, err1 := readJailedCertFile(ref.CertFile)
-				keyPEM, err2 := readJailedCertFile(ref.KeyFile)
+				certPEM, err1 := m.readJailedCertFile(ref.CertFile)
+				keyPEM, err2 := m.readJailedCertFile(ref.KeyFile)
 				if err1 != nil || err2 != nil {
 					log.Printf("[acme] skipping rejected defaultCertificate (%s, %s): certErr=%v keyErr=%v", ref.CertFile, ref.KeyFile, err1, err2)
 				} else {
@@ -245,8 +252,8 @@ func (m *Manager) SyncStaticAndCustom(static *config.StaticConfig, dynamic *conf
 			if ref.CertFile == "" || ref.KeyFile == "" {
 				continue
 			}
-			certPEM, err1 := readJailedCertFile(ref.CertFile)
-			keyPEM, err2 := readJailedCertFile(ref.KeyFile)
+			certPEM, err1 := m.readJailedCertFile(ref.CertFile)
+			keyPEM, err2 := m.readJailedCertFile(ref.KeyFile)
 			if err1 != nil || err2 != nil {
 				log.Printf("[acme] skipping rejected custom certificate (%s, %s): certErr=%v keyErr=%v", ref.CertFile, ref.KeyFile, err1, err2)
 				continue
@@ -391,14 +398,10 @@ func (m *Manager) SyncStaticAndCustom(static *config.StaticConfig, dynamic *conf
 	// 3. Collect desired ACME domains from HTTP routers, TCP routers, entrypoints, and defaultGeneratedCert
 	desired := collectDesiredCerts(static, dynamic, customCoveredDomains)
 	m.desired = desired
-	// Prune backoff entries for removed/deleted domains to avoid unbounded map growth.
-	activeMains := make(map[string]bool, len(desired))
-	for _, dc := range desired {
-		activeMains[dc.main] = true
-	}
-	for dom := range m.backoff {
-		if !activeMains[dom] {
-			delete(m.backoff, dom)
+	// Prune backoff entries for removed/deleted resolver|domain keys to avoid unbounded map growth.
+	for key := range m.backoff {
+		if _, ok := desired[key]; !ok {
+			delete(m.backoff, key)
 		}
 	}
 
@@ -418,7 +421,14 @@ func (m *Manager) SyncStaticAndCustom(static *config.StaticConfig, dynamic *conf
 	m.summary.Total = customCount + acmeCount
 	m.summary.Domains = activeDomains
 	if len(syncErrMsgs) > 0 {
-		m.summary.LastError = strings.Join(syncErrMsgs, "; ")
+		m.lastSyncError = strings.Join(syncErrMsgs, "; ")
+		m.summary.LastError = m.lastSyncError
+	} else if m.lastSyncError != "" {
+		// Clear sync-originated error on clean recovery without clobbering an unrelated ACME issuance error.
+		if m.summary.LastError == m.lastSyncError {
+			m.summary.LastError = ""
+		}
+		m.lastSyncError = ""
 	}
 
 	crtContent := strings.Join(crtLines, "\n") + "\n"
@@ -559,7 +569,8 @@ func (m *Manager) reconcileACME(ctx context.Context) {
 		if !isPublicDomain(dc.main) {
 			continue
 		}
-		if m.isInBackoff(dc.main) {
+		backoffKey := dc.resolver + "|" + dc.main
+		if m.isInBackoff(backoffKey) {
 			continue
 		}
 
@@ -575,10 +586,10 @@ func (m *Manager) reconcileACME(ctx context.Context) {
 		log.Printf("[acme] requesting certificate for %s (resolver=%s)", dc.main, dc.resolver)
 		if err := m.obtainAndInstallCert(ctx, dc.resolver, acmeCfg, dc.main, dc.sans); err != nil {
 			log.Printf("[acme] certificate error for %s: %v", dc.main, err)
-			m.recordFailure(dc.main, err.Error())
+			m.recordFailure(backoffKey, dc.main, err.Error())
 		} else {
 			log.Printf("[acme] certificate issued and hot-loaded for %s", dc.main)
-			m.recordSuccess(dc.main)
+			m.recordSuccess(backoffKey)
 			// Refresh cached store for subsequent checks in this pass.
 			delete(storeCache, acmeCfg.Storage)
 		}
@@ -757,7 +768,7 @@ func (m *Manager) obtainAndInstallCert(ctx context.Context, resolverName string,
 	}
 
 	sniNames := filterValidSNINames(collectStoredDomainNames(stored.Domain, res.Certificate))
-	sniListChanged, err := m.appendCrtListEntry(outPath, sniNames)
+	sniListChanged, newCrtHash, err := m.appendCrtListEntry(outPath, sniNames)
 	if err != nil {
 		return fmt.Errorf("update crt-list: %w", err)
 	}
@@ -770,7 +781,11 @@ func (m *Manager) obtainAndInstallCert(ctx context.Context, resolverName string,
 			if reloadErr := m.pusher.ForceReload(); reloadErr != nil {
 				m.mu.Lock()
 				m.lastCrtHash = ""
+				cb := m.onReloadNeeded
 				m.mu.Unlock()
+				if cb != nil {
+					cb()
+				}
 				return fmt.Errorf("reload for updated SANs failed: %w", reloadErr)
 			}
 		} else if pushErr := m.pusher.PushCertZeroReload(outPath, m.crtListPath, combined, sniNames); pushErr != nil {
@@ -778,20 +793,29 @@ func (m *Manager) obtainAndInstallCert(ctx context.Context, resolverName string,
 			if reloadErr := m.pusher.ForceReload(); reloadErr != nil {
 				m.mu.Lock()
 				m.lastCrtHash = ""
+				cb := m.onReloadNeeded
 				m.mu.Unlock()
+				if cb != nil {
+					cb()
+				}
 				return fmt.Errorf("push cert failed (%v) and fallback reload failed: %w", pushErr, reloadErr)
 			}
 		}
 	}
+	// Commit lastCrtHash ONLY after live push/reload succeeded so concurrent fsnotify SyncStaticAndCustom
+	// never suppresses a needed reload while ForceReload is in flight.
+	m.mu.Lock()
+	m.lastCrtHash = newCrtHash
+	m.mu.Unlock()
 	return nil
 }
 
-func (m *Manager) appendCrtListEntry(certPath string, sniNames []string) (existingSNIChanged bool, err error) {
+func (m *Manager) appendCrtListEntry(certPath string, sniNames []string) (existingSNIChanged bool, newHash string, err error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	raw, readErr := os.ReadFile(m.crtListPath)
 	if readErr != nil && !os.IsNotExist(readErr) {
-		return false, fmt.Errorf("read crt-list %s: %w", m.crtListPath, readErr)
+		return false, "", fmt.Errorf("read crt-list %s: %w", m.crtListPath, readErr)
 	}
 	rawLines := strings.Split(strings.TrimSpace(string(raw)), "\n")
 	var lines []string
@@ -824,10 +848,10 @@ func (m *Manager) appendCrtListEntry(certPath string, sniNames []string) (existi
 	}
 	content := strings.Join(lines, "\n") + "\n"
 	if err := writeFileAtomic(m.crtListPath, []byte(content), 0o644); err != nil {
-		return false, err
+		return false, "", err
 	}
 	sum := sha256.Sum256([]byte(content))
-	m.lastCrtHash = hex.EncodeToString(sum[:])
+	newHash = hex.EncodeToString(sum[:])
 
 	existing := make(map[string]bool, len(m.summary.Domains))
 	for _, d := range m.summary.Domains {
@@ -844,7 +868,7 @@ func (m *Manager) appendCrtListEntry(certPath string, sniNames []string) (existi
 		m.summary.ACME++
 	}
 	m.summary.Total = m.summary.Custom + m.summary.ACME
-	return existingSNIChanged, nil
+	return existingSNIChanged, newHash, nil
 }
 
 func (m *Manager) acmeCertFilePath(resolver, mainDomain string) string {
@@ -879,13 +903,16 @@ var allowedCertRoots = []string{
 	"/var/lib/dokploy-haproxy",
 }
 
-func isWithinAllowedCertRoot(resolved string) bool {
-	roots := append([]string{}, allowedCertRoots...)
-	if tmpDir := filepath.Clean(os.TempDir()); tmpDir != "" && filepath.IsAbs(tmpDir) {
-		if realTmp, err := filepath.EvalSymlinks(tmpDir); err == nil {
-			roots = append(roots, realTmp)
-		} else {
-			roots = append(roots, tmpDir)
+func (m *Manager) isWithinAllowedCertRoot(resolved string) bool {
+	roots := make([]string, 0, len(allowedCertRoots)+len(m.extraAllowedCertRoots))
+	roots = append(roots, allowedCertRoots...)
+	for _, extra := range m.extraAllowedCertRoots {
+		if clean := filepath.Clean(strings.TrimSpace(extra)); clean != "" && filepath.IsAbs(clean) {
+			if realExtra, err := filepath.EvalSymlinks(clean); err == nil {
+				roots = append(roots, realExtra)
+			} else {
+				roots = append(roots, clean)
+			}
 		}
 	}
 	for _, root := range roots {
@@ -897,7 +924,7 @@ func isWithinAllowedCertRoot(resolved string) bool {
 	return false
 }
 
-func readJailedCertFile(rawPath string) ([]byte, error) {
+func (m *Manager) readJailedCertFile(rawPath string) ([]byte, error) {
 	clean := filepath.Clean(strings.TrimSpace(rawPath))
 	if clean == "" || !filepath.IsAbs(clean) {
 		return nil, fmt.Errorf("certificate path must be absolute")
@@ -906,17 +933,17 @@ func readJailedCertFile(rawPath string) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	if !isWithinAllowedCertRoot(resolved) {
+	if !m.isWithinAllowedCertRoot(resolved) {
 		return nil, fmt.Errorf("certificate path %q resolves outside allowed certificate directories", rawPath)
 	}
-	fi, err := os.Stat(resolved)
+	lfi, err := os.Lstat(resolved)
 	if err != nil {
 		return nil, err
 	}
-	if !fi.Mode().IsRegular() {
+	if !lfi.Mode().IsRegular() {
 		return nil, fmt.Errorf("certificate path must be a regular file")
 	}
-	if fi.Size() > maxCertFileBytes {
+	if lfi.Size() > maxCertFileBytes {
 		return nil, fmt.Errorf("certificate file exceeds 1 MiB limit")
 	}
 	f, err := os.Open(resolved)
@@ -924,6 +951,16 @@ func readJailedCertFile(rawPath string) ([]byte, error) {
 		return nil, err
 	}
 	defer f.Close()
+	fi, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !fi.Mode().IsRegular() || !os.SameFile(lfi, fi) {
+		return nil, fmt.Errorf("certificate path changed during open (possible symlink swap)")
+	}
+	if fi.Size() > maxCertFileBytes {
+		return nil, fmt.Errorf("certificate file exceeds 1 MiB limit")
+	}
 	data, err := io.ReadAll(io.LimitReader(f, maxCertFileBytes+1))
 	if err != nil {
 		return nil, err
@@ -965,28 +1002,28 @@ func (m *Manager) ensureDefaultCertLocked() error {
 	return writeFileAtomic(m.defaultCert, combinePEM(certPEM, keyPEM), 0o600)
 }
 
-func (m *Manager) isInBackoff(domain string) bool {
+func (m *Manager) isInBackoff(key string) bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	b, ok := m.backoff[domain]
+	b, ok := m.backoff[key]
 	return ok && time.Now().Before(b.nextRetry)
 }
 
-func (m *Manager) recordFailure(domain, errMsg string) {
+func (m *Manager) recordFailure(key, domain, errMsg string) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	b := m.backoff[domain]
+	b := m.backoff[key]
 	b.attempts++
 	delay := time.Minute * time.Duration(1<<min(b.attempts-1, 6)) // 1m -> 2m -> 4m ... max 64m
 	b.nextRetry = time.Now().Add(delay)
-	m.backoff[domain] = b
+	m.backoff[key] = b
 	m.summary.LastError = fmt.Sprintf("%s: %s", domain, errMsg)
 }
 
-func (m *Manager) recordSuccess(domain string) {
+func (m *Manager) recordSuccess(key string) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	delete(m.backoff, domain)
+	delete(m.backoff, key)
 	m.summary.LastError = ""
 }
 
@@ -1361,54 +1398,101 @@ func buildDNSProvider(name string) (challenge.Provider, error) {
 	}
 }
 
-// loadAcmeStoreGuardedLocked reads acme.json with m.storeMu held and refuses unexpected
-// 0-byte/whitespace truncation whenever m.lastGoodStores previously held resolver entries,
-// while still allowing clean initial empty-file bootstrap.
+type acmeStoreState int
+
+const (
+	storeJSON acmeStoreState = iota
+	storeBlank
+	storeMissing
+)
+
+// loadAcmeStoreGuardedLocked distinguishes:
+//   - storeJSON (including explicit `{}` reset): accepted immediately, updating/clearing lastGoodStores.
+//   - storeMissing (`rm acme.json`): retried once briefly for non-atomic `rm && mv`, then accepted as intentional reset.
+//   - storeBlank (existing 0-byte/whitespace file): rejected when lastGoodStores previously held entries so
+//     mid-truncation `O_TRUNC` writes never evict live customer TLS certificates.
 func (m *Manager) loadAcmeStoreGuardedLocked(storePath string, retryOnEmpty bool) (traefikAcmeStore, error) {
-	store, err := loadAcmeStoreStrict(storePath)
-	if err == nil && len(store) == 0 {
-		if prev, hadPrev := m.lastGoodStores[storePath]; hadPrev && len(prev) > 0 {
+	store, state, err := loadAcmeStoreClassified(storePath)
+	if err != nil {
+		return nil, err
+	}
+	prev, hadPrev := m.lastGoodStores[storePath]
+	if hadPrev && len(prev) > 0 {
+		switch state {
+		case storeBlank:
 			if retryOnEmpty {
 				for attempt := 0; attempt < 3; attempt++ {
 					m.storeMu.Unlock()
 					time.Sleep(50 * time.Millisecond)
 					m.storeMu.Lock()
-					retryStore, retryErr := loadAcmeStoreStrict(storePath)
+					retryStore, retryState, retryErr := loadAcmeStoreClassified(storePath)
 					if retryErr != nil {
 						return nil, retryErr
 					}
-					if len(retryStore) > 0 {
+					if retryState == storeJSON {
+						if len(retryStore) == 0 {
+							delete(m.lastGoodStores, storePath)
+						}
 						return retryStore, nil
 					}
 				}
 			}
 			return nil, fmt.Errorf("unexpected empty/truncated acme store (previously held %d resolver entries)", len(prev))
+		case storeMissing:
+			if retryOnEmpty {
+				// Brief single retry tolerates non-atomic `rm && mv` without permanently bricking intentional `rm acme.json`.
+				m.storeMu.Unlock()
+				time.Sleep(50 * time.Millisecond)
+				m.storeMu.Lock()
+				retryStore, retryState, retryErr := loadAcmeStoreClassified(storePath)
+				if retryErr != nil {
+					return nil, retryErr
+				}
+				if retryState == storeJSON {
+					if len(retryStore) == 0 {
+						delete(m.lastGoodStores, storePath)
+					}
+					return retryStore, nil
+				}
+				if retryState == storeBlank {
+					return nil, fmt.Errorf("unexpected empty/truncated acme store (previously held %d resolver entries)", len(prev))
+				}
+			}
+			delete(m.lastGoodStores, storePath)
+			return make(traefikAcmeStore), nil
+		case storeJSON:
+			if len(store) == 0 {
+				delete(m.lastGoodStores, storePath)
+			}
 		}
 	}
-	return store, err
+	return store, nil
 }
 
-// loadAcmeStoreStrict distinguishes a missing file (valid initial bootstrap: empty store, nil error)
-// from I/O or JSON parse failures (non-nil error so callers NEVER evict live certs or overwrite acme.json).
-func loadAcmeStoreStrict(path string) (traefikAcmeStore, error) {
+func loadAcmeStoreClassified(path string) (traefikAcmeStore, acmeStoreState, error) {
 	raw, err := os.ReadFile(path)
 	if err != nil {
 		if os.IsNotExist(err) {
-			return make(traefikAcmeStore), nil
+			return make(traefikAcmeStore), storeMissing, nil
 		}
-		return nil, err
+		return nil, storeMissing, err
 	}
 	if len(strings.TrimSpace(string(raw))) == 0 {
-		return make(traefikAcmeStore), nil
+		return make(traefikAcmeStore), storeBlank, nil
 	}
 	var store traefikAcmeStore
 	if err := json.Unmarshal(raw, &store); err != nil {
-		return nil, err
+		return nil, storeJSON, err
 	}
 	if store == nil {
 		store = make(traefikAcmeStore)
 	}
-	return store, nil
+	return store, storeJSON, nil
+}
+
+func loadAcmeStoreStrict(path string) (traefikAcmeStore, error) {
+	store, _, err := loadAcmeStoreClassified(path)
+	return store, err
 }
 
 func loadAcmeStore(path string) (traefikAcmeStore, error) {
@@ -1477,8 +1561,21 @@ func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
 }
 
 func combinePEM(certPEM, keyPEM []byte) []byte {
-	c := strings.TrimSpace(string(certPEM))
-	k := strings.TrimSpace(string(keyPEM))
+	// Normalize CRLF and strip blank lines so HAProxy Runtime API `<<\n...\n\n` heredoc
+	// never truncates multi-certificate chains at an internal blank line.
+	normalize := func(b []byte) string {
+		s := strings.ReplaceAll(string(b), "\r\n", "\n")
+		s = strings.ReplaceAll(s, "\r", "\n")
+		var lines []string
+		for _, line := range strings.Split(s, "\n") {
+			if trimmed := strings.TrimSpace(line); trimmed != "" {
+				lines = append(lines, trimmed)
+			}
+		}
+		return strings.Join(lines, "\n")
+	}
+	c := normalize(certPEM)
+	k := normalize(keyPEM)
 	return []byte(c + "\n" + k + "\n")
 }
 

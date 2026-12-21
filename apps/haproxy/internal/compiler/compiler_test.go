@@ -225,7 +225,7 @@ func TestSecurityPerformanceAndEdgeCases(t *testing.T) {
 		"http-request redirect scheme https code 301 if !{ ssl_fc } !is_acme_path",
 		"acl trusted_fwd_proxy src 10.0.0.0/8 172.16.0.0/12",
 		"option http-buffer-request",
-		"http-request deny deny_status 413 if { req.hdr_val(Content-Length) gt 1048576 } || { req.body_size gt 1048576 }",
+		`http-request return status 413 content-type text/plain string "413 Payload Too Large\n" if { req.hdr_val(Content-Length) gt 1048576 } || { req.body_size gt 1048576 }`,
 		"ssl verify required ca-file /etc/ssl/certs/ca-certificates.crt sni str(api.internal.example) verifyhost api.internal.example alpn h2,http/1.1",
 		"server https_term abns@dokploy_sni_sni_websecure_",
 		"bind abns@dokploy_sni_sni_websecure_",
@@ -483,11 +483,11 @@ func TestDeepHardeningCompatAndDisjointHoisting(t *testing.T) {
 		"req.hdr(X-Mode) -m str -- fast",
 		"urlp(debug) -m found",
 		"!{ var(txn.redir_new),strcmp(txn.full_url) eq 0 }",
-		"http-request return status 200 hdr Access-Control-Allow-Origin %[var(txn.cors_origin)]",
+		"http-request return status 200 hdr Access-Control-Allow-Origin %[var(txn.cors_",
 		"stick-table type ipv6 size 20k expire 60s store http_req_rate(1s)",
 		"http-request track-sc0 src,ipmask(32,64)",
 		"http-request return status 429 content-type text/plain string \"429 Too Many Requests\\n\" if { sc_http_req_rate(0) gt 10 }",
-		"http-request replace-path ^/v(?:[0-9]+)(.*) /\\1",
+		"http-request replace-path ^(?:/v(?:[0-9]+))(.*) /\\1 if { var(txn.spr_",
 		"server ctrl_api 127.0.0.1:9402",
 	}
 	for _, needle := range mustContain {
@@ -664,8 +664,8 @@ func TestGhostModeScale100HostsRedirectsAndACME(t *testing.T) {
 			t.Errorf("panel host must NEVER be in is_ep_redirect_host: %s", line)
 		}
 	}
-	// M7: Strict webhook path regex at edge
-	if !strings.Contains(res.Config, "acl __stealth_wh_deploy path_reg ^/api/deploy/(compose/)?[A-Za-z0-9._~-]+$") {
+	// M7: Strict webhook path regex at edge (rejecting dot segments . and ..)
+	if !strings.Contains(res.Config, `acl __stealth_wh_deploy path_reg ^/api/deploy/(compose/)?([A-Za-z0-9_~-][A-Za-z0-9._~-]*|\.[A-Za-z0-9_~-][A-Za-z0-9._~-]*|\.\.[A-Za-z0-9._~-]+)$`) {
 		t.Errorf("expected strict webhook path_reg ACL")
 	}
 }
@@ -805,7 +805,7 @@ func TestUntrustedDockerRoutersCannotHijackPanelHostsOrSNIPassthrough(t *testing
 			t.Errorf("blocked untrusted router %q leaked into config:\n%s", blocked, res.Config)
 		}
 	}
-	if !strings.Contains(res.Config, "acl __reserved_panel_host req.hdr(host),host_only,lower -m str -- panel.prod.example") ||
+	if !strings.Contains(res.Config, "acl __reserved_panel_host req.hdr(host),host_only,lower,regsub([.]+$,) -m str -- panel.prod.example") ||
 		!strings.Contains(res.Config, "if !__reserved_panel_host") {
 		t.Errorf("expected hostless docker catch-all to be guarded by !__reserved_panel_host:\n%s", res.Config)
 	}

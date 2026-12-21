@@ -214,10 +214,31 @@ const nextServiceKernelFallback = (
 	return stripKernelLimitsFromServiceOptions(settings, "both");
 };
 
+const snapshotSwarmTaskIds = async (
+	docker: Awaited<ReturnType<typeof getRemoteDocker>>,
+	serviceName: string,
+): Promise<Set<string>> => {
+	const ids = new Set<string>();
+	if (typeof (docker as { listTasks?: unknown }).listTasks !== "function") {
+		return ids;
+	}
+	try {
+		const tasks = (await docker.listTasks({
+			filters: JSON.stringify({ service: [serviceName] }),
+		})) as Array<{ ID?: string }>;
+		for (const t of tasks) {
+			if (t.ID) ids.add(t.ID);
+		}
+	} catch {
+		// Ignore task listing failures (e.g. new service not created yet)
+	}
+	return ids;
+};
+
 const detectSwarmKernelLimitRejection = async (
 	docker: Awaited<ReturnType<typeof getRemoteDocker>>,
 	serviceName: string,
-	sinceMs: number,
+	prevTaskIds: Set<string>,
 ): Promise<Error | null> => {
 	if (typeof (docker as { listTasks?: unknown }).listTasks !== "function") {
 		return null;
@@ -225,7 +246,7 @@ const detectSwarmKernelLimitRejection = async (
 	for (let attempt = 0; attempt < 4; attempt++) {
 		await sleep(1000);
 		let tasks: Array<{
-			UpdatedAt?: string;
+			ID?: string;
 			Status?: { State?: string; Err?: string };
 		}>;
 		try {
@@ -235,15 +256,11 @@ const detectSwarmKernelLimitRejection = async (
 		} catch {
 			return null;
 		}
-		const recent = tasks.filter((task) => {
-			if (!task.UpdatedAt) return true;
-			const ts = Date.parse(task.UpdatedAt);
-			return Number.isNaN(ts) || ts >= sinceMs - 2000;
-		});
-		if (recent.some((task) => task.Status?.State === "running")) {
+		const fresh = tasks.filter((task) => !task.ID || !prevTaskIds.has(task.ID));
+		if (fresh.some((task) => task.Status?.State === "running")) {
 			return null;
 		}
-		const rejected = recent.find(
+		const rejected = fresh.find(
 			(task) =>
 				(task.Status?.State === "rejected" ||
 					task.Status?.State === "failed") &&
@@ -569,7 +586,10 @@ export const lastLogLine = (logs: Buffer) => {
 	return (lines.at(-1) ?? "").trim().slice(0, 300);
 };
 
-export const initializeTraefikService = async ({
+export const initializeTraefikService = (options: TraefikOptions) =>
+	runQueued(options.serverId, () => recreateTraefikService(options));
+
+const recreateTraefikService = async ({
 	env,
 	additionalPorts = [],
 	serverId,
@@ -709,12 +729,41 @@ export const initializeTraefikService = async ({
 		};
 	};
 
+	const updateServiceWithKernelFallback = async (
+		opts: CreateServiceOptions,
+		versionIndex: number,
+		forceUpdate: number,
+	): Promise<{ activeOpts: CreateServiceOptions; prevTaskIds: Set<string> }> => {
+		let activeOpts = opts;
+		let prevTaskIds = await snapshotSwarmTaskIds(docker, appName);
+		while (true) {
+			try {
+				prevTaskIds = await snapshotSwarmTaskIds(docker, appName);
+				await service.update({
+					version: versionIndex,
+					...activeOpts,
+					TaskTemplate: {
+						...activeOpts.TaskTemplate,
+						ForceUpdate: forceUpdate,
+					},
+				});
+				return { activeOpts, prevTaskIds };
+			} catch (err) {
+				const fallback = nextServiceKernelFallback(activeOpts, err);
+				if (!fallback) {
+					throw err;
+				}
+				activeOpts = fallback;
+			}
+		}
+	};
+
 	const reconcileSwarmRuntimeKernelRejection = async (
 		currentOpts: CreateServiceOptions,
-		sinceMs: number,
+		initialPrevTaskIds: Set<string>,
 	) => {
 		let activeOpts = currentOpts;
-		let checkSince = sinceMs;
+		let prevTaskIds = initialPrevTaskIds;
 		while (true) {
 			const spec =
 				activeOpts.TaskTemplate && "ContainerSpec" in activeOpts.TaskTemplate
@@ -724,63 +773,46 @@ export const initializeTraefikService = async ({
 			const rejection = await detectSwarmKernelLimitRejection(
 				docker,
 				appName,
-				checkSince,
+				prevTaskIds,
 			);
 			if (!rejection) return;
 			const fallback = nextServiceKernelFallback(activeOpts, rejection);
 			if (!fallback) return;
 			const refreshed: any = await service.inspect();
-			activeOpts = fallback;
-			checkSince = Date.now();
-			await service.update({
-				version: Number.parseInt(refreshed.Version.Index, 10),
-				...activeOpts,
-				TaskTemplate: {
-					...activeOpts.TaskTemplate,
-					ForceUpdate: (refreshed.Spec?.TaskTemplate?.ForceUpdate ?? 0) + 1,
-				},
-			});
+			const updated = await updateServiceWithKernelFallback(
+				fallback,
+				Number.parseInt(refreshed.Version.Index, 10),
+				(refreshed.Spec?.TaskTemplate?.ForceUpdate ?? 0) + 1,
+			);
+			activeOpts = updated.activeOpts;
+			prevTaskIds = updated.prevTaskIds;
 		}
 	};
 
 	if (existing) {
-		let activeOpts = mergePreservedNetworks(
+		const baseOpts = mergePreservedNetworks(
 			settings,
 			existing.Spec?.TaskTemplate?.Networks,
 		);
-		let versionIndex = Number.parseInt(existing.Version.Index, 10);
-		let forceUpdate = (existing.Spec?.TaskTemplate?.ForceUpdate ?? 0) + 1;
-		let sinceMs = Date.now();
-		while (true) {
-			try {
-				sinceMs = Date.now();
-				await service.update({
-					version: versionIndex,
-					...activeOpts,
-					TaskTemplate: {
-						...activeOpts.TaskTemplate,
-						ForceUpdate: forceUpdate,
-					},
-				});
-				break;
-			} catch (err) {
-				const fallback = nextServiceKernelFallback(activeOpts, err);
-				if (!fallback) {
-					throw err;
-				}
-				activeOpts = fallback;
-			}
-		}
-		await reconcileSwarmRuntimeKernelRejection(activeOpts, sinceMs);
+		const updated = await updateServiceWithKernelFallback(
+			baseOpts,
+			Number.parseInt(existing.Version.Index, 10),
+			(existing.Spec?.TaskTemplate?.ForceUpdate ?? 0) + 1,
+		);
+		await reconcileSwarmRuntimeKernelRejection(
+			updated.activeOpts,
+			updated.prevTaskIds,
+		);
 		console.log(`${proxyLabel} Updated ✅`);
 		return;
 	}
 
+	let legacyInfo: any = null;
 	let legacyNetworks: Array<{ Target?: string; Aliases?: string[] }> | undefined;
 	// Remove legacy Swarm service before binding host ports 80/443 on the new HAProxy Swarm service.
 	if (appName !== LEGACY_TRAEFIK_CONTAINER_NAME) {
 		const legacy = docker.getService(LEGACY_TRAEFIK_CONTAINER_NAME);
-		const legacyInfo: any = await legacy.inspect().catch(() => null);
+		legacyInfo = await legacy.inspect().catch(() => null);
 		if (legacyInfo) {
 			legacyNetworks = legacyInfo.Spec?.TaskTemplate?.Networks;
 			await legacy.remove();
@@ -789,21 +821,23 @@ export const initializeTraefikService = async ({
 	}
 
 	let activeOpts = mergePreservedNetworks(settings, legacyNetworks);
-	let sinceMs = Date.now();
+	const prevTaskIds = new Set<string>();
 	while (true) {
 		try {
-			sinceMs = Date.now();
 			await docker.createService(activeOpts);
 			break;
 		} catch (err) {
 			const fallback = nextServiceKernelFallback(activeOpts, err);
 			if (!fallback) {
+				if (legacyInfo?.Spec) {
+					await docker.createService(legacyInfo.Spec).catch(() => {});
+				}
 				throw err;
 			}
 			activeOpts = fallback;
 		}
 	}
-	await reconcileSwarmRuntimeKernelRejection(activeOpts, sinceMs);
+	await reconcileSwarmRuntimeKernelRejection(activeOpts, prevTaskIds);
 	console.log(`${proxyLabel} Started ✅`);
 };
 

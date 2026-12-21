@@ -13,9 +13,13 @@ import { hasPlanOverWss, isSignInBlockedOverWss } from "./plan";
 import {
 	auditWssConnection,
 	handleWssConnection,
+	isAllowedWssOrigin,
+	markUpgradeHandled,
 	parseResizeMessage,
 	parseTerminalSize,
 	parseWssRequestUrl,
+	rejectUpgrade,
+	SSH_KEEPALIVE_CONFIG,
 	setupLocalServerSSHKey,
 } from "./utils";
 
@@ -83,7 +87,7 @@ export const setupTerminalWebSocketServer = (
 	server.on("upgrade", (req, socket, head) => {
 		const url = parseWssRequestUrl(req);
 		if (!url) {
-			socket.destroy();
+			rejectUpgrade(socket, 400, "Bad Request");
 			return;
 		}
 		const { pathname } = url;
@@ -91,6 +95,11 @@ export const setupTerminalWebSocketServer = (
 			return;
 		}
 		if (pathname === "/terminal") {
+			markUpgradeHandled(socket);
+			if (!isAllowedWssOrigin(req)) {
+				rejectUpgrade(socket, 403, "Forbidden");
+				return;
+			}
 			wssTerm.handleUpgrade(req, socket, head, function done(ws) {
 				wssTerm.emit("connection", ws, req);
 			});
@@ -139,7 +148,7 @@ export const setupTerminalWebSocketServer = (
 
 		if (isLocalServer) {
 			if (IS_CLOUD) {
-				ws.send("This feature is not available in the cloud version.");
+				safeSend("This feature is not available in the cloud version.");
 				ws.close();
 				return;
 			}
@@ -152,7 +161,7 @@ export const setupTerminalWebSocketServer = (
 			}
 
 			try {
-				ws.send("Setting up private SSH key...\n");
+				safeSend("Setting up private SSH key...\n");
 				const privateKey = await setupLocalServerSSHKey();
 
 				if (!privateKey) {
@@ -162,7 +171,7 @@ export const setupTerminalWebSocketServer = (
 
 				const dockerHost = await getDockerHost();
 
-				ws.send(`Found Docker host: ${dockerHost}\n`);
+				safeSend(`Found Docker host: ${dockerHost}\n`);
 
 				connectionDetails = {
 					host: dockerHost,
@@ -172,13 +181,13 @@ export const setupTerminalWebSocketServer = (
 				};
 			} catch (error) {
 				console.error(`Error setting up private SSH key: ${error}`);
-				ws.send(`Error setting up private SSH key: ${error}\n`);
+				safeSend(`Error setting up private SSH key: ${error}\n`);
 
 				if (
 					error instanceof Error &&
 					error.message.includes("Permission denied")
 				) {
-					ws.send(
+					safeSend(
 						`Please run the following command on your server to grant permission access and then reopen this window to reconnect:${COMMAND_TO_GRANT_PERMISSION_ACCESS}`,
 					);
 				}
@@ -295,6 +304,11 @@ export const setupTerminalWebSocketServer = (
 				}
 				conn.end();
 			})
-			.connect(connectionDetails);
+			.once("close", () => {
+				if (ws.readyState === ws.OPEN) {
+					ws.close();
+				}
+			})
+			.connect({ ...SSH_KEEPALIVE_CONFIG, ...connectionDetails });
 	});
 };

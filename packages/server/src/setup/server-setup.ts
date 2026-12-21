@@ -825,15 +825,21 @@ export const createTraefikInstance = () => {
 		DOKPLOY_NET_ID=$($SUDO_CMD docker network inspect --format '{{.Id}}' dokploy-network 2>/dev/null || true)
 		EXTRA_PROXY_NETS=""
 
-	    # Migrate legacy Swarm service if present (preserving any extra user networks)
+	    # Migrate legacy Swarm service if present (preserving both service-level overlay networks AND runtime task-attached isolated bridge networks)
 		if $SUDO_CMD docker service inspect dokploy-traefik > /dev/null 2>&1; then
 			EXTRA_PROXY_NETS="$EXTRA_PROXY_NETS $($SUDO_CMD docker service inspect --format '{{range .Spec.TaskTemplate.Networks}}{{.Target}} {{end}}' dokploy-traefik 2>/dev/null || true)"
+			for cid in $($SUDO_CMD docker ps --filter "name=^/?dokploy-traefik\\." -q 2>/dev/null || true); do
+				EXTRA_PROXY_NETS="$EXTRA_PROXY_NETS $($SUDO_CMD docker inspect --format '{{range $k, $v := .NetworkSettings.Networks}}{{$k}} {{end}}' "$cid" 2>/dev/null || true)"
+			done
 			echo "Migrating legacy Traefik service to standalone ${proxyLabel}..."
 			$SUDO_CMD docker service rm dokploy-traefik
 			sleep 8
 		fi
 		if $SUDO_CMD docker service inspect ${proxyName} > /dev/null 2>&1; then
 			EXTRA_PROXY_NETS="$EXTRA_PROXY_NETS $($SUDO_CMD docker service inspect --format '{{range .Spec.TaskTemplate.Networks}}{{.Target}} {{end}}' ${proxyName} 2>/dev/null || true)"
+			for cid in $($SUDO_CMD docker ps --filter "name=^/?${proxyName}\\." -q 2>/dev/null || true); do
+				EXTRA_PROXY_NETS="$EXTRA_PROXY_NETS $($SUDO_CMD docker inspect --format '{{range $k, $v := .NetworkSettings.Networks}}{{$k}} {{end}}' "$cid" 2>/dev/null || true)"
+			done
 			echo "Migrating ${proxyLabel} service to Standalone..."
 			$SUDO_CMD docker service rm ${proxyName}
 			sleep 8
@@ -902,7 +908,7 @@ export const createTraefikInstance = () => {
 				$SUDO_CMD docker run "$@" ${quotedProxyImage}
 			)
 
-			EXTRA_PROXY_NETS="$(printf '%s\\n' $EXTRA_PROXY_NETS | awk -v skip_id="$DOKPLOY_NET_ID" 'NF && $0 != "dokploy-network" && $0 != skip_id && !seen[$0]++')"
+			EXTRA_PROXY_NETS="$(printf '%s\\n' $EXTRA_PROXY_NETS | awk -v skip_id="$DOKPLOY_NET_ID" 'NF && $0 != "dokploy-network" && $0 != skip_id && $0 != "ingress" && $0 != "docker_gwbridge" && $0 != "bridge" && $0 != "host" && $0 != "none" && !seen[$0]++')"
 			if [ -n "$EXTRA_PROXY_NETS" ]; then
 				for net_name in $EXTRA_PROXY_NETS; do
 					$SUDO_CMD docker network connect "$net_name" ${proxyName} >/dev/null 2>&1 || true

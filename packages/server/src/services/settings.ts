@@ -59,11 +59,103 @@ export const getServiceImageDigest = async () => {
 	return currentDigest;
 };
 
-/** Returns latest version number and information whether server update is available by comparing current image's digest against digest for provided image tag via Docker hub API. */
+const getGhcrUpdateData = async (
+	imageRepo: string,
+	currentVersion: string,
+): Promise<IUpdateData> => {
+	const currentImageTag = getDokployImageTag();
+	const tokenRes = await fetch(
+		`https://ghcr.io/token?service=ghcr.io&scope=${encodeURIComponent(`repository:${imageRepo}:pull`)}`,
+		{
+			method: "GET",
+			signal: AbortSignal.timeout(15_000),
+		},
+	);
+	if (!tokenRes.ok) {
+		return DEFAULT_UPDATE_DATA;
+	}
+	const tokenBody = (await tokenRes.json()) as { token?: string };
+	if (!tokenBody.token) {
+		return DEFAULT_UPDATE_DATA;
+	}
+	const authHeaders = {
+		Authorization: `Bearer ${tokenBody.token}`,
+		Accept: [
+			"application/vnd.oci.image.index.v1+json",
+			"application/vnd.docker.distribution.manifest.list.v2+json",
+			"application/vnd.oci.image.manifest.v1+json",
+			"application/vnd.docker.distribution.manifest.v2+json",
+		].join(", "),
+	};
+	const manifestRes = await fetch(
+		`https://ghcr.io/v2/${imageRepo}/manifests/${encodeURIComponent(currentImageTag)}`,
+		{
+			method: "HEAD",
+			headers: authHeaders,
+			signal: AbortSignal.timeout(15_000),
+		},
+	);
+	if (!manifestRes.ok) {
+		return DEFAULT_UPDATE_DATA;
+	}
+	const remoteDigest = manifestRes.headers.get("docker-content-digest")?.trim();
+	if (!remoteDigest) {
+		return DEFAULT_UPDATE_DATA;
+	}
+
+	let currentDigest: string | null = null;
+	try {
+		currentDigest = await getServiceImageDigest();
+	} catch {
+		// Service may not be running in Swarm mode or may not carry a pinned digest.
+	}
+	if (currentDigest) {
+		return {
+			latestVersion: currentImageTag,
+			updateAvailable: currentDigest !== remoteDigest,
+		};
+	}
+
+	// Fallback to semver tag comparison if local Swarm digest isn't available.
+	const tagsRes = await fetch(`https://ghcr.io/v2/${imageRepo}/tags/list`, {
+		method: "GET",
+		headers: { Authorization: `Bearer ${tokenBody.token}` },
+		signal: AbortSignal.timeout(15_000),
+	});
+	if (!tagsRes.ok) {
+		return DEFAULT_UPDATE_DATA;
+	}
+	const tagsBody = (await tagsRes.json()) as { tags?: string[] };
+	const semverTags = (tagsBody.tags ?? [])
+		.map((tag) => ({ tag, clean: semver.clean(tag) }))
+		.filter((t): t is { tag: string; clean: string } => Boolean(t.clean))
+		.sort((a, b) => semver.rcompare(a.clean, b.clean));
+	const newest = semverTags[0];
+	const cleanedCurrent = semver.clean(currentVersion);
+	if (!newest || !cleanedCurrent) {
+		return DEFAULT_UPDATE_DATA;
+	}
+	return {
+		latestVersion: newest.tag,
+		updateAvailable: semver.gt(newest.clean, cleanedCurrent),
+	};
+};
+
+/** Returns latest version number and information whether server update is available by comparing current image's digest against the configured registry (GHCR by default, or Docker Hub for upstream images). */
 export const getUpdateData = async (
 	currentVersion: string,
 ): Promise<IUpdateData> => {
 	try {
+		const dokployImage = (
+			process.env.DOKPLOY_IMAGE || "ghcr.io/jawaddepp/dokploy-haproxy/panel"
+		).trim();
+		if (dokployImage.startsWith("ghcr.io/")) {
+			const repo = dokployImage.slice("ghcr.io/".length).split(":")[0] ?? "";
+			if (repo) {
+				return await getGhcrUpdateData(repo, currentVersion);
+			}
+		}
+
 		const baseUrl =
 			"https://hub.docker.com/v2/repositories/dokploy/dokploy/tags";
 		let url: string | null = `${baseUrl}?page_size=100`;

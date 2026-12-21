@@ -251,4 +251,50 @@ func TestBasicAuthUsersFileJail(t *testing.T) {
 	if rec.Code != http.StatusUnauthorized {
 		t.Fatalf("expected 401 for usersFile outside jail, got %d", rec.Code)
 	}
+
+	// Overlong password (>256 bytes) MUST be rejected before hashing
+	rec = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodGet, "/internal/basic-auth?mw=ok@file", nil)
+	req.Header.Set(InternalTokenHeader, "tok")
+	req.SetBasicAuth("inside", strings.Repeat("A", 300))
+	srv.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for >256 byte password, got %d", rec.Code)
+	}
+}
+
+func TestForwardAuthSSRFAndProtectedHeaders(t *testing.T) {
+	srv := NewServerWithToken("127.0.0.1:0", "tok")
+	dyn := config.NewDynamicConfig()
+	dyn.HTTP.Middlewares["docker-panel@docker"] = &config.HTTPMiddleware{
+		Provider:    "docker",
+		ForwardAuth: &config.ForwardAuthMW{Address: "http://dokploy:3000/api/health"},
+	}
+	dyn.HTTP.Middlewares["docker-rfc1918@docker"] = &config.HTTPMiddleware{
+		Provider:    "docker",
+		ForwardAuth: &config.ForwardAuthMW{Address: "http://10.0.0.5:8080/auth"},
+	}
+	dyn.HTTP.Middlewares["file-gcp-meta@file"] = &config.HTTPMiddleware{
+		Provider:    "file",
+		ForwardAuth: &config.ForwardAuthMW{Address: "http://metadata.google.internal/computeMetadata/v1/"},
+	}
+	srv.UpdateMiddlewares(dyn)
+
+	for _, mw := range []string{"docker-panel@docker", "docker-rfc1918@docker", "file-gcp-meta@file"} {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodGet, "/internal/forward-auth?mw="+mw, nil)
+		req.Header.Set(InternalTokenHeader, "tok")
+		srv.Handler().ServeHTTP(rec, req)
+		if rec.Code != http.StatusBadGateway {
+			t.Fatalf("expected 502 SSRF block for %s, got %d", mw, rec.Code)
+		}
+	}
+
+	// Verify protected headers are never forwarded by authResponseHeadersRegex
+	if !isProtectedHeaderName("host") || !isProtectedHeaderName("x-forwarded-for") || !isProtectedHeaderName("x-dokploy-token") {
+		t.Fatalf("expected host, x-forwarded-for, x-dokploy-* to be protected")
+	}
+	if isProtectedHeaderName("x-auth-user") {
+		t.Fatalf("legitimate x-auth-user should not be blocked")
+	}
 }

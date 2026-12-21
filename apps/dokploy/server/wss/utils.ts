@@ -2,6 +2,7 @@ import fs from "node:fs";
 import type { IncomingMessage } from "node:http";
 import os from "node:os";
 import path from "node:path";
+import type { Duplex } from "node:stream";
 import {
 	emitAuditEvent,
 	execAsync,
@@ -145,6 +146,82 @@ export const setupLocalServerSSHKey = async () => {
 	const privateKey = fs.readFileSync(sshKeyPath, "utf8");
 
 	return privateKey;
+};
+
+export const SSH_KEEPALIVE_CONFIG = {
+	readyTimeout: 30_000,
+	keepaliveInterval: 15_000,
+	keepaliveCountMax: 4,
+} as const;
+
+const handledUpgradeSockets = new WeakSet<Duplex>();
+
+export const markUpgradeHandled = (socket: Duplex) => {
+	handledUpgradeSockets.add(socket);
+};
+
+export const isUpgradeHandled = (socket: Duplex): boolean =>
+	handledUpgradeSockets.has(socket);
+
+export const rejectUpgrade = (
+	socket: Duplex,
+	statusCode: number,
+	reason: string,
+) => {
+	handledUpgradeSockets.add(socket);
+	if (socket.destroyed) return;
+	const payload = `HTTP/1.1 ${statusCode} ${reason}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`;
+	if (socket.writable) {
+		socket.end(payload);
+		const timer = setTimeout(() => {
+			if (!socket.destroyed) socket.destroy();
+		}, 200);
+		timer.unref?.();
+	} else {
+		socket.destroy();
+	}
+};
+
+/**
+ * Prevents Cross-Site WebSocket Hijacking (CSWSH) on browser upgrades.
+ * - If an `Origin` header is present, it must strictly match the canonical request origin
+ *   (`x-forwarded-proto` + `Host`).
+ * - If `Origin` is absent while `Cookie` is present, fail closed (browsers always send `Origin`
+ *   on WebSocket upgrades).
+ * - Non-browser clients without `Origin` or `Cookie` (e.g. `x-api-key` or internal test harnesses)
+ *   are allowed through to token/session authentication.
+ */
+export const isAllowedWssOrigin = (req: IncomingMessage): boolean => {
+	const rawOrigin = req.headers.origin;
+	const origin = (Array.isArray(rawOrigin) ? rawOrigin[0] : rawOrigin)?.trim();
+	if (!origin) {
+		const rawCookie = req.headers.cookie;
+		const hasCookie = Array.isArray(rawCookie)
+			? rawCookie.some((c) => c.trim().length > 0)
+			: Boolean(rawCookie?.trim());
+		return !hasCookie;
+	}
+	const rawHost = req.headers.host;
+	const host = (Array.isArray(rawHost) ? rawHost[0] : rawHost)?.trim();
+	if (!host) return false;
+
+	const rawProto = req.headers["x-forwarded-proto"];
+	const firstProto = (Array.isArray(rawProto) ? rawProto[0] : rawProto)
+		?.split(",")[0]
+		?.trim()
+		.toLowerCase();
+	const proto = firstProto === "https" ? "https" : "http";
+
+	try {
+		const parsedOrigin = new URL(origin);
+		if (parsedOrigin.protocol !== "http:" && parsedOrigin.protocol !== "https:") {
+			return false;
+		}
+		const expectedOrigin = new URL(`${proto}://${host}`).origin;
+		return parsedOrigin.origin === expectedOrigin;
+	} catch {
+		return false;
+	}
 };
 
 /**

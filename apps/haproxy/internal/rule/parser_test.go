@@ -77,10 +77,18 @@ func TestConvertTraefikRegexp(t *testing.T) {
 	if got != want {
 		t.Fatalf("got %q, want %q", got, want)
 	}
-	// Preserve standard quantifiers
+	// Preserve standard quantifiers and nested quantifiers inside named groups
 	q := ConvertTraefikRegexp("^/v[0-9]{1,3}/items$")
 	if q != "^/v[0-9]{1,3}/items$" {
 		t.Fatalf("quantifier mangled: %q", q)
+	}
+	nested := ConvertTraefikRegexp("/users/{id:[0-9]{1,4}}/name/{slug:\\p{L}{2,8}}")
+	if nested != "/users/([0-9]{1,4})/name/(\\p{L}{2,8})" {
+		t.Fatalf("nested quantifier/unicode mangled: %q", nested)
+	}
+	nonCap := MakeRegexpNonCapturing(`/v(1|2)/[a(b)]/\(lit\)/(?:already)/(?P<x>foo)`)
+	if nonCap != `/v(?:1|2)/[a(b)]/\(lit\)/(?:already)/(?:foo)` {
+		t.Fatalf("MakeRegexpNonCapturing mismatch: %q", nonCap)
 	}
 }
 

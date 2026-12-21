@@ -653,8 +653,9 @@ func (r *TCPRouter) UnmarshalYAML(value *yaml.Node) error {
 }
 
 type TCPRouterTLS struct {
-	Passthrough  bool   `yaml:"passthrough" json:"passthrough"`
-	CertResolver string `yaml:"certResolver" json:"certResolver"`
+	Passthrough  bool        `yaml:"passthrough" json:"passthrough"`
+	CertResolver string      `yaml:"certResolver" json:"certResolver"`
+	Domains      []TLSDomain `yaml:"domains" json:"domains"`
 	disabled     bool
 }
 

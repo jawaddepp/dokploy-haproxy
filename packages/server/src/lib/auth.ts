@@ -1075,7 +1075,13 @@ const validatedRequests = new WeakMap<
 	ReturnType<typeof resolveRequest>
 >();
 
-export const validateRequest = (request: IncomingMessage) => {
+export const validateRequest = (
+	request: IncomingMessage,
+	options?: { bypassCache?: boolean },
+) => {
+	if (options?.bypassCache) {
+		return resolveRequest(request);
+	}
 	let result = validatedRequests.get(request);
 	if (!result) {
 		result = resolveRequest(request);

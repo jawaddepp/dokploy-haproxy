@@ -150,6 +150,20 @@ func TestAcmeSameFilenameRotationAndUnreadableStoreRetention(t *testing.T) {
 	if _, statErr := os.Stat(pemPath); statErr != nil {
 		t.Fatalf("expected existing PEM file retained during unreadable acme.json: %v", statErr)
 	}
+
+	// 5. Explicit valid empty JSON `{}` resets the store cleanly (not treated as accidental 0-byte truncation)
+	if err := os.WriteFile(storePath, []byte("{}\n"), 0o600); err != nil {
+		t.Fatalf("write empty {} acme.json: %v", err)
+	}
+	if _, err5 := mgr.SyncStaticAndCustom(staticCfg, dynCfg); err5 != nil {
+		t.Fatalf("explicit {} reset must succeed cleanly, got %v", err5)
+	}
+	if mgr.Summary().ACME != 0 {
+		t.Fatalf("expected ACME=0 after explicit {} reset, got %d", mgr.Summary().ACME)
+	}
+	if mgr.Summary().LastError != "" {
+		t.Fatalf("expected sync error cleared on clean recovery, got %q", mgr.Summary().LastError)
+	}
 }
 
 func TestCollectDesiredCertsMergesSANsAndSkipsNegatedHosts(t *testing.T) {

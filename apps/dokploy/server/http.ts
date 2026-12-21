@@ -57,12 +57,16 @@ export const readBody = async (
 	let size = 0;
 	for await (const chunk of req) {
 		size += chunk.length;
-		if (size <= sizeLimit) chunks.push(chunk);
-	}
-	if (size > sizeLimit) {
-		res.writeHead(413, { "content-type": "text/plain" });
-		res.end("Body exceeded size limit");
-		return null;
+		if (size > sizeLimit) {
+			res.writeHead(413, {
+				"content-type": "text/plain",
+				connection: "close",
+			});
+			res.end("Body exceeded size limit");
+			req.destroy();
+			return null;
+		}
+		chunks.push(chunk);
 	}
 	if (size === 0) return { body: undefined };
 	const text = Buffer.concat(chunks).toString("utf8");

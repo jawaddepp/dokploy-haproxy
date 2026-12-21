@@ -3,6 +3,7 @@ import type http from "node:http";
 import {
 	findDeploymentByLogPath,
 	findServerById,
+	getAccessibleServerIds,
 	IS_CLOUD,
 	validateRequest,
 } from "@dokploy/server";
@@ -15,7 +16,11 @@ import { hasPlanOverWss, isSignInBlockedOverWss } from "./plan";
 import {
 	auditWssConnection,
 	handleWssConnection,
+	isAllowedWssOrigin,
+	markUpgradeHandled,
 	parseWssRequestUrl,
+	rejectUpgrade,
+	SSH_KEEPALIVE_CONFIG,
 } from "./utils";
 
 export const setupDeploymentLogsWebSocketServer = (
@@ -29,7 +34,7 @@ export const setupDeploymentLogsWebSocketServer = (
 	server.on("upgrade", (req, socket, head) => {
 		const url = parseWssRequestUrl(req);
 		if (!url) {
-			socket.destroy();
+			rejectUpgrade(socket, 400, "Bad Request");
 			return;
 		}
 		const { pathname } = url;
@@ -38,6 +43,11 @@ export const setupDeploymentLogsWebSocketServer = (
 			return;
 		}
 		if (pathname === "/listen-deployment") {
+			markUpgradeHandled(socket);
+			if (!isAllowedWssOrigin(req)) {
+				rejectUpgrade(socket, 403, "Forbidden");
+				return;
+			}
 			wssTerm.handleUpgrade(req, socket, head, function done(ws) {
 				wssTerm.emit("connection", ws, req);
 			});
@@ -86,16 +96,14 @@ export const setupDeploymentLogsWebSocketServer = (
 			return;
 		}
 
+		let deployment: Awaited<ReturnType<typeof findDeploymentByLogPath>>;
 		try {
 			const ctxLike = {
 				user: { id: user.id },
 				session: { activeOrganizationId: session.activeOrganizationId },
 			} as Parameters<typeof assertDeploymentAccess>[0];
-			await assertDeploymentAccess(
-				ctxLike,
-				await findDeploymentByLogPath(logPath),
-				"read",
-			);
+			deployment = await findDeploymentByLogPath(logPath);
+			await assertDeploymentAccess(ctxLike, deployment, "read");
 		} catch {
 			ws.close(4003, "Not authorized");
 			return;
@@ -104,6 +112,53 @@ export const setupDeploymentLogsWebSocketServer = (
 		if (ws.readyState !== ws.OPEN) {
 			return;
 		}
+
+		// Pin remote SSH log streaming to the deployment's actual host server (preventing
+		// arbitrary cross-server file reads via a caller-supplied serverId).
+		if (serverId) {
+			const resolvedExpectedServerId =
+				deployment?.buildServerId ??
+				deployment?.application?.buildServerId ??
+				deployment?.application?.serverId ??
+				deployment?.compose?.serverId ??
+				deployment?.previewDeployment?.application?.buildServerId ??
+				deployment?.previewDeployment?.application?.serverId ??
+				deployment?.schedule?.serverId ??
+				undefined;
+			if (
+				resolvedExpectedServerId !== undefined &&
+				resolvedExpectedServerId !== serverId
+			) {
+				ws.close(4003, "Not authorized");
+				return;
+			}
+			// If deployment does not carry an explicit server binding (e.g. backup/volumeBackup),
+			// ensure the caller is explicitly authorized for the requested remote server.
+			if (
+				resolvedExpectedServerId === undefined &&
+				session.activeOrganizationId &&
+				typeof getAccessibleServerIds === "function"
+			) {
+				const accessible = await getAccessibleServerIds({
+					userId: user.id,
+					activeOrganizationId: session.activeOrganizationId,
+				});
+				if (!accessible.has(serverId)) {
+					ws.close(4003, "Not authorized");
+					return;
+				}
+			}
+		}
+
+		if (ws.readyState !== ws.OPEN) {
+			return;
+		}
+
+		const sendBounded = (chunk: string) => {
+			if (ws.readyState === ws.OPEN && (ws.bufferedAmount ?? 0) < 2_000_000) {
+				ws.send(chunk);
+			}
+		};
 
 		let tailProcess: ReturnType<typeof spawn> | null = null;
 		let sshClient: Client | null = null;
@@ -185,7 +240,12 @@ export const setupDeploymentLogsWebSocketServer = (
 				sshClient = new Client();
 				ws.once("close", closeSshSession);
 				sshClient
-					.on("close", clearSshDestroyTimer)
+					.on("close", () => {
+						clearSshDestroyTimer();
+						if (ws.readyState === ws.OPEN) {
+							ws.close();
+						}
+					})
 					.on("ready", () => {
 						if (closed || ws.readyState !== ws.OPEN) {
 							closeSshSession();
@@ -214,21 +274,17 @@ export const setupDeploymentLogsWebSocketServer = (
 									ws.close();
 								})
 								.on("data", (data: string) => {
-									if (ws.readyState === ws.OPEN) {
-										ws.send(data.toString());
-									}
+									sendBounded(data.toString());
 								})
 								.stderr.on("data", (data) => {
-									if (ws.readyState === ws.OPEN) {
-										ws.send(data.toString());
-									}
+									sendBounded(data.toString());
 								});
 						});
 					})
 					.on("error", (err) => {
 						clearSshDestroyTimer();
 						if (ws.readyState === ws.OPEN) {
-							ws.send(`SSH error: ${err.message}`);
+							sendBounded(`SSH error: ${err.message}`);
 							ws.close();
 						}
 						if (sshClient) {
@@ -236,6 +292,7 @@ export const setupDeploymentLogsWebSocketServer = (
 						}
 					})
 					.connect({
+						...SSH_KEEPALIVE_CONFIG,
 						host: server.ipAddress,
 						port: server.port,
 						username: server.username,
@@ -254,17 +311,13 @@ export const setupDeploymentLogsWebSocketServer = (
 
 				if (stdout) {
 					stdout.on("data", (data) => {
-						if (ws.readyState === ws.OPEN) {
-							ws.send(data.toString());
-						}
+						sendBounded(data.toString());
 					});
 				}
 
 				if (stderr) {
 					stderr.on("data", (data) => {
-						if (ws.readyState === ws.OPEN) {
-							ws.send(new Error(`tail error: ${data.toString()}`).message);
-						}
+						sendBounded(new Error(`tail error: ${data.toString()}`).message);
 					});
 				}
 

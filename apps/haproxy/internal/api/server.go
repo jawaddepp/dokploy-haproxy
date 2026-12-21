@@ -157,7 +157,7 @@ func (s *Server) handleRawData(w http.ResponseWriter, _ *http.Request) {
 		return
 	}
 	writeJSON(w, map[string]any{
-		"routers":     dyn.HTTP.Routers,
+		"routers":     redactRouters(dyn.HTTP.Routers),
 		"services":    redactServices(dyn.HTTP.Services),
 		"middlewares": redactMiddlewares(dyn.HTTP.Middlewares),
 	})
@@ -169,8 +169,9 @@ func (s *Server) handleRouters(w http.ResponseWriter, _ *http.Request) {
 		writeJSON(w, []any{})
 		return
 	}
-	out := make([]map[string]any, 0, len(dyn.HTTP.Routers))
-	for name, r := range dyn.HTTP.Routers {
+	redacted := redactRouters(dyn.HTTP.Routers)
+	out := make([]map[string]any, 0, len(redacted))
+	for name, r := range redacted {
 		out = append(out, map[string]any{
 			"name":        name,
 			"rule":        r.Rule,
@@ -246,10 +247,7 @@ func redactMiddlewares(src map[string]*config.HTTPMiddleware) map[string]*config
 		}
 		if mw.ForwardAuth != nil {
 			fa := *mw.ForwardAuth
-			if u, err := url.Parse(fa.Address); err == nil && u.User != nil {
-				u.User = url.UserPassword("redacted", "redacted")
-				fa.Address = u.String()
-			}
+			fa.Address = redactURLSecrets(fa.Address)
 			cp.ForwardAuth = &fa
 		}
 		if mw.Headers != nil && (len(mw.Headers.CustomRequestHeaders) > 0 || len(mw.Headers.CustomResponseHeaders) > 0) {
@@ -283,6 +281,185 @@ func redactMiddlewares(src map[string]*config.HTTPMiddleware) map[string]*config
 	return out
 }
 
+func redactRouters(src map[string]*config.HTTPRouter) map[string]*config.HTTPRouter {
+	out := make(map[string]*config.HTTPRouter, len(src))
+	for name, rt := range src {
+		if rt == nil {
+			continue
+		}
+		cp := *rt
+		cp.Rule = redactRuleSecrets(rt.Rule)
+		out[name] = &cp
+	}
+	return out
+}
+
+// redactRuleSecrets scrubs literal/regex secret values inside Header/Headers/HeaderRegexp/
+// HeadersRegexp/Query/QueryRegexp matchers whenever the header or query key is sensitive.
+func redactRuleSecrets(ruleStr string) string {
+	if ruleStr == "" {
+		return ruleStr
+	}
+	var out strings.Builder
+	out.Grow(len(ruleStr))
+	i := 0
+	for i < len(ruleStr) {
+		// Find next identifier followed by '('
+		start := i
+		for i < len(ruleStr) && ((ruleStr[i] >= 'a' && ruleStr[i] <= 'z') || (ruleStr[i] >= 'A' && ruleStr[i] <= 'Z')) {
+			i++
+		}
+		ident := ruleStr[start:i]
+		if i < len(ruleStr) && ruleStr[i] == '(' && isSecretMatcherIdent(ident) {
+			// Scan matching ')' respecting backtick and quote strings.
+			j := i + 1
+			var quote byte
+			escaped := false
+			for j < len(ruleStr) {
+				c := ruleStr[j]
+				if escaped {
+					escaped = false
+					j++
+					continue
+				}
+				if quote != 0 {
+					if c == '\\' && quote != '`' {
+						escaped = true
+					} else if c == quote {
+						quote = 0
+					}
+					j++
+					continue
+				}
+				if c == '`' || c == '"' || c == '\'' {
+					quote = c
+					j++
+					continue
+				}
+				if c == ')' {
+					break
+				}
+				j++
+			}
+			if j < len(ruleStr) && ruleStr[j] == ')' {
+				args := ruleStr[i+1 : j]
+				out.WriteString(ident)
+				out.WriteByte('(')
+				out.WriteString(redactMatcherArgs(args))
+				out.WriteByte(')')
+				i = j + 1
+				continue
+			}
+		}
+		out.WriteString(ident)
+		if i < len(ruleStr) {
+			out.WriteByte(ruleStr[i])
+			i++
+		}
+	}
+	return out.String()
+}
+
+func isSecretMatcherIdent(ident string) bool {
+	switch strings.ToLower(ident) {
+	case "header", "headers", "headerregexp", "headersregexp", "query", "queryregexp":
+		return true
+	default:
+		return false
+	}
+}
+
+func redactMatcherArgs(args string) string {
+	// Parse up to 2 quoted args separated by comma, or 1 quoted `key=val` arg.
+	type argSpan struct {
+		raw   string
+		quote byte
+		val   string
+	}
+	var spans []argSpan
+	i := 0
+	for i < len(args) {
+		for i < len(args) && (args[i] == ' ' || args[i] == '\t' || args[i] == ',') {
+			i++
+		}
+		if i >= len(args) {
+			break
+		}
+		q := args[i]
+		if q != '`' && q != '"' && q != '\'' {
+			return args
+		}
+		j := i + 1
+		escaped := false
+		for j < len(args) {
+			c := args[j]
+			if escaped {
+				escaped = false
+				j++
+				continue
+			}
+			if c == '\\' && q != '`' {
+				escaped = true
+				j++
+				continue
+			}
+			if c == q {
+				break
+			}
+			j++
+		}
+		if j >= len(args) {
+			return args
+		}
+		spans = append(spans, argSpan{raw: args[i : j+1], quote: q, val: args[i+1 : j]})
+		i = j + 1
+	}
+	if len(spans) == 2 && isSensitiveHeaderName(spans[0].val) {
+		q := string(spans[1].quote)
+		return spans[0].raw + ", " + q + "[redacted]" + q
+	}
+	if len(spans) == 1 {
+		if eq := strings.IndexByte(spans[0].val, '='); eq > 0 && isSensitiveHeaderName(spans[0].val[:eq]) {
+			q := string(spans[0].quote)
+			return q + spans[0].val[:eq] + "=[redacted]" + q
+		}
+	}
+	return args
+}
+
+func redactURLSecrets(rawURL string) string {
+	if rawURL == "" {
+		return rawURL
+	}
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return rawURL
+	}
+	changed := false
+	if u.User != nil {
+		u.User = url.UserPassword("redacted", "redacted")
+		changed = true
+	}
+	if u.RawQuery != "" {
+		q := u.Query()
+		qChanged := false
+		for k := range q {
+			if isSensitiveHeaderName(k) {
+				q.Set(k, "[redacted]")
+				qChanged = true
+			}
+		}
+		if qChanged {
+			u.RawQuery = q.Encode()
+			changed = true
+		}
+	}
+	if !changed {
+		return rawURL
+	}
+	return u.String()
+}
+
 func redactServices(src map[string]*config.HTTPService) map[string]*config.HTTPService {
 	out := make(map[string]*config.HTTPService, len(src))
 	for name, svc := range src {
@@ -295,25 +472,25 @@ func redactServices(src map[string]*config.HTTPService) map[string]*config.HTTPS
 			if len(svc.LoadBalancer.Servers) > 0 {
 				servers := make([]config.HTTPServer, len(svc.LoadBalancer.Servers))
 				for i, srv := range svc.LoadBalancer.Servers {
-					if u, err := url.Parse(srv.URL); err == nil && u.User != nil {
-						u.User = url.UserPassword("redacted", "redacted")
-						srv.URL = u.String()
-					}
+					srv.URL = redactURLSecrets(srv.URL)
 					servers[i] = srv
 				}
 				lb.Servers = servers
 			}
-			if svc.LoadBalancer.HealthCheck != nil && len(svc.LoadBalancer.HealthCheck.Headers) > 0 {
+			if svc.LoadBalancer.HealthCheck != nil {
 				hc := *svc.LoadBalancer.HealthCheck
-				redactedHdrs := make(map[string]string, len(svc.LoadBalancer.HealthCheck.Headers))
-				for k, v := range svc.LoadBalancer.HealthCheck.Headers {
-					if isSensitiveHeaderName(k) && v != "" {
-						redactedHdrs[k] = "[redacted]"
-					} else {
-						redactedHdrs[k] = v
+				hc.Path = redactURLSecrets(hc.Path)
+				if len(svc.LoadBalancer.HealthCheck.Headers) > 0 {
+					redactedHdrs := make(map[string]string, len(svc.LoadBalancer.HealthCheck.Headers))
+					for k, v := range svc.LoadBalancer.HealthCheck.Headers {
+						if isSensitiveHeaderName(k) && v != "" {
+							redactedHdrs[k] = "[redacted]"
+						} else {
+							redactedHdrs[k] = v
+						}
 					}
+					hc.Headers = redactedHdrs
 				}
-				hc.Headers = redactedHdrs
 				lb.HealthCheck = &hc
 			}
 			cp.LoadBalancer = &lb
@@ -399,7 +576,14 @@ func redactSensitiveHeaderACLLine(trimmed string) (string, bool) {
 		return "", false
 	}
 	fetchLow := strings.ToLower(fields[2])
-	if !strings.HasPrefix(fetchLow, "req.hdr(") && !strings.HasPrefix(fetchLow, "hdr(") {
+	isHdr := strings.HasPrefix(fetchLow, "req.hdr(") || strings.HasPrefix(fetchLow, "hdr(")
+	isURLP := strings.HasPrefix(fetchLow, "urlp(")
+	isCook := strings.HasPrefix(fetchLow, "req.cook(") || strings.HasPrefix(fetchLow, "cook(")
+	if !isHdr && !isURLP && !isCook {
+		return "", false
+	}
+	// Do not redact presence-only checks (`-m found`) that carry no secret values.
+	if len(fields) == 5 && strings.EqualFold(fields[3], "-m") && strings.EqualFold(fields[4], "found") {
 		return "", false
 	}
 	openIdx := strings.IndexByte(fields[2], '(')
@@ -407,8 +591,8 @@ func redactSensitiveHeaderACLLine(trimmed string) (string, bool) {
 	if openIdx < 0 || closeIdx <= openIdx+1 {
 		return "", false
 	}
-	hdrName := fields[2][openIdx+1 : closeIdx]
-	if !isSensitiveHeaderName(hdrName) {
+	keyName := fields[2][openIdx+1 : closeIdx]
+	if !isCook && !isSensitiveHeaderName(keyName) {
 		return "", false
 	}
 	if sepIdx := strings.Index(trimmed, " -- "); sepIdx >= 0 {
@@ -419,12 +603,15 @@ func redactSensitiveHeaderACLLine(trimmed string) (string, bool) {
 
 func redactHTTPCheckSendLine(trimmed string) string {
 	tokens := splitHAProxyTokens(trimmed)
-	for i := 0; i+2 < len(tokens); i++ {
-		if strings.EqualFold(tokens[i], "hdr") {
+	for i := 0; i < len(tokens); i++ {
+		if strings.EqualFold(tokens[i], "hdr") && i+2 < len(tokens) {
 			if isSensitiveHeaderName(tokens[i+1]) {
 				tokens[i+2] = "<REDACTED>"
 			}
 			i += 2
+		} else if strings.EqualFold(tokens[i], "uri") && i+1 < len(tokens) {
+			tokens[i+1] = redactURLSecrets(tokens[i+1])
+			i++
 		}
 	}
 	return strings.Join(tokens, " ")

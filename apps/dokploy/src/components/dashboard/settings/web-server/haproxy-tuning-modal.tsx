@@ -4,6 +4,7 @@ import {
 	haproxyTimeoutSchema,
 	trustedProxySchema,
 } from "@dokploy/server/utils/traefik/haproxy-limits";
+import copy from "copy-to-clipboard";
 import {
 	Activity,
 	AlertTriangle,
@@ -86,6 +87,7 @@ export const HaproxyTuningModal = ({ children, serverId }: Props) => {
 	const currentKeyRef = useRef(currentKey);
 	const activeTabRef = useRef(activeTab);
 	const saveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+	const saveResolveRef = useRef<(() => void) | null>(null);
 	const utils = api.useUtils();
 
 	isOpenRef.current = isOpen;
@@ -96,6 +98,11 @@ export const HaproxyTuningModal = ({ children, serverId }: Props) => {
 		if (saveTimerRef.current !== null) {
 			clearTimeout(saveTimerRef.current);
 			saveTimerRef.current = null;
+		}
+		if (saveResolveRef.current !== null) {
+			const resolve = saveResolveRef.current;
+			saveResolveRef.current = null;
+			resolve();
 		}
 	};
 
@@ -250,8 +257,10 @@ export const HaproxyTuningModal = ({ children, serverId }: Props) => {
 			// Wait past the controller's 250ms debounce so live status (& config if open) reflect the reload.
 			await new Promise<void>((resolve) => {
 				clearSaveTimer();
+				saveResolveRef.current = resolve;
 				saveTimerRef.current = setTimeout(() => {
 					saveTimerRef.current = null;
+					saveResolveRef.current = null;
 					resolve();
 				}, 600);
 			});
@@ -978,7 +987,7 @@ export const HaproxyTuningModal = ({ children, serverId }: Props) => {
 								disabled={!generatedConfig}
 								onClick={() => {
 									if (generatedConfig) {
-										navigator.clipboard.writeText(generatedConfig);
+										copy(generatedConfig);
 										toast.success("Copied haproxy.cfg to clipboard");
 									}
 								}}

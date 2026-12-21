@@ -38,6 +38,7 @@ interface Props {
 }
 
 export const EditTraefikEnv = ({ children, serverId }: Props) => {
+	const [isOpen, setIsOpen] = useState(false);
 	const [canEdit, setCanEdit] = useState(true);
 
 	const { data } = api.settings.readTraefikEnv.useQuery({
@@ -84,8 +85,9 @@ export const EditTraefikEnv = ({ children, serverId }: Props) => {
 		}
 	};
 
-	// Add keyboard shortcut for Ctrl+S/Cmd+S
+	// Add keyboard shortcut for Ctrl+S/Cmd+S (only when dialog is open)
 	useEffect(() => {
+		if (!isOpen) return;
 		const handleKeyDown = (e: KeyboardEvent) => {
 			if (
 				(e.ctrlKey || e.metaKey) &&
@@ -102,10 +104,10 @@ export const EditTraefikEnv = ({ children, serverId }: Props) => {
 		return () => {
 			document.removeEventListener("keydown", handleKeyDown);
 		};
-	}, [form, onSubmit, isPending, canEdit]);
+	}, [isOpen, form, onSubmit, isPending, canEdit]);
 
 	return (
-		<Dialog>
+		<Dialog open={isOpen} onOpenChange={setIsOpen}>
 			<DialogTrigger asChild>{children}</DialogTrigger>
 			<DialogContent className="sm:max-w-4xl">
 				<DialogHeader>
@@ -133,14 +135,10 @@ export const EditTraefikEnv = ({ children, serverId }: Props) => {
 											<CodeEditor
 												language="properties"
 												wrapperClassName="h-140 font-mono"
-												placeholder={`TRAEFIK_CERTIFICATESRESOLVERS_LETSENCRYPT_ACME_EMAIL=test@localhost.com
-TRAEFIK_CERTIFICATESRESOLVERS_LETSENCRYPT_STORAGE=/etc/dokploy/traefik/dynamic/acme.json
-TRAEFIK_CERTIFICATESRESOLVERS_LETSENCRYPT_HTTP_CHALLENGE=true
-TRAEFIK_CERTIFICATESRESOLVERS_LETSENCRYPT_HTTP_CHALLENGE_PRETTY=true
-TRAEFIK_CERTIFICATESRESOLVERS_LETSENCRYPT_HTTP_CHALLENGE_ENTRYPOINT=web
-TRAEFIK_CERTIFICATESRESOLVERS_LETSENCRYPT_HTTP_CHALLENGE_DNS_CHALLENGE=true
-TRAEFIK_CERTIFICATESRESOLVERS_LETSENCRYPT_HTTP_CHALLENGE_DNS_PROVIDER=cloudflare
-                                                    `}
+												placeholder={`# Optional ACME DNS-01 provider credentials (lego) & proxy runtime env
+CF_DNS_API_TOKEN=your-cloudflare-api-token
+TZ=UTC
+DOKPLOY_ENTRY_ALLOW_WEBHOOKS=false`}
 												{...field}
 											/>
 										</FormControl>

@@ -2,7 +2,7 @@ export const CONNECT_STEPS = [
 	"SSH connection from Dokploy",
 	"Ubuntu or Debian",
 	"2 GB RAM and 30 GB disk",
-	"Docker and Traefik installed",
+	"Docker and HAProxy installed",
 ] as const;
 
 export type ConnectFailKind =
@@ -71,7 +71,7 @@ export const CONNECT_FAILURES: Record<ConnectFailKind, ConnectFailure> = {
 	},
 	setup: {
 		step: 3,
-		title: "Installing Docker and Traefik didn't finish",
+		title: "Installing Docker and HAProxy didn't finish",
 		body: "Dokploy connected to the server, but the install stopped before it was ready.",
 		fix: [
 			"Make sure the server can reach the internet and nothing else is using ports 80 and 443.",

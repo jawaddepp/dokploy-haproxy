@@ -39,6 +39,7 @@ type Manager struct {
 	startedAt          time.Time
 	version         string
 	exitedCh        chan struct{}
+	stopped         bool
 }
 
 type ManagerOptions struct {
@@ -115,6 +116,19 @@ func (m *Manager) detectVersion() string {
 	return strings.TrimSpace(first)
 }
 
+func (m *Manager) minimalEnv() []string {
+	env := []string{
+		"PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+	}
+	if tz := os.Getenv("TZ"); tz != "" {
+		env = append(env, "TZ="+tz)
+	}
+	if len(m.extraEnv) > 0 {
+		env = append(env, m.extraEnv...)
+	}
+	return env
+}
+
 func (m *Manager) Validate(cfgContent string) error {
 	dir := filepath.Dir(m.configPath)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
@@ -129,6 +143,7 @@ func (m *Manager) Validate(cfgContent string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, m.binaryPath, "-c", "-f", candidate)
+	cmd.Env = m.minimalEnv()
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		return fmt.Errorf("haproxy config validation failed: %s", strings.TrimSpace(string(out)))
@@ -161,7 +176,11 @@ func (m *Manager) Apply(cfgContent, hash string, maps map[string]string) (reload
 	defer m.applyMu.Unlock()
 
 	m.mu.Lock()
-	unchanged := m.cmd != nil && m.lastHash == hash
+	if m.stopped {
+		m.mu.Unlock()
+		return false, errors.New("haproxy manager is stopped")
+	}
+	unchanged := m.cmd != nil && m.lastHash == hash && m.activeWorkerPID > 0
 	m.mu.Unlock()
 	if unchanged {
 		return false, nil
@@ -221,6 +240,7 @@ func (m *Manager) Apply(cfgContent, hash string, maps map[string]string) (reload
 	// Runtime validation uses `haproxy -c -f` (not `-dW`) so a benign warning never deadlocks
 	// deployments server-wide; any `[WARNING]` lines are surfaced in status warnings instead.
 	valCmd := exec.CommandContext(valCtx, m.binaryPath, "-c", "-f", candidate)
+	valCmd.Env = m.minimalEnv()
 	out, valErr := valCmd.CombinedOutput()
 	valCancel()
 	if valErr != nil {
@@ -322,10 +342,29 @@ func (m *Manager) Apply(cfgContent, hash string, maps map[string]string) (reload
 
 	prevWorkerPID, gotPrevPID := m.currentWorkerPID()
 	m.mu.Lock()
+	if m.stopped {
+		m.mu.Unlock()
+		restorePrevious()
+		return false, errors.New("haproxy manager is stopped")
+	}
 	wasRunning := m.cmd != nil && m.cmd.Process != nil
 	if wasRunning && !gotPrevPID && m.activeWorkerPID > 0 {
 		prevWorkerPID = m.activeWorkerPID
 		gotPrevPID = true
+	}
+	// If a prior cold-start spawned a master that never activated a worker (reloadCount==0),
+	// terminate it cleanly and cold-start fresh instead of wedging forever.
+	if wasRunning && (!gotPrevPID || prevWorkerPID <= 0) && m.reloadCount == 0 {
+		staleCmd := m.cmd
+		staleCh := m.exitedCh
+		m.mu.Unlock()
+		terminateProcess(staleCmd, staleCh)
+		m.mu.Lock()
+		if m.cmd == staleCmd {
+			m.cmd = nil
+			m.activeWorkerPID = 0
+		}
+		wasRunning = false
 	}
 	if !wasRunning {
 		if err := m.startLocked(); err != nil {
@@ -334,9 +373,19 @@ func (m *Manager) Apply(cfgContent, hash string, maps map[string]string) (reload
 			restorePrevious()
 			return false, err
 		}
+		startedCmd := m.cmd
+		startedCh := m.exitedCh
 		m.mu.Unlock()
 		newPID, ok := m.waitForWorkerActivation(0, 4*time.Second)
 		if !ok {
+			// Kill the unactivated cold-start master so subsequent retries cold-start cleanly.
+			terminateProcess(startedCmd, startedCh)
+			m.mu.Lock()
+			if m.cmd == startedCmd {
+				m.cmd = nil
+				m.activeWorkerPID = 0
+			}
+			m.mu.Unlock()
 			restorePrevious()
 			errMsg := "haproxy started but no worker became ready on admin socket"
 			m.setLastError(errMsg)
@@ -358,6 +407,9 @@ func (m *Manager) Apply(cfgContent, hash string, maps map[string]string) (reload
 			return false, errors.New("haproxy reload aborted: unable to verify active worker PID before SIGUSR2")
 		}
 		// Hitless Master-Worker reload: HAProxy transfers listening FDs seamlessly via expose-fd listeners.
+		restartedMaster := false
+		var restartedCmd *exec.Cmd
+		var restartedCh chan struct{}
 		sigErr := m.cmd.Process.Signal(syscall.SIGUSR2)
 		if sigErr != nil {
 			log.Printf("[haproxy] SIGUSR2 failed (%v), restarting master process", sigErr)
@@ -367,12 +419,24 @@ func (m *Manager) Apply(cfgContent, hash string, maps map[string]string) (reload
 				restorePrevious()
 				return false, startErr
 			}
+			restartedMaster = true
+			restartedCmd = m.cmd
+			restartedCh = m.exitedCh
 			prevWorkerPID = 0
 		}
 		m.mu.Unlock()
 
 		newPID, ok := m.waitForWorkerActivation(prevWorkerPID, 4*time.Second)
 		if !ok {
+			if restartedMaster {
+				terminateProcess(restartedCmd, restartedCh)
+				m.mu.Lock()
+				if m.cmd == restartedCmd {
+					m.cmd = nil
+					m.activeWorkerPID = 0
+				}
+				m.mu.Unlock()
+			}
 			// New worker failed to initialize (e.g. listener bind failure): old worker is still active.
 			// Roll back on-disk config/maps and preserve previous lastHash so future reconciles retry cleanly.
 			restorePrevious()
@@ -516,7 +580,7 @@ func (m *Manager) ForceReload() error {
 	prevPID, gotPrevPID := m.currentWorkerPID()
 
 	m.mu.Lock()
-	if m.cmd == nil || m.cmd.Process == nil {
+	if m.stopped || m.cmd == nil || m.cmd.Process == nil {
 		m.mu.Unlock()
 		return errors.New("haproxy is not running")
 	}
@@ -551,6 +615,10 @@ func (m *Manager) ForceReload() error {
 }
 
 func (m *Manager) startLocked() error {
+	if m.stopped {
+		return errors.New("haproxy manager is stopped")
+	}
+	m.activeWorkerPID = 0
 	_ = os.MkdirAll(filepath.Dir(m.masterSock), 0o755)
 	_ = os.Remove(m.masterSock)
 	_ = os.Remove(m.adminSock)
@@ -569,16 +637,7 @@ func (m *Manager) startLocked() error {
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
 	// Never inherit controller environment variables (e.g. ACME DNS API tokens) into HAProxy workers.
-	minimalEnv := []string{
-		"PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
-	}
-	if tz := os.Getenv("TZ"); tz != "" {
-		minimalEnv = append(minimalEnv, "TZ="+tz)
-	}
-	if len(m.extraEnv) > 0 {
-		minimalEnv = append(minimalEnv, m.extraEnv...)
-	}
-	cmd.Env = minimalEnv
+	cmd.Env = m.minimalEnv()
 	if err := cmd.Start(); err != nil {
 		return fmt.Errorf("start haproxy: %w", err)
 	}
@@ -597,6 +656,7 @@ func (m *Manager) startLocked() error {
 		m.mu.Lock()
 		if m.cmd == c {
 			m.cmd = nil
+			m.activeWorkerPID = 0
 		}
 		m.mu.Unlock()
 		close(done)
@@ -658,7 +718,9 @@ func (m *Manager) Supervise(ctx context.Context) {
 		m.applyMu.Lock()
 		m.mu.Lock()
 		restarted := false
-		if m.cmd == nil && m.lastHash != "" {
+		var restartedCmd *exec.Cmd
+		var restartedCh chan struct{}
+		if !m.stopped && m.cmd == nil && m.lastHash != "" {
 			log.Printf("[haproxy] master process down; restarting with last known good config")
 			if err := m.startLocked(); err != nil {
 				m.lastError = err.Error()
@@ -668,6 +730,8 @@ func (m *Manager) Supervise(ctx context.Context) {
 				}
 			} else {
 				restarted = true
+				restartedCmd = m.cmd
+				restartedCh = m.exitedCh
 				backoff = 1 * time.Second
 			}
 		} else {
@@ -679,14 +743,48 @@ func (m *Manager) Supervise(ctx context.Context) {
 				m.mu.Lock()
 				m.activeWorkerPID = pid
 				m.mu.Unlock()
+			} else {
+				terminateProcess(restartedCmd, restartedCh)
+				m.mu.Lock()
+				if m.cmd == restartedCmd {
+					m.cmd = nil
+					m.activeWorkerPID = 0
+				}
+				m.lastError = "haproxy supervisor restart did not activate worker"
+				m.mu.Unlock()
 			}
 		}
 		m.applyMu.Unlock()
 	}
 }
 
+func terminateProcess(cmd *exec.Cmd, ch chan struct{}) {
+	if cmd == nil || cmd.Process == nil {
+		return
+	}
+	_ = cmd.Process.Signal(syscall.SIGTERM)
+	if ch != nil {
+		select {
+		case <-ch:
+			return
+		case <-time.After(2 * time.Second):
+		}
+	}
+	_ = cmd.Process.Kill()
+	if ch != nil {
+		select {
+		case <-ch:
+		case <-time.After(1 * time.Second):
+		}
+	}
+}
+
 func (m *Manager) Stop() {
+	m.applyMu.Lock()
+	defer m.applyMu.Unlock()
+
 	m.mu.Lock()
+	m.stopped = true
 	cmd := m.cmd
 	ch := m.exitedCh
 	m.mu.Unlock()
@@ -741,7 +839,32 @@ func (m *Manager) RuntimeCommand(cmd string) (string, error) {
 }
 
 // PushCertZeroReload injects or updates a PEM certificate in HAProxy memory and crt-list with ZERO reload!
+// Serialized via m.applyMu so concurrent cert pushes never collide on HAProxy's global ckchs_transaction
+// and never commit into a dying worker during a SIGUSR2 reload.
 func (m *Manager) PushCertZeroReload(certPath, crtListPath string, pemBytes []byte, sniDomains []string) error {
+	m.applyMu.Lock()
+	defer m.applyMu.Unlock()
+
+	m.mu.Lock()
+	stopped := m.stopped
+	m.mu.Unlock()
+	if stopped {
+		return errors.New("haproxy manager is stopped")
+	}
+
+	// Normalize CRLF and strip internal blank lines so the Runtime API heredoc never truncates multi-cert chains.
+	rawPEM := strings.ReplaceAll(strings.ReplaceAll(string(pemBytes), "\r\n", "\n"), "\r", "\n")
+	var pemLines []string
+	for _, l := range strings.Split(rawPEM, "\n") {
+		if t := strings.TrimSpace(l); t != "" {
+			pemLines = append(pemLines, t)
+		}
+	}
+	cleanPEM := strings.Join(pemLines, "\n")
+	if cleanPEM == "" {
+		return errors.New("empty PEM payload")
+	}
+
 	// Ensure cert slot exists (new ssl cert is idempotent if already present; ignore "already exists" error).
 	newOut, err := m.RuntimeCommand("new ssl cert " + certPath)
 	if err != nil {
@@ -754,7 +877,7 @@ func (m *Manager) PushCertZeroReload(certPath, crtListPath string, pemBytes []by
 	}
 
 	// Push certificate payload inside transaction
-	setCmd := fmt.Sprintf("set ssl cert %s <<\n%s\n\n", certPath, strings.TrimSpace(string(pemBytes)))
+	setCmd := fmt.Sprintf("set ssl cert %s <<\n%s\n\n", certPath, cleanPEM)
 	setOut, err := m.RuntimeCommand(setCmd)
 	if err != nil {
 		_, _ = m.RuntimeCommand("abort ssl cert " + certPath)
@@ -780,7 +903,11 @@ func (m *Manager) PushCertZeroReload(certPath, crtListPath string, pemBytes []by
 	needCrtListAdd := !alreadyExists
 	if alreadyExists {
 		// Verify runtime crt-list membership in case a previous call committed the cert slot but failed to add it.
-		if listOut, listErr := m.RuntimeCommand("show ssl crt-list " + crtListPath); listErr == nil && !strings.Contains(listOut, certPath) {
+		listOut, listErr := m.RuntimeCommand("show ssl crt-list " + crtListPath)
+		if listErr != nil {
+			return fmt.Errorf("verify runtime crt-list failed: %w", listErr)
+		}
+		if !strings.Contains(listOut, certPath) {
 			needCrtListAdd = true
 		}
 	}

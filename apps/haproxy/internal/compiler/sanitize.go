@@ -392,9 +392,10 @@ func ValidateSNIName(s string) bool {
 	return validSNINameRe.MatchString(s)
 }
 
-// NormalizeHostASCII lowercases a hostname and converts internationalized domain names to ASCII Punycode.
+// NormalizeHostASCII lowercases a hostname, strips trailing FQDN dots, and converts IDNs to ASCII Punycode.
 func NormalizeHostASCII(h string) string {
 	h = strings.ToLower(strings.TrimSpace(h))
+	h = strings.TrimRight(h, ".")
 	if h == "" || IsIPLiteral(h) {
 		return h
 	}
@@ -468,6 +469,9 @@ func ValidateHostname(host string) bool {
 			return false
 		}
 		return net.ParseIP(host[1:len(host)-1]) != nil
+	}
+	if strings.Contains(host, ":") {
+		return net.ParseIP(host) != nil
 	}
 	return true
 }
@@ -546,6 +550,9 @@ func SanitizeCustomGlobalDirective(line string) (string, error) {
 	if err != nil || len(fields) == 0 {
 		return "", err
 	}
+	if len(fields) > 48 {
+		return "", fmt.Errorf("directive %q exceeds maximum 48 tokens", fields[0])
+	}
 	first := strings.ToLower(fields[0])
 	// Accept legacy names saved by earlier releases, but only emit HAProxy 3.5 keywords.
 	switch first {
@@ -622,6 +629,9 @@ func SanitizeCustomDefaultsDirective(line string) (string, error) {
 	fields, err := parseDirectiveFields(line)
 	if err != nil || len(fields) == 0 {
 		return "", err
+	}
+	if len(fields) > 48 {
+		return "", fmt.Errorf("directive %q exceeds maximum 48 tokens", fields[0])
 	}
 	first := strings.ToLower(fields[0])
 	if bounds, ok := allowedDefaultsNumericDirectives[first]; ok {

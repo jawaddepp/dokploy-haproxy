@@ -17,10 +17,9 @@ import (
 const maxConfigFileBytes = 4 * 1024 * 1024
 
 type cachedDynamicFile struct {
-	size        int64
-	modTimeNano int64
-	empty       bool
-	doc         DynamicConfig
+	identity string
+	empty    bool
+	doc      DynamicConfig
 }
 
 var (
@@ -48,8 +47,8 @@ func readRegularFileBounded(path string, maxBytes int64) ([]byte, os.FileInfo, e
 	if err != nil {
 		return nil, nil, err
 	}
-	if !fi.Mode().IsRegular() {
-		return nil, nil, fmt.Errorf("non-regular file is not allowed: %s", path)
+	if !fi.Mode().IsRegular() || !os.SameFile(lfi, fi) {
+		return nil, nil, fmt.Errorf("file changed during open or non-regular file: %s", path)
 	}
 	raw, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
 	if err != nil {
@@ -85,6 +84,10 @@ func NewDynamicConfig() *DynamicConfig {
 }
 
 func LoadStaticConfig(path string) (*StaticConfig, error) {
+	return LoadStaticConfigGuarded(path, false)
+}
+
+func LoadStaticConfigGuarded(path string, hadPrevious bool) (*StaticConfig, error) {
 	cfg := &StaticConfig{
 		EntryPoints: map[string]*EntryPoint{
 			"web":       {Address: ":80"},
@@ -101,7 +104,21 @@ func LoadStaticConfig(path string) (*StaticConfig, error) {
 	}
 
 	if len(strings.TrimSpace(string(raw))) == 0 {
-		return cfg, nil
+		if hadPrevious {
+			for attempt := 0; attempt < 3; attempt++ {
+				time.Sleep(50 * time.Millisecond)
+				if retryRaw, _, retryErr := readRegularFileBounded(path, maxConfigFileBytes); retryErr == nil && len(strings.TrimSpace(string(retryRaw))) > 0 {
+					raw = retryRaw
+					break
+				}
+			}
+		}
+		if len(strings.TrimSpace(string(raw))) == 0 {
+			if hadPrevious {
+				return nil, fmt.Errorf("static config %s is unexpectedly empty (retaining previous configuration)", path)
+			}
+			return cfg, nil
+		}
 	}
 
 	parsed := &StaticConfig{}
@@ -121,6 +138,10 @@ func LoadStaticConfig(path string) (*StaticConfig, error) {
 }
 
 func LoadTuningConfig(path string) (*TuningConfig, error) {
+	return LoadTuningConfigGuarded(path, false)
+}
+
+func LoadTuningConfigGuarded(path string, hadPrevious bool) (*TuningConfig, error) {
 	raw, _, err := readRegularFileBounded(path, maxConfigFileBytes)
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -129,7 +150,21 @@ func LoadTuningConfig(path string) (*TuningConfig, error) {
 		return nil, fmt.Errorf("read tuning config %s: %w", path, err)
 	}
 	if len(strings.TrimSpace(string(raw))) == 0 {
-		return nil, nil
+		if hadPrevious {
+			for attempt := 0; attempt < 3; attempt++ {
+				time.Sleep(50 * time.Millisecond)
+				if retryRaw, _, retryErr := readRegularFileBounded(path, maxConfigFileBytes); retryErr == nil && len(strings.TrimSpace(string(retryRaw))) > 0 {
+					raw = retryRaw
+					break
+				}
+			}
+		}
+		if len(strings.TrimSpace(string(raw))) == 0 {
+			if hadPrevious {
+				return nil, fmt.Errorf("tuning config %s is unexpectedly empty (retaining previous tuning)", path)
+			}
+			return nil, nil
+		}
 	}
 	var tuning TuningConfig
 	if err := yaml.Unmarshal(raw, &tuning); err != nil {
@@ -191,10 +226,11 @@ func LoadDynamicDir(dir string) *LoadResult {
 			continue
 		}
 
+		curIdent := FileIdentity(lfi)
 		dynamicCacheMu.Lock()
 		cached, hit := dynamicCache[cleanPath]
 		dynamicCacheMu.Unlock()
-		if hit && cached.size == lfi.Size() && cached.modTimeNano == lfi.ModTime().UnixNano() {
+		if hit && cached.identity == curIdent {
 			if !cached.empty {
 				res.Files = append(res.Files, f)
 				docCopy := cached.doc
@@ -226,9 +262,8 @@ func LoadDynamicDir(dir string) *LoadResult {
 		if len(strings.TrimSpace(string(raw))) == 0 {
 			dynamicCacheMu.Lock()
 			dynamicCache[cleanPath] = cachedDynamicFile{
-				size:        fi.Size(),
-				modTimeNano: fi.ModTime().UnixNano(),
-				empty:       true,
+				identity: FileIdentity(fi),
+				empty:    true,
 			}
 			dynamicCacheMu.Unlock()
 			continue
@@ -247,9 +282,8 @@ func LoadDynamicDir(dir string) *LoadResult {
 		dynamicCacheMu.Lock()
 		if len(dynamicCache) < 4096 || hit {
 			dynamicCache[cleanPath] = cachedDynamicFile{
-				size:        fi.Size(),
-				modTimeNano: fi.ModTime().UnixNano(),
-				doc:         doc,
+				identity: FileIdentity(fi),
+				doc:      doc,
 			}
 		}
 		dynamicCacheMu.Unlock()

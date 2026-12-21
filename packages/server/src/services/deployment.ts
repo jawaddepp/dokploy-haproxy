@@ -1117,8 +1117,15 @@ export const clearOldDeployments = async (
 };
 
 const deploymentOwnerQuery = {
-	columns: { applicationId: true, composeId: true },
+	columns: {
+		applicationId: true,
+		composeId: true,
+		serverId: true,
+		buildServerId: true,
+	},
 	with: {
+		application: { columns: { serverId: true, buildServerId: true } },
+		compose: { columns: { serverId: true } },
 		server: { columns: { organizationId: true } },
 		schedule: {
 			columns: {
@@ -1126,10 +1133,16 @@ const deploymentOwnerQuery = {
 				scheduleType: true,
 				applicationId: true,
 				composeId: true,
+				serverId: true,
 			},
 			with: { server: { columns: { organizationId: true } } },
 		},
-		previewDeployment: { columns: { applicationId: true } },
+		previewDeployment: {
+			columns: { applicationId: true },
+			with: {
+				application: { columns: { serverId: true, buildServerId: true } },
+			},
+		},
 		backup: {
 			columns: {
 				postgresId: true,

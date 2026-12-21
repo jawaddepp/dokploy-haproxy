@@ -48,7 +48,7 @@ func TestHAProxy351(t *testing.T) {
 	t.Setenv("BETTER_AUTH_SECRET", "offline-test-only")
 	t.Setenv("DOKPLOY_STEALTH_DROP", "true")
 	t.Setenv("DOKPLOY_ENTRY_ALLOW_WEBHOOKS", "true")
-	for _, scenario := range []string{"default", "ghost100", "mixed1000", "h2c", "quic", "no-http3", "custom", "small-nofile", "tcp-sni-proxy-dashboard", "ipv6-host", "batch1-hardening"} {
+	for _, scenario := range []string{"default", "ghost100", "mixed1000", "h2c", "quic", "no-http3", "custom", "small-nofile", "tcp-sni-proxy-dashboard", "ipv6-host", "batch1-hardening", "deep-audit-hardening"} {
 		t.Run(scenario, func(t *testing.T) {
 			dir := t.TempDir()
 			certs := acme.NewManager(acme.Options{CertsDir: filepath.Join(dir, "certs"), CrtListPath: filepath.Join(dir, "crt-list.txt")})
@@ -175,6 +175,70 @@ func TestHAProxy351(t *testing.T) {
 				dyn.TCP.Routers["sni"] = &config.TCPRouter{EntryPoints: []string{"websecure"}, Rule: "HostSNI(\"sni.test\")", Service: "sni", TLS: &config.TCPRouterTLS{Passthrough: true}}
 				dyn.TCP.Services["pg"] = &config.TCPService{LoadBalancer: &config.TCPLoadBalancer{Servers: []config.TCPServer{{Address: "127.0.0.1:5432"}}}}
 				dyn.TCP.Routers["pg"] = &config.TCPRouter{EntryPoints: []string{"pg"}, Rule: "HostSNI(\"*\")", Service: "pg"}
+			case "deep-audit-hardening":
+				opts.StealthEntryPath, opts.StealthGateCookie, opts.StealthDropUnmatched, opts.StealthAllowWebhooks = loadStealthGateConfig()
+				passHost := false
+				dyn.HTTP.Services["dokploy-service-app@file"] = &config.HTTPService{
+					Provider:     "file",
+					LoadBalancer: &config.HTTPLoadBalancer{Servers: []config.HTTPServer{{URL: "http://127.0.0.1:3000"}}},
+				}
+				dyn.HTTP.Routers["dokploy-router-app@file"] = &config.HTTPRouter{
+					Provider: "file", Rule: "Host(`panel.test`)", EntryPoints: []string{"web", "websecure"}, Service: "dokploy-service-app",
+				}
+				dyn.HTTP.Services["multi@file"] = &config.HTTPService{
+					Provider: "file",
+					LoadBalancer: &config.HTTPLoadBalancer{
+						PassHostHeader: &passHost,
+						Servers:        []config.HTTPServer{{URL: "http://127.0.0.1:9991"}, {URL: "http://127.0.0.2:9992"}},
+					},
+				}
+				dyn.HTTP.Middlewares["all-excl@file"] = &config.HTTPMiddleware{
+					Provider: "file",
+					Compress: &config.CompressMW{ExcludedContentTypes: []string{
+						"text/html", "text/plain", "text/css", "text/javascript", "text/xml",
+						"application/javascript", "application/x-javascript", "application/json",
+						"application/xml", "application/rss+xml", "application/atom+xml",
+						"application/wasm", "image/svg+xml", "font/ttf", "font/otf",
+						"application/vnd.ms-fontobject",
+					}},
+				}
+				dyn.HTTP.Middlewares["cors-sec@file"] = &config.HTTPMiddleware{
+					Provider: "file",
+					Headers: &config.HeadersMW{
+						SSLRedirect:                  true,
+						STSSeconds:                   31536000,
+						AccessControlAllowOriginList: []string{"https://app.test"},
+						AccessControlAllowMethods:    []string{"GET", "POST"},
+					},
+				}
+				dyn.HTTP.Middlewares["spr@file"] = &config.HTTPMiddleware{
+					Provider:         "file",
+					StripPrefixRegex: &config.StripPrefixRegexMW{Regex: []string{"/v(1|2)/{id:[0-9]{1,4}}", "/api"}},
+				}
+				dyn.HTTP.Middlewares["buf@file"] = &config.HTTPMiddleware{
+					Provider:  "file",
+					Buffering: &config.BufferingMW{MaxRequestBodyBytes: 8192},
+				}
+				dyn.HTTP.Middlewares["rl@file"] = &config.HTTPMiddleware{
+					Provider:  "file",
+					RateLimit: &config.RateLimitMW{Average: 50, Burst: 100, Period: "1s"},
+				}
+				dyn.HTTP.Middlewares["inflight@file"] = &config.HTTPMiddleware{
+					Provider:    "file",
+					InFlightReq: &config.InFlightReqMW{Amount: 20},
+				}
+				dyn.HTTP.Routers["app@file"] = &config.HTTPRouter{
+					Provider: "file", Rule: "Host(`app.test`)", EntryPoints: []string{"web", "websecure"},
+					Service:     "multi",
+					Middlewares: []string{"all-excl", "cors-sec", "spr", "buf", "rl", "inflight"},
+				}
+				dyn.HTTP.Services["docker-svc@docker"] = &config.HTTPService{
+					Provider:     "docker",
+					LoadBalancer: &config.HTTPLoadBalancer{Servers: []config.HTTPServer{{URL: "http://127.0.0.1:9993"}}},
+				}
+				dyn.HTTP.Routers["docker-catchall@docker"] = &config.HTTPRouter{
+					Provider: "docker", Rule: "PathPrefix(`/public`)", EntryPoints: []string{"web"}, Service: "docker-svc",
+				}
 			}
 			res, err := compiler.Compile(staticCfg, dyn, tune, opts)
 			if err != nil {

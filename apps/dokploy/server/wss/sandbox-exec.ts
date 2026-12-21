@@ -16,7 +16,10 @@ import { hasPlanOverWss, isSignInBlockedOverWss } from "./plan";
 import {
 	auditWssConnection,
 	handleWssConnection,
+	isAllowedWssOrigin,
+	markUpgradeHandled,
 	parseWssRequestUrl,
+	rejectUpgrade,
 } from "./utils";
 
 const MAX_PENDING_MESSAGES = 16;
@@ -53,10 +56,15 @@ export const setupSandboxExecWebSocketServer = (
 	server.on("upgrade", (req, socket, head) => {
 		const url = parseWssRequestUrl(req);
 		if (!url) {
-			socket.destroy();
+			rejectUpgrade(socket, 400, "Bad Request");
 			return;
 		}
 		if (url.pathname === "/sandbox-exec") {
+			markUpgradeHandled(socket);
+			if (!isAllowedWssOrigin(req)) {
+				rejectUpgrade(socket, 403, "Forbidden");
+				return;
+			}
 			wss.handleUpgrade(req, socket, head, (ws) => {
 				wss.emit("connection", ws, req);
 			});
@@ -76,8 +84,8 @@ export const setupSandboxExecWebSocketServer = (
 		}
 
 		let running = false;
-		const authorize = async () => {
-			const { user, session } = await validateRequest(req);
+		const authorize = async (bypassCache = false) => {
+			const { user, session } = await validateRequest(req, { bypassCache });
 			if (!user || !session?.activeOrganizationId) return null;
 			if (!(await hasPlanOverWss(user, session))) return null;
 			if (isSignInBlockedOverWss(session)) return null;
@@ -118,7 +126,7 @@ export const setupSandboxExecWebSocketServer = (
 			let startedAt = Date.now();
 			let execAudit: AuditStreamEvent | undefined;
 			try {
-				const access = await authorize();
+				const access = await authorize(true);
 				if (!access) {
 					// Access was revoked mid-session; the connection events carry the actor.
 					emitAuditEvent({

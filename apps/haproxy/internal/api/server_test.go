@@ -112,15 +112,50 @@ func TestRedactGeneratedConfigKeepsGateSecretsPrivate(t *testing.T) {
 		"    http-request set-header Authorization \"Bearer privateBearer\"\n" +
 		"    http-response set-header X-Api-Key \"privateKey\"\n" +
 		"    http-request add-header X-Auth-Token privateAdd\n" +
-		"    http-check send meth GET uri /health ver HTTP/1.1 hdr Host app.test hdr Authorization \"Bearer privateHC\"\n" +
+		"    http-check send meth GET uri /health?api_key=privateQuery ver HTTP/1.1 hdr Host app.test hdr Authorization \"Bearer privateHC\"\n" +
 		"    acl acl_r0_0 req.hdr(X-Secret-Header) -m str -- privateACL\n" +
+		"    acl acl_r0_1 urlp(token) -m str -- privateQP\n" +
+		"    acl acl_r0_2 urlp(debug) -m found\n" +
+		"    acl acl_r0_3 req.cook(session_id) -m str -- privateCookie\n" +
 		"    http-request set-header X-Forwarded-Proto https\n" +
 		"    http-request silent-drop unless __stealth_valid_cookie\n"
 	got := redactGeneratedConfig(cfg)
-	if strings.Contains(got, "private") || strings.Count(got, "<REDACTED>") != 7 ||
-		!strings.Contains(got, "hdr Host app.test hdr Authorization <REDACTED>") ||
+	if strings.Contains(got, "private") ||
+		!strings.Contains(got, "uri /health?api_key=%5Bredacted%5D ver HTTP/1.1 hdr Host app.test hdr Authorization <REDACTED>") ||
+		!strings.Contains(got, "acl acl_r0_2 urlp(debug) -m found") ||
 		!strings.Contains(got, "http-request set-header X-Forwarded-Proto https") ||
 		!strings.Contains(got, "silent-drop unless __stealth_valid_cookie") {
-		t.Fatalf("configuration must redact stealth + sensitive headers/healthchecks/ACLs while retaining safe lines, got:\n%s", got)
+		t.Fatalf("configuration must redact stealth + sensitive headers/healthchecks/ACLs/queries/cookies while retaining safe lines, got:\n%s", got)
+	}
+}
+
+func TestRedactsRouterRulesAndURLSecretsInAPI(t *testing.T) {
+	dyn := config.NewDynamicConfig()
+	dyn.HTTP.Routers["sec@file"] = &config.HTTPRouter{
+		Provider: "file",
+		Rule:     "Host(`api.test`) && Header(`X-Api-Key`, `superSecretHdr`) && Query(`token`, `superSecretQry`)",
+		Service:  "svc",
+	}
+	dyn.HTTP.Services["svc@file"] = &config.HTTPService{
+		Provider: "file",
+		LoadBalancer: &config.HTTPLoadBalancer{
+			Servers:     []config.HTTPServer{{URL: "http://user:superSecretPass@app:8080/?api_key=superSecretUrl"}},
+			HealthCheck: &config.HealthCheckCfg{Path: "/health?token=superSecretHC"},
+		},
+	}
+	dyn.HTTP.Middlewares["fa@file"] = &config.HTTPMiddleware{
+		Provider: "file",
+		ForwardAuth: &config.ForwardAuthMW{
+			Address: "https://svc:superSecretFA@auth.example.com/verify?secret=superSecretFAQ",
+		},
+	}
+	srv := NewServer("127.0.0.1:0", &stubProvider{dyn: dyn, ready: true})
+	for _, ep := range []string{"/api/rawdata", "/api/http/routers", "/api/http/services", "/api/http/middlewares"} {
+		rec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, ep, nil))
+		body := rec.Body.String()
+		if strings.Contains(body, "superSecret") {
+			t.Fatalf("%s leaked secret in JSON: %s", ep, body)
+		}
 	}
 }

@@ -622,7 +622,7 @@ func Compile(static *config.StaticConfig, dynamic *config.DynamicConfig, tuning 
 						extraGuard = "!__reserved_panel_host"
 						usedReservedPanelGuard = true
 					}
-					conds, aclLines, err = buildACLCondition(fmt.Sprintf("r%d", idx), clauses, false, extraGuard)
+					conds, aclLines, err = buildACLCondition(fmt.Sprintf("r%d", idx), clauses, false, true, extraGuard)
 					if err != nil {
 						res.Warnings = append(res.Warnings, fmt.Sprintf("router %s ACL error: %v", sr.name, err))
 						continue
@@ -837,16 +837,22 @@ func compileHTTPBackend(
 	sb.WriteString("    option tcp-smart-connect\n")
 	sb.WriteString("    option prefer-last-server\n")
 	if opts.StealthEntryPath != "" && opts.StealthGateCookie != "" && isDokployPanelBackend(svcKey, svc) {
-		fmt.Fprintf(sb, "    acl __stealth_magic_path path -m str -- /%s /%s/\n", opts.StealthEntryPath, opts.StealthEntryPath)
-		sb.WriteString("    acl __stealth_magic_method method GET HEAD\n")
-		fmt.Fprintf(sb, "    acl __stealth_valid_cookie req.cook(__dokploy_gate) -m str -- %s\n", opts.StealthGateCookie)
-		if opts.StealthAllowWebhooks {
-			sb.WriteString("    acl __stealth_wh_method method POST\n")
-			sb.WriteString("    acl __stealth_wh_path path -m str -- /api/deploy/github /api/providers/github/webhook /api/stripe/webhook\n")
-			sb.WriteString("    acl __stealth_wh_deploy path_reg ^/api/deploy/(compose/)?[A-Za-z0-9._~-]+$\n")
-			sb.WriteString("    http-request silent-drop unless __stealth_magic_path __stealth_magic_method || __stealth_valid_cookie || __stealth_wh_method __stealth_wh_path || __stealth_wh_method __stealth_wh_deploy\n")
+		entryTok, entryErr := EscapeToken(opts.StealthEntryPath)
+		cookieTok, cookieErr := EscapeToken(opts.StealthGateCookie)
+		if entryErr == nil && cookieErr == nil && entryTok != "" && cookieTok != "" && !strings.ContainsAny(opts.StealthEntryPath, "/\\") {
+			fmt.Fprintf(sb, "    acl __stealth_magic_path path -m str -- /%s /%s/\n", entryTok, entryTok)
+			sb.WriteString("    acl __stealth_magic_method method GET HEAD\n")
+			fmt.Fprintf(sb, "    acl __stealth_valid_cookie req.cook(__dokploy_gate) -m str -- %s\n", cookieTok)
+			if opts.StealthAllowWebhooks {
+				sb.WriteString("    acl __stealth_wh_method method POST\n")
+				sb.WriteString("    acl __stealth_wh_path path -m str -- /api/deploy/github /api/providers/github/webhook /api/stripe/webhook\n")
+				sb.WriteString("    acl __stealth_wh_deploy path_reg ^/api/deploy/(compose/)?([A-Za-z0-9_~-][A-Za-z0-9._~-]*|\\.[A-Za-z0-9_~-][A-Za-z0-9._~-]*|\\.\\.[A-Za-z0-9._~-]+)$\n")
+				sb.WriteString("    http-request silent-drop unless __stealth_magic_path __stealth_magic_method || __stealth_valid_cookie || __stealth_wh_method __stealth_wh_path || __stealth_wh_method __stealth_wh_deploy\n")
+			} else {
+				sb.WriteString("    http-request silent-drop unless __stealth_magic_path __stealth_magic_method || __stealth_valid_cookie\n")
+			}
 		} else {
-			sb.WriteString("    http-request silent-drop unless __stealth_magic_path __stealth_magic_method || __stealth_valid_cookie\n")
+			res.Warnings = append(res.Warnings, "stealth entry gate skipped on backend due to invalid entry path or cookie token")
 		}
 	}
 	if accessLogEnabled {
@@ -880,35 +886,91 @@ func compileHTTPBackend(
 		fmt.Fprintf(sb, "    http-request set-timeout server %s if %s\n", streamTimeout, streams)
 	}
 
-	// Determine if stick-table is needed (rateLimit or inFlightReq or native haproxy.ratelimit)
+	// Determine stick-table sizing (strictest ceiling across router + entrypoint/router middlewares).
+	// Stick-table is declared once at backend top, while tracking/rejection runs in middleware declaration order
+	// (e.g. after any preceding IPAllowList) so blocked IPs cannot churn stick-table entries.
 	needsRateStick := false
 	ratePeriod := "10s"
 	rateLimitMax := 0
 	inFlightMax := 0
+	nativeRate := false
 
-	if rt.HAProxy != nil && rt.HAProxy.RateLimitRate > 0 {
-		needsRateStick = true
-		rateLimitMax = rt.HAProxy.RateLimitRate
-		if rt.HAProxy.RateLimitPeriod != "" {
-			ratePeriod = SanitizePositiveDuration(rt.HAProxy.RateLimitPeriod, "10s")
+	applyStricterRate := func(maxReq int, period string) {
+		if maxReq <= 0 {
+			return
+		}
+		if !needsRateStick {
+			needsRateStick = true
+			rateLimitMax = maxReq
+			ratePeriod = period
+			return
+		}
+		curSec := ParseDurationSeconds(ratePeriod)
+		if curSec <= 0 {
+			curSec = 1
+		}
+		newSec := ParseDurationSeconds(period)
+		if newSec <= 0 {
+			newSec = 1
+		}
+		// Keep whichever ceiling permits fewer requests per second (strictest limit wins).
+		if float64(maxReq)/float64(newSec) < float64(rateLimitMax)/float64(curSec) {
+			rateLimitMax = maxReq
+			ratePeriod = period
 		}
 	}
-	for _, item := range resolvedMWs {
+
+	if rt.HAProxy != nil && rt.HAProxy.RateLimitRate > 0 {
+		nativeRate = true
+		p := "10s"
+		if rt.HAProxy.RateLimitPeriod != "" {
+			p = SanitizePositiveDuration(rt.HAProxy.RateLimitPeriod, "10s")
+		}
+		applyStricterRate(rt.HAProxy.RateLimitRate, p)
+	}
+	firstRateMWIdx := -1
+	for i, item := range resolvedMWs {
 		if item.mw.RateLimit != nil && (item.mw.RateLimit.Average > 0 || item.mw.RateLimit.Burst > 0) {
-			needsRateStick = true
-			if item.mw.RateLimit.Average > 0 {
-				rateLimitMax = item.mw.RateLimit.Average
-			} else {
-				rateLimitMax = item.mw.RateLimit.Burst
+			if firstRateMWIdx < 0 {
+				firstRateMWIdx = i
 			}
+			lim := item.mw.RateLimit.Average
+			if lim <= 0 {
+				lim = item.mw.RateLimit.Burst
+			}
+			p := "1s"
 			if item.mw.RateLimit.Period != "" {
-				ratePeriod = SanitizePositiveDuration(item.mw.RateLimit.Period, "1s")
-			} else {
-				ratePeriod = "1s"
+				p = SanitizePositiveDuration(item.mw.RateLimit.Period, "1s")
 			}
+			applyStricterRate(lim, p)
 		}
 		if item.mw.InFlightReq != nil && item.mw.InFlightReq.Amount > 0 {
-			inFlightMax = item.mw.InFlightReq.Amount
+			if firstRateMWIdx < 0 {
+				firstRateMWIdx = i
+			}
+			if inFlightMax == 0 || item.mw.InFlightReq.Amount < inFlightMax {
+				inFlightMax = item.mw.InFlightReq.Amount
+			}
+		}
+	}
+	emitStickEnforce := func() {
+		if !needsRateStick && inFlightMax == 0 {
+			return
+		}
+		sb.WriteString("    http-request track-sc0 src,ipmask(32,64)\n")
+		if needsRateStick {
+			if opts.StealthDropUnmatched {
+				fmt.Fprintf(sb, "    http-request silent-drop if { sc_http_req_rate(0) gt %d }\n", rateLimitMax)
+			} else {
+				fmt.Fprintf(sb, "    http-request return status 429 content-type text/plain string \"429 Too Many Requests\\n\" if { sc_http_req_rate(0) gt %d }\n", rateLimitMax)
+			}
+		}
+		if inFlightMax > 0 {
+			if opts.StealthDropUnmatched {
+				fmt.Fprintf(sb, "    http-request silent-drop if { sc_conn_cur(0) gt %d }\n", inFlightMax)
+			} else {
+				fmt.Fprintf(sb, "    http-request return status 429 content-type text/plain string \"429 Too Many Requests\\n\" if { sc_conn_cur(0) gt %d }\n", inFlightMax)
+			}
 		}
 	}
 	if needsRateStick || inFlightMax > 0 {
@@ -929,13 +991,6 @@ func compileHTTPBackend(
 		}
 		// IPv6 table with ipmask(32,64) tracks IPv4 per-host and IPv6 per-/64 subnet (blocks IPv6 rotation bypass).
 		fmt.Fprintf(sb, "    stick-table type ipv6 size 20k expire %ds store %s\n", expireSec, strings.Join(stores, ","))
-		sb.WriteString("    http-request track-sc0 src,ipmask(32,64)\n")
-		if needsRateStick {
-			fmt.Fprintf(sb, "    http-request return status 429 content-type text/plain string \"429 Too Many Requests\\n\" if { sc_http_req_rate(0) gt %d }\n", rateLimitMax)
-		}
-		if inFlightMax > 0 {
-			fmt.Fprintf(sb, "    http-request return status 429 content-type text/plain string \"429 Too Many Requests\\n\" if { sc_conn_cur(0) gt %d }\n", inFlightMax)
-		}
 	}
 
 	// Pair exact errors middleware name with forwardAuth if present (Dokploy SSO pattern)
@@ -946,9 +1001,21 @@ func compileHTTPBackend(
 		}
 	}
 
-	// Emit middlewares in exact declaration order
-	for _, item := range resolvedMWs {
+	stickEmitted := false
+	if nativeRate && firstRateMWIdx < 0 {
+		emitStickEnforce()
+		stickEmitted = true
+	}
+	// Emit middlewares in exact declaration order (injecting stick-table enforcement at the first rate/inFlight middleware).
+	for i, item := range resolvedMWs {
+		if !stickEmitted && (needsRateStick || inFlightMax > 0) && i == firstRateMWIdx {
+			emitStickEnforce()
+			stickEmitted = true
+		}
 		emitMiddlewareDirectives(sb, item.name, item.mw, attachedErrorsName, opts, res)
+	}
+	if !stickEmitted && (needsRateStick || inFlightMax > 0) {
+		emitStickEnforce()
 	}
 
 	if isInternalSvc {
@@ -1081,8 +1148,10 @@ func compileHTTPBackend(
 	// PassHostHeader=false rewrites Host header to each target server's authority.
 	// When multiple distinct server authorities exist:
 	// - Disable redispatch so a connection failure on one server never sends its Host to another authority.
-	// - Honor sticky.cookie first when healthy, then select lock-free via rand(n) with srv_is_up fallback.
+	// - Honor sticky.cookie first when healthy, then select lock-free via rand(n) with clockwise srv_is_up failover.
+	// - Ensure active TCP health checks are enabled so srv_is_up detects dead servers even without explicit HTTP healthCheck.
 	var passHostUseServers []string
+	passHostNeedsCheck := false
 	if svc.LoadBalancer != nil && svc.LoadBalancer.PassHostHeader != nil && !*svc.LoadBalancer.PassHostHeader {
 		distinctHosts := false
 		for i := 1; i < len(servers); i++ {
@@ -1096,22 +1165,41 @@ func compileHTTPBackend(
 				fmt.Fprintf(sb, "    http-request set-header Host %s\n", hostTok)
 			}
 		} else {
-			n := len(servers)
+			passHostNeedsCheck = true
+			var eligible []int
+			for i, srv := range servers {
+				if srv.hasWeight && srv.weight <= 0 {
+					continue
+				}
+				eligible = append(eligible, i)
+			}
+			if len(eligible) == 0 {
+				for i := range servers {
+					eligible = append(eligible, i)
+				}
+			}
+			n := len(eligible)
 			sb.WriteString("    no option redispatch\n")
 			if stickyCookieName != "" {
-				for i := range servers {
-					fmt.Fprintf(sb, "    http-request set-var(txn.srv) int(%d) if { req.cook(%s) -m str -- s%d } { srv_is_up(s%d) }\n", i, stickyCookieName, i, i)
+				for _, idx := range eligible {
+					fmt.Fprintf(sb, "    http-request set-var(txn.srv) int(%d) if { req.cook(%s) -m str -- s%d } { srv_is_up(s%d) }\n", idx, stickyCookieName, idx, idx)
 				}
 			}
 			fmt.Fprintf(sb, "    http-request set-var(txn.rr) rand(%d) unless { var(txn.srv) -m found }\n", n)
-			for i := range servers {
-				fmt.Fprintf(sb, "    http-request set-var(txn.srv) int(%d) if !{ var(txn.srv) -m found } { var(txn.rr) -m int eq %d } { srv_is_up(s%d) }\n", i, i, i)
+			for pos, idx := range eligible {
+				fmt.Fprintf(sb, "    http-request set-var(txn.srv) int(%d) if !{ var(txn.srv) -m found } { var(txn.rr) -m int eq %d } { srv_is_up(s%d) }\n", idx, pos, idx)
 			}
-			for i := range servers {
-				fmt.Fprintf(sb, "    http-request set-var(txn.srv) int(%d) if !{ var(txn.srv) -m found } { srv_is_up(s%d) }\n", i, i)
+			// Clockwise wrap-around failover so a downed server distributes load evenly rather than piling onto s0.
+			for pos, idx := range eligible {
+				if pos > 0 {
+					fmt.Fprintf(sb, "    http-request set-var(txn.srv) int(%d) if !{ var(txn.srv) -m found } { var(txn.rr) -m int lt %d } { srv_is_up(s%d) }\n", idx, pos, idx)
+				}
+			}
+			for _, idx := range eligible {
+				fmt.Fprintf(sb, "    http-request set-var(txn.srv) int(%d) if !{ var(txn.srv) -m found } { srv_is_up(s%d) }\n", idx, idx)
 			}
 			// Fallback Host if all backend servers are currently down.
-			if hostTok, err := EscapeLogFormatToken(servers[0].hostHeader); err == nil && hostTok != "" {
+			if hostTok, err := EscapeLogFormatToken(servers[eligible[0]].hostHeader); err == nil && hostTok != "" {
 				fmt.Fprintf(sb, "    http-request set-header Host %s\n", hostTok)
 			}
 			for i, srv := range servers {
@@ -1157,12 +1245,18 @@ func compileHTTPBackend(
 					hkNames = append(hkNames, k)
 				}
 				sort.Strings(hkNames)
+				addedHeaders := 0
 				for _, k := range hkNames {
 					if strings.EqualFold(k, "Host") || !ValidateHeaderName(k) {
 						continue
 					}
+					if addedHeaders >= 16 {
+						res.Warnings = append(res.Warnings, fmt.Sprintf("service %s healthCheck exceeds 16 custom headers; extra headers omitted", svcKey))
+						break
+					}
 					if vTok, vErr := EscapeToken(hc.Headers[k]); vErr == nil && vTok != "" {
 						checkCmd += " hdr " + k + " " + vTok
+						addedHeaders++
 					}
 				}
 			}
@@ -1245,6 +1339,8 @@ func compileHTTPBackend(
 			if hcPort > 0 {
 				line += fmt.Sprintf(" port %d", hcPort)
 			}
+		} else if passHostNeedsCheck {
+			line += " check inter 5s fall 2 rise 1"
 		}
 		sb.WriteString(line + "\n")
 	}
@@ -1322,13 +1418,16 @@ func emitMiddlewareDirectives(
 		if rr.Permanent {
 			code = 301
 		}
-		if _, rxErr := regexp.Compile(rr.Regex); rxErr != nil {
+		if strings.TrimSpace(rr.Replacement) == "" {
+			res.Warnings = append(res.Warnings, fmt.Sprintf("middleware %s redirectRegex skipped: empty replacement", mwName))
+		} else if _, rxErr := regexp.Compile(rr.Regex); rxErr != nil {
 			res.Warnings = append(res.Warnings, fmt.Sprintf("middleware %s redirectRegex skipped: invalid regex: %v", mwName, rxErr))
 		} else {
 			rxTok, err1 := EscapeToken(rr.Regex)
 			rpTok, err2 := ConvertAndEscapeRegexReplacement(rr.Replacement)
-			if err1 == nil && err2 == nil {
+			if err1 == nil && err2 == nil && rxTok != "" && rpTok != "" {
 				// Pure-C PCRE2 redirectRegex via scratch header with immediate cleanup and self-redirect loop guard.
+				sb.WriteString("    http-request unset-var(txn.redir_new)\n")
 				sb.WriteString("    http-request del-header X-Dokploy-Redir\n")
 				sb.WriteString("    http-request set-var-fmt(txn.full_url) \"%[var(txn.scheme)]://%[req.hdr(Host)]%[pathq]\"\n")
 				fmt.Fprintf(sb, "    http-request set-header X-Dokploy-Redir \"%%[var(txn.full_url)]\" if { var(txn.full_url) -m reg -- %s }\n", rxTok)
@@ -1444,21 +1543,32 @@ func emitMiddlewareDirectives(
 	}
 
 	if mw.StripPrefixRegex != nil && len(mw.StripPrefixRegex.Regex) > 0 {
+		var validRx []string
 		for _, rawRx := range mw.StripPrefixRegex.Regex {
-			conv := rule.ConvertTraefikRegexpNonCapturing(rawRx)
-			if !strings.HasPrefix(conv, "^") {
-				conv = "^" + conv
+			if strings.TrimSpace(rawRx) == "" {
+				continue
 			}
-			fullRx := conv + "(.*)"
+			conv := rule.MakeRegexpNonCapturing(rule.ConvertTraefikRegexpNonCapturing(rawRx))
+			body := strings.TrimPrefix(conv, "^")
+			fullRx := "^(?:" + body + ")(.*)"
 			if _, rxErr := regexp.Compile(fullRx); rxErr != nil {
 				res.Warnings = append(res.Warnings, fmt.Sprintf("middleware %s stripPrefixRegex skipped: invalid regex: %v", mwName, rxErr))
 				continue
 			}
-			rxTok, err := EscapeToken(fullRx)
-			if err == nil {
-				fmt.Fprintf(sb, "    http-request replace-path %s /\\1\n", rxTok)
-				sb.WriteString("    http-request replace-path ^//+(.*) /\\1\n")
+			if rxTok, err := EscapeToken(fullRx); err == nil && rxTok != "" {
+				validRx = append(validRx, rxTok)
 			}
+		}
+		if len(validRx) > 0 {
+			sprVar := strings.ReplaceAll(SafeID("spr", mwName), "-", "_")
+			fmt.Fprintf(sb, "    http-request unset-var(txn.%s)\n", sprVar)
+			for idx, rxTok := range validRx {
+				fmt.Fprintf(sb, "    http-request set-var(txn.%s) int(%d) if !{ var(txn.%s) -m found } { path_reg -- %s }\n", sprVar, idx+1, sprVar, rxTok)
+			}
+			for idx, rxTok := range validRx {
+				fmt.Fprintf(sb, "    http-request replace-path %s /\\1 if { var(txn.%s) -m int eq %d }\n", rxTok, sprVar, idx+1)
+			}
+			fmt.Fprintf(sb, "    http-request replace-path ^//+(.*) /\\1 if { var(txn.%s) -m found }\n", sprVar)
 		}
 	}
 
@@ -1484,16 +1594,23 @@ func emitMiddlewareDirectives(
 		} else {
 			rxTok, err1 := EscapeToken(mw.ReplacePathRegex.Regex)
 			rpTok, err2 := ConvertAndEscapeRegexReplacement(mw.ReplacePathRegex.Replacement)
-			if err1 == nil && err2 == nil {
+			if err1 == nil && err2 == nil && rxTok != "" {
+				if rpTok == "" {
+					rpTok = `""`
+				}
 				fmt.Fprintf(sb, "    http-request replace-path %s %s\n", rxTok, rpTok)
 			}
 		}
 	}
 
 	if mw.Buffering != nil && mw.Buffering.MaxRequestBodyBytes > 0 {
-		// Reject oversized Content-Length before buffering, and enable http-buffer-request to catch chunked uploads too.
+		// Reject oversized Content-Length before buffering, and enable http-buffer-request for small chunked uploads.
+		// Use http-request return (not deny) so legitimate 413 responses do not inflate http_err_rate.
+		if mw.Buffering.MaxRequestBodyBytes > 12288 {
+			res.Warnings = append(res.Warnings, fmt.Sprintf("middleware %s buffering.maxRequestBodyBytes=%d enforces Content-Length strictly; chunked/streaming bodies without Content-Length are checked up to HAProxy buffer limit (~14 KiB)", mwName, mw.Buffering.MaxRequestBodyBytes))
+		}
 		sb.WriteString("    option http-buffer-request\n")
-		fmt.Fprintf(sb, "    http-request deny deny_status 413 if { req.hdr_val(Content-Length) gt %d } || { req.body_size gt %d }\n",
+		fmt.Fprintf(sb, "    http-request return status 413 content-type text/plain string \"413 Payload Too Large\\n\" if { req.hdr_val(Content-Length) gt %d } || { req.body_size gt %d }\n",
 			mw.Buffering.MaxRequestBodyBytes, mw.Buffering.MaxRequestBodyBytes)
 	}
 
@@ -1514,16 +1631,19 @@ func emitMiddlewareDirectives(
 				allowedTypes = append(allowedTypes, ct)
 			}
 		}
-		minBytes := mw.Compress.MinResponseBodyBytes
-		if minBytes <= 0 {
-			minBytes = 1024
-		}
-		if minBytes > 10_485_760 {
-			minBytes = 10_485_760
-		}
-		sb.WriteString("    compression algo gzip\n")
-		fmt.Fprintf(sb, "    compression minsize-res %d\n", minBytes)
-		if len(allowedTypes) > 0 {
+		if len(allowedTypes) == 0 {
+			// All default MIME types were excluded; do not omit compression type (which would inherit everything).
+			sb.WriteString("    compression type application/x-dokploy-no-compress\n")
+		} else {
+			minBytes := mw.Compress.MinResponseBodyBytes
+			if minBytes <= 0 {
+				minBytes = 1024
+			}
+			if minBytes > 10_485_760 {
+				minBytes = 10_485_760
+			}
+			sb.WriteString("    compression algo gzip\n")
+			fmt.Fprintf(sb, "    compression minsize-res %d\n", minBytes)
 			fmt.Fprintf(sb, "    compression type %s\n", strings.Join(allowedTypes, " "))
 		}
 	}
@@ -1549,10 +1669,10 @@ func emitHeadersMiddleware(sb *strings.Builder, mwName string, h *config.Headers
 		}
 		if h.SSLHost != "" && ValidateHostname(h.SSLHost) {
 			if hostTok, err := EscapeLogFormatToken(strings.TrimSpace(h.SSLHost)); err == nil && hostTok != "" {
-				fmt.Fprintf(sb, "    http-request redirect location https://%s%%[pathq] code %d if !{ ssl_fc }\n", hostTok, code)
+				fmt.Fprintf(sb, "    http-request redirect location https://%s%%[pathq] code %d if !{ ssl_fc } !{ req.hdr(X-Forwarded-Proto) -i https }\n", hostTok, code)
 			}
 		} else {
-			fmt.Fprintf(sb, "    http-request redirect scheme https code %d if !{ ssl_fc }\n", code)
+			fmt.Fprintf(sb, "    http-request redirect scheme https code %d if !{ ssl_fc } !{ req.hdr(X-Forwarded-Proto) -i https }\n", code)
 		}
 	}
 
@@ -1590,7 +1710,9 @@ func emitHeadersMiddleware(sb *strings.Builder, mwName string, h *config.Headers
 		if h.STSPreload {
 			val += "; preload"
 		}
-		fmt.Fprintf(sb, "    http-response set-header Strict-Transport-Security \"%s\"\n", val)
+		// Capture TLS/X-Forwarded-Proto during http-request since req.hdr is unavailable in http-response.
+		sb.WriteString("    http-request set-var(txn.hsts_https) int(1) if { ssl_fc } || { req.hdr(X-Forwarded-Proto) -i https }\n")
+		fmt.Fprintf(sb, "    http-response set-header Strict-Transport-Security \"%s\" if { var(txn.hsts_https) -m int eq 1 }\n", val)
 	}
 	if h.CustomFrameOptionsValue != "" {
 		if esc, err := EscapeLogFormatValue(h.CustomFrameOptionsValue); err == nil {
@@ -1653,6 +1775,7 @@ func emitHeadersMiddleware(sb *strings.Builder, mwName string, h *config.Headers
 		}
 
 		corsACL := SafeID("cors", mwName)
+		corsVar := strings.ReplaceAll(SafeID("cors", mwName), "-", "_")
 		originGuard := ""
 		allowOriginVal := ""
 		if hasWildcard {
@@ -1663,7 +1786,7 @@ func emitHeadersMiddleware(sb *strings.Builder, mwName string, h *config.Headers
 			if len(origins) > 0 {
 				var escaped []string
 				for _, o := range origins {
-					if tok, err := EscapeToken(o); err == nil {
+					if tok, err := EscapeToken(o); err == nil && tok != "" {
 						escaped = append(escaped, tok)
 					}
 				}
@@ -1673,7 +1796,7 @@ func emitHeadersMiddleware(sb *strings.Builder, mwName string, h *config.Headers
 						if end > len(escaped) {
 							end = len(escaped)
 						}
-						fmt.Fprintf(sb, "    acl %s req.hdr(Origin) -m str -- %s\n", corsACL, strings.Join(escaped[i:end], " "))
+						fmt.Fprintf(sb, "    acl %s req.fhdr(Origin) -m str -- %s\n", corsACL, strings.Join(escaped[i:end], " "))
 					}
 					matchedAny = true
 				}
@@ -1684,15 +1807,17 @@ func emitHeadersMiddleware(sb *strings.Builder, mwName string, h *config.Headers
 					if end > len(originRegexes) {
 						end = len(originRegexes)
 					}
-					fmt.Fprintf(sb, "    acl %s req.hdr(Origin) -m reg -- %s\n", corsACL, strings.Join(originRegexes[i:end], " "))
+					fmt.Fprintf(sb, "    acl %s req.fhdr(Origin) -m reg -- %s\n", corsACL, strings.Join(originRegexes[i:end], " "))
 				}
 				matchedAny = true
 			}
 			if matchedAny {
-				fmt.Fprintf(sb, "    http-request set-var(txn.cors_origin) req.hdr(Origin) if %s\n", corsACL)
-				sb.WriteString("    http-response set-header Access-Control-Allow-Origin %[var(txn.cors_origin)] if { var(txn.cors_origin) -m found }\n")
-				originGuard = " if { var(txn.cors_origin) -m found }"
-				allowOriginVal = "%[var(txn.cors_origin)]"
+				// Use req.fhdr + fhdr_cnt==1 + per-middleware unset-var to block duplicate/comma-split Origin spoofing and cross-middleware leaks.
+				fmt.Fprintf(sb, "    http-request unset-var(txn.%s)\n", corsVar)
+				fmt.Fprintf(sb, "    http-request set-var(txn.%s) req.fhdr(Origin) if { req.fhdr_cnt(Origin) eq 1 } %s\n", corsVar, corsACL)
+				fmt.Fprintf(sb, "    http-response set-header Access-Control-Allow-Origin %%[var(txn.%s)] if { var(txn.%s) -m found }\n", corsVar, corsVar)
+				originGuard = fmt.Sprintf(" if { var(txn.%s) -m found }", corsVar)
+				allowOriginVal = fmt.Sprintf("%%[var(txn.%s)]", corsVar)
 			}
 		}
 
@@ -1720,9 +1845,9 @@ func emitHeadersMiddleware(sb *strings.Builder, mwName string, h *config.Headers
 				preflight.WriteString(" hdr Vary Origin")
 			}
 			if hasWildcard {
-				preflight.WriteString(" if METH_OPTIONS { req.hdr(Origin) -m found } { req.hdr(Access-Control-Request-Method) -m found }\n")
+				preflight.WriteString(" if METH_OPTIONS { req.fhdr(Origin) -m found } { req.hdr(Access-Control-Request-Method) -m found }\n")
 			} else {
-				preflight.WriteString(" if METH_OPTIONS { req.hdr(Access-Control-Request-Method) -m found } { var(txn.cors_origin) -m found }\n")
+				fmt.Fprintf(&preflight, " if METH_OPTIONS { req.hdr(Access-Control-Request-Method) -m found } { var(txn.%s) -m found }\n", corsVar)
 			}
 			sb.WriteString(preflight.String())
 		}
@@ -1777,7 +1902,7 @@ func writeTCPFrontend(
 		}
 		if node, err := rule.Parse(tr.router.Rule); err == nil {
 			if clauses, err := rule.ToDNF(node); err == nil {
-				if conds, _, err := buildACLCondition("probe", clauses, true, ""); err == nil && len(conds) > 0 {
+				if conds, _, err := buildACLCondition("probe", clauses, true, false, ""); err == nil && len(conds) > 0 {
 					needsSNIInspect = true
 				}
 			}
@@ -1827,6 +1952,14 @@ func writeTCPFrontend(
 			res.Warnings = append(res.Warnings, fmt.Sprintf("tcp router %s DNF error: %v", tr.name, err))
 			continue
 		}
+		conds, acls, err := buildACLCondition(fmt.Sprintf("t%d", idx), clauses, true, terminatesTLS, "")
+		if err != nil {
+			res.Warnings = append(res.Warnings, fmt.Sprintf("tcp router %s ACL error: %v", tr.name, err))
+			continue
+		}
+		if len(conds) == 0 && hasDefault {
+			continue
+		}
 		beID := SafeID("be_tcp", tr.name+"_"+epName)
 		if !compiled[beID] {
 			if err := compileTCPBackend(backends, beID, tr.router, dynamic, limits.maxServerConn, opts, res); err != nil {
@@ -1836,19 +1969,12 @@ func writeTCPFrontend(
 			compiled[beID] = true
 			res.TCPCount++
 		}
-		conds, acls, err := buildACLCondition(fmt.Sprintf("t%d", idx), clauses, !terminatesTLS, "")
-		if err != nil {
-			res.Warnings = append(res.Warnings, fmt.Sprintf("tcp router %s ACL error: %v", tr.name, err))
-			continue
-		}
 		for _, line := range acls {
 			fmt.Fprintf(sb, "    %s\n", line)
 		}
 		if len(conds) == 0 {
-			if !hasDefault {
-				fmt.Fprintf(sb, "    default_backend %s\n", beID)
-				hasDefault = true
-			}
+			fmt.Fprintf(sb, "    default_backend %s\n", beID)
+			hasDefault = true
 		} else {
 			for _, cond := range conds {
 				fmt.Fprintf(sb, "    use_backend %s if %s\n", beID, cond)
@@ -1913,6 +2039,21 @@ func writeSNIMultiplexFrontend(
 				continue
 			}
 		}
+		conds, acls, err := buildACLCondition(fmt.Sprintf("sni%d", idx), clauses, true, false, "")
+		if err != nil {
+			res.Warnings = append(res.Warnings, fmt.Sprintf("tcp passthrough %s ACL error: %v", tr.name, err))
+			continue
+		}
+		hasNonEmptyCond := false
+		for _, cond := range conds {
+			if cond != "" {
+				hasNonEmptyCond = true
+				break
+			}
+		}
+		if !hasNonEmptyCond {
+			continue
+		}
 		beID := SafeID("be_tcp", tr.name+"_"+epName)
 		if !compiled[beID] {
 			if err := compileTCPBackend(backends, beID, tr.router, dynamic, limits.maxServerConn, opts, res); err != nil {
@@ -1921,10 +2062,6 @@ func writeSNIMultiplexFrontend(
 			}
 			compiled[beID] = true
 			res.TCPCount++
-		}
-		conds, acls, err := buildACLCondition(fmt.Sprintf("sni%d", idx), clauses, true, "")
-		if err != nil {
-			continue
 		}
 		for _, line := range acls {
 			fmt.Fprintf(sb, "    %s\n", line)
@@ -1988,7 +2125,7 @@ func compileTCPBackend(sb *strings.Builder, beID string, rt *config.TCPRouter, d
 // buildACLCondition turns a DNF clause list into chunked HAProxy `acl` declarations
 // and one or more `if` condition chunks split cleanly at OR boundaries so no line exceeds HAProxy's 64-word limit.
 // When extraGuard is non-empty, it is ANDed into every clause (including tautology clauses).
-func buildACLCondition(prefix string, clauses []rule.Clause, isTCP bool, extraGuard string) ([]string, []string, error) {
+func buildACLCondition(prefix string, clauses []rule.Clause, isTCP, terminatedTLS bool, extraGuard string) ([]string, []string, error) {
 	var aclLines []string
 	var orParts []string
 	aclCounter := 0
@@ -1996,7 +2133,7 @@ func buildACLCondition(prefix string, clauses []rule.Clause, isTCP bool, extraGu
 	for _, clause := range clauses {
 		var andParts []string
 		for _, lit := range clause {
-			exprs, alwaysTrue, err := matcherToHAProxyACL(lit.Matcher, isTCP)
+			exprs, alwaysTrue, err := matcherToHAProxyACL(lit.Matcher, isTCP, terminatedTLS)
 			if err != nil {
 				return nil, nil, err
 			}
@@ -2073,8 +2210,15 @@ func chunkACLValues(prefix string, vals []string) []string {
 	return out
 }
 
-func matcherToHAProxyACL(m *rule.Node, isTCP bool) ([]string, bool, error) {
+func matcherToHAProxyACL(m *rule.Node, isTCP, terminatedTLS bool) ([]string, bool, error) {
 	name := strings.ToLower(m.Name)
+	if isTCP {
+		switch name {
+		case "hostsni", "hostsniregexp", "clientip":
+		default:
+			return nil, false, fmt.Errorf("matcher %q is not valid in TCP mode", m.Name)
+		}
+	}
 	switch name {
 	case "host":
 		if len(m.Args) == 0 {
@@ -2083,8 +2227,8 @@ func matcherToHAProxyACL(m *rule.Node, isTCP bool) ([]string, bool, error) {
 		var vals []string
 		for _, a := range m.Args {
 			tok, err := EscapeToken(NormalizeHostASCII(a))
-			if err != nil {
-				return nil, false, err
+			if err != nil || tok == "" {
+				return nil, false, fmt.Errorf("Host() invalid or empty argument %q", a)
 			}
 			vals = append(vals, tok)
 		}
@@ -2097,12 +2241,15 @@ func matcherToHAProxyACL(m *rule.Node, isTCP bool) ([]string, bool, error) {
 		var vals []string
 		for _, a := range m.Args {
 			conv := rule.ConvertTraefikRegexp(strings.TrimSpace(a))
+			if conv == "" {
+				return nil, false, fmt.Errorf("HostRegexp() empty argument")
+			}
 			if _, rxErr := regexp.Compile(conv); rxErr != nil {
 				return nil, false, fmt.Errorf("HostRegexp() invalid regex %q: %w", a, rxErr)
 			}
 			tok, err := EscapeToken(conv)
-			if err != nil {
-				return nil, false, err
+			if err != nil || tok == "" {
+				return nil, false, fmt.Errorf("HostRegexp() invalid argument %q", a)
 			}
 			vals = append(vals, tok)
 		}
@@ -2119,15 +2266,15 @@ func matcherToHAProxyACL(m *rule.Node, isTCP bool) ([]string, bool, error) {
 				return nil, true, nil
 			}
 			tok, err := EscapeToken(h)
-			if err != nil {
-				return nil, false, err
+			if err != nil || tok == "" {
+				return nil, false, fmt.Errorf("HostSNI() invalid or empty argument %q", a)
 			}
 			vals = append(vals, tok)
 		}
-		if isTCP {
-			return chunkACLValues("req.ssl_sni -i -- ", vals), false, nil
+		if terminatedTLS {
+			return chunkACLValues("ssl_fc_sni -i -- ", vals), false, nil
 		}
-		return chunkACLValues("ssl_fc_sni -i -- ", vals), false, nil
+		return chunkACLValues("req.ssl_sni -i -- ", vals), false, nil
 
 	case "hostsniregexp":
 		if len(m.Args) == 0 {
@@ -2136,19 +2283,22 @@ func matcherToHAProxyACL(m *rule.Node, isTCP bool) ([]string, bool, error) {
 		var vals []string
 		for _, a := range m.Args {
 			conv := rule.ConvertTraefikRegexp(strings.TrimSpace(a))
+			if conv == "" {
+				return nil, false, fmt.Errorf("HostSNIRegexp() empty argument")
+			}
 			if _, rxErr := regexp.Compile(conv); rxErr != nil {
 				return nil, false, fmt.Errorf("HostSNIRegexp() invalid regex %q: %w", a, rxErr)
 			}
 			tok, err := EscapeToken(conv)
-			if err != nil {
-				return nil, false, err
+			if err != nil || tok == "" {
+				return nil, false, fmt.Errorf("HostSNIRegexp() invalid argument %q", a)
 			}
 			vals = append(vals, tok)
 		}
-		if isTCP {
-			return chunkACLValues("req.ssl_sni -m reg -i -- ", vals), false, nil
+		if terminatedTLS {
+			return chunkACLValues("ssl_fc_sni -m reg -i -- ", vals), false, nil
 		}
-		return chunkACLValues("ssl_fc_sni -m reg -i -- ", vals), false, nil
+		return chunkACLValues("req.ssl_sni -m reg -i -- ", vals), false, nil
 
 	case "pathprefix":
 		if len(m.Args) == 0 {
@@ -2160,8 +2310,8 @@ func matcherToHAProxyACL(m *rule.Node, isTCP bool) ([]string, bool, error) {
 				return nil, true, nil
 			}
 			tok, err := EscapeToken(a)
-			if err != nil {
-				return nil, false, err
+			if err != nil || tok == "" {
+				return nil, false, fmt.Errorf("PathPrefix() invalid or empty argument %q", a)
 			}
 			vals = append(vals, tok)
 		}
@@ -2174,8 +2324,8 @@ func matcherToHAProxyACL(m *rule.Node, isTCP bool) ([]string, bool, error) {
 		var vals []string
 		for _, a := range m.Args {
 			tok, err := EscapeToken(a)
-			if err != nil {
-				return nil, false, err
+			if err != nil || tok == "" {
+				return nil, false, fmt.Errorf("Path() invalid or empty argument %q", a)
 			}
 			vals = append(vals, tok)
 		}
@@ -2188,12 +2338,15 @@ func matcherToHAProxyACL(m *rule.Node, isTCP bool) ([]string, bool, error) {
 		var vals []string
 		for _, a := range m.Args {
 			conv := rule.ConvertTraefikRegexp(a)
+			if conv == "" {
+				return nil, false, fmt.Errorf("PathRegexp() empty argument")
+			}
 			if _, rxErr := regexp.Compile(conv); rxErr != nil {
 				return nil, false, fmt.Errorf("PathRegexp() invalid regex %q: %w", a, rxErr)
 			}
 			tok, err := EscapeToken(conv)
-			if err != nil {
-				return nil, false, err
+			if err != nil || tok == "" {
+				return nil, false, fmt.Errorf("PathRegexp() invalid argument %q", a)
 			}
 			vals = append(vals, tok)
 		}
@@ -2206,8 +2359,8 @@ func matcherToHAProxyACL(m *rule.Node, isTCP bool) ([]string, bool, error) {
 		var vals []string
 		for _, a := range m.Args {
 			tok, err := EscapeToken(strings.ToUpper(strings.TrimSpace(a)))
-			if err != nil {
-				return nil, false, err
+			if err != nil || tok == "" {
+				return nil, false, fmt.Errorf("Method() invalid or empty argument %q", a)
 			}
 			vals = append(vals, tok)
 		}
@@ -2221,18 +2374,21 @@ func matcherToHAProxyACL(m *rule.Node, isTCP bool) ([]string, bool, error) {
 		if err != nil {
 			return nil, false, err
 		}
+		if valTok == "" {
+			valTok = `""`
+		}
 		return []string{fmt.Sprintf("req.hdr(%s) -m str -- %s", m.Args[0], valTok)}, false, nil
 
 	case "headerregexp", "headersregexp":
-		if len(m.Args) != 2 || !ValidateHeaderName(m.Args[0]) {
-			return nil, false, fmt.Errorf("Header(s)Regexp() requires valid header name and regex")
+		if len(m.Args) != 2 || !ValidateHeaderName(m.Args[0]) || m.Args[1] == "" {
+			return nil, false, fmt.Errorf("Header(s)Regexp() requires valid header name and non-empty regex")
 		}
 		if _, rxErr := regexp.Compile(m.Args[1]); rxErr != nil {
 			return nil, false, fmt.Errorf("Header(s)Regexp() invalid regex %q: %w", m.Args[1], rxErr)
 		}
 		valTok, err := EscapeToken(m.Args[1])
-		if err != nil {
-			return nil, false, err
+		if err != nil || valTok == "" {
+			return nil, false, fmt.Errorf("Header(s)Regexp() invalid regex %q", m.Args[1])
 		}
 		return []string{fmt.Sprintf("req.hdr(%s) -m reg -- %s", m.Args[0], valTok)}, false, nil
 
@@ -2252,12 +2408,18 @@ func matcherToHAProxyACL(m *rule.Node, isTCP bool) ([]string, bool, error) {
 		if err2 != nil {
 			return nil, false, fmt.Errorf("invalid Query() value: %w", err2)
 		}
+		if vTok == "" {
+			vTok = `""`
+		}
 		return []string{fmt.Sprintf("urlp(%s) -m str -- %s", safeKey, vTok)}, false, nil
 
 	case "queryregexp":
 		k, v, _, err := parseQueryMatcherArgs(m.Args, false)
 		if err != nil {
 			return nil, false, err
+		}
+		if v == "" {
+			return nil, false, fmt.Errorf("QueryRegexp() requires non-empty regex")
 		}
 		safeKey, err1 := SanitizeFetchArg(k)
 		if err1 != nil {
@@ -2267,7 +2429,7 @@ func matcherToHAProxyACL(m *rule.Node, isTCP bool) ([]string, bool, error) {
 			return nil, false, fmt.Errorf("QueryRegexp() invalid regex %q: %w", v, rxErr)
 		}
 		vTok, err2 := EscapeToken(v)
-		if err2 != nil {
+		if err2 != nil || vTok == "" {
 			return nil, false, fmt.Errorf("invalid QueryRegexp() value: %w", err2)
 		}
 		return []string{fmt.Sprintf("urlp(%s) -m reg -- %s", safeKey, vTok)}, false, nil
@@ -2801,12 +2963,17 @@ func writeChunkedHostACL(sb *strings.Builder, aclName string, hosts []string, ch
 	if chunkSize <= 0 {
 		chunkSize = 32
 	}
+	fetchExpr := "req.hdr(host),host_only,lower"
+	if aclName == "__reserved_panel_host" {
+		// Strip trailing FQDN dots so `Host: panel.example.com.` cannot bypass panel isolation or Ghost Mode.
+		fetchExpr = "req.hdr(host),host_only,lower,regsub([.]+$,)"
+	}
 	for i := 0; i < len(hosts); i += chunkSize {
 		end := i + chunkSize
 		if end > len(hosts) {
 			end = len(hosts)
 		}
-		fmt.Fprintf(sb, "    acl %s req.hdr(host),host_only,lower -m str -- %s\n", aclName, strings.Join(hosts[i:end], " "))
+		fmt.Fprintf(sb, "    acl %s %s -m str -- %s\n", aclName, fetchExpr, strings.Join(hosts[i:end], " "))
 	}
 }
 
@@ -2832,6 +2999,18 @@ func collectReservedFileSNIs(dynamic *config.DynamicConfig, reservedPanelHosts m
 	for h := range reservedPanelHosts {
 		reservedFileSNIs[h] = true
 	}
+	addTLSDomains := func(domains []config.TLSDomain) {
+		for _, d := range domains {
+			if norm := NormalizeHostASCII(strings.TrimPrefix(strings.TrimSpace(d.Main), "*.")); norm != "" && norm != "*" {
+				reservedFileSNIs[norm] = true
+			}
+			for _, san := range d.SANs {
+				if norm := NormalizeHostASCII(strings.TrimPrefix(strings.TrimSpace(san), "*.")); norm != "" && norm != "*" {
+					reservedFileSNIs[norm] = true
+				}
+			}
+		}
+	}
 	if dynamic != nil && dynamic.HTTP != nil {
 		for _, rt := range dynamic.HTTP.Routers {
 			if rt != nil && (rt.Provider == "" || rt.Provider == "file") {
@@ -2839,6 +3018,9 @@ func collectReservedFileSNIs(dynamic *config.DynamicConfig, reservedPanelHosts m
 					if norm := NormalizeHostASCII(h); norm != "" {
 						reservedFileSNIs[norm] = true
 					}
+				}
+				if rt.TLS != nil {
+					addTLSDomains(rt.TLS.Domains)
 				}
 			}
 		}
@@ -2850,6 +3032,9 @@ func collectReservedFileSNIs(dynamic *config.DynamicConfig, reservedPanelHosts m
 					if norm := NormalizeHostASCII(h); norm != "" && norm != "*" {
 						reservedFileSNIs[norm] = true
 					}
+				}
+				if rt.TLS != nil {
+					addTLSDomains(rt.TLS.Domains)
 				}
 			}
 		}
@@ -3020,23 +3205,29 @@ func validateUntrustedSNIPassthrough(clauses []rule.Clause, reservedSNIs map[str
 				continue
 			}
 			name := strings.ToLower(lit.Matcher.Name)
-			if name == "hostsniregexp" {
+			switch name {
+			case "hostsni":
+				if !lit.Negated {
+					if len(lit.Matcher.Args) == 0 {
+						return "empty HostSNI matcher"
+					}
+					for _, raw := range lit.Matcher.Args {
+						norm := NormalizeHostASCII(raw)
+						if norm == "" || norm == "*" {
+							return "wildcard HostSNI(*) is not permitted from docker/swarm provider"
+						}
+						if reservedSNIs[norm] {
+							return fmt.Sprintf("cannot claim reserved @file or panel SNI %q", norm)
+						}
+					}
+					hasPositiveHostSNI = true
+				}
+			case "clientip":
+				// Permitted L4 matcher alongside HostSNI
+			case "hostsniregexp":
 				return "HostSNIRegexp is not permitted from docker/swarm provider"
-			}
-			if name == "hostsni" && !lit.Negated {
-				if len(lit.Matcher.Args) == 0 {
-					return "empty HostSNI matcher"
-				}
-				for _, raw := range lit.Matcher.Args {
-					norm := NormalizeHostASCII(raw)
-					if norm == "" || norm == "*" {
-						return "wildcard HostSNI(*) is not permitted from docker/swarm provider"
-					}
-					if reservedSNIs[norm] {
-						return fmt.Sprintf("cannot claim reserved @file or panel SNI %q", norm)
-					}
-				}
-				hasPositiveHostSNI = true
+			default:
+				return fmt.Sprintf("matcher %q is not permitted in TCP passthrough", lit.Matcher.Name)
 			}
 		}
 		if !hasPositiveHostSNI {
@@ -3051,7 +3242,7 @@ func collectConfiguredDomainHosts(static *config.StaticConfig, dynamic *config.D
 	var hosts []string
 	addHost := func(raw string) {
 		norm := NormalizeHostASCII(strings.TrimPrefix(strings.TrimSpace(raw), "*."))
-		if norm == "" || IsIPLiteral(norm) || seen[norm] {
+		if norm == "" || IsIPLiteral(norm) || !ValidateHostname(norm) || seen[norm] {
 			return
 		}
 		if tok, err := EscapeToken(norm); err == nil && tok != "" {
@@ -3134,7 +3325,7 @@ func collectNonPanelConfiguredHosts(static *config.StaticConfig, dynamic *config
 		}
 		for _, h := range rule.ExtractHosts(rt.Rule) {
 			norm := NormalizeHostASCII(h)
-			if norm == "" || panelHosts[norm] || seen[norm] {
+			if norm == "" || !ValidateHostname(norm) || panelHosts[norm] || seen[norm] {
 				continue
 			}
 			if tok, err := EscapeToken(norm); err == nil && tok != "" {

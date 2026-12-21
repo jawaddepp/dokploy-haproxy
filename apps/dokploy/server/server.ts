@@ -33,6 +33,7 @@ import { setupDrawerLogsWebSocketServer } from "@/server/wss/drawer-logs";
 import { setupDeploymentLogsWebSocketServer } from "@/server/wss/listen-deployment";
 import { setupSandboxExecWebSocketServer } from "@/server/wss/sandbox-exec";
 import { setupTerminalWebSocketServer } from "@/server/wss/terminal";
+import { isUpgradeHandled, rejectUpgrade } from "@/server/wss/utils";
 import packageInfo from "../package.json";
 import {
 	DOCUMENT_PROPS_ENDPOINT,
@@ -96,15 +97,23 @@ const staticApiRoutes: Record<string, ApiRoute> = {
 		import("./routes/providers/gitea/callback"),
 };
 
-const findApiRoute = (pathname: string): [ApiRoute, string] | null => {
+const canonicalizeApiPathname = (pathname: string): string | null => {
 	let segments: string[];
 	try {
 		segments = pathname.split("/").filter(Boolean).map(decodeURIComponent);
 	} catch {
 		return null;
 	}
+	if (segments.some((seg) => seg.includes("/") || seg.includes("\\"))) {
+		return null;
+	}
+	return `/${segments.join("/")}`;
+};
+
+const findApiRoute = (canonicalPathname: string): [ApiRoute, string] | null => {
+	const segments = canonicalPathname.split("/").filter(Boolean);
 	const [, first, second, third] = segments;
-	const staticRoute = staticApiRoutes[`/${segments.join("/")}`];
+	const staticRoute = staticApiRoutes[canonicalPathname];
 	if (staticRoute) return [staticRoute, ""];
 	if (first === "auth" && segments.length >= 3) {
 		return [() => import("./routes/auth"), ""];
@@ -208,16 +217,17 @@ const handleApi = async (
 	req: http.IncomingMessage,
 	res: http.ServerResponse,
 	url: URL,
+	canonicalPathname: string,
 ) => {
 	// SSR requests reach us over loopback; restore the browser-facing host.
 	const forwardedHost = req.headers["x-forwarded-host"];
 	if (isLoopback(req) && typeof forwardedHost === "string") {
 		req.headers.host = forwardedHost;
 	}
-	if (url.pathname === DOCUMENT_PROPS_ENDPOINT) {
+	if (canonicalPathname === DOCUMENT_PROPS_ENDPOINT) {
 		return sendJson(res, 200, await getDocumentProps(req));
 	}
-	const route = findApiRoute(url.pathname);
+	const route = findApiRoute(canonicalPathname);
 	if (!route) {
 		return sendJson(res, 404, { error: "Not Found" });
 	}
@@ -326,12 +336,21 @@ const main = async () => {
 				if (entryGate.handleRequest(req, res, url, isLoopback(req))) {
 					return;
 				}
-				auditHttpRequest(req, res, url.pathname);
+				const isApiPath =
+					url.pathname === "/api" || url.pathname.startsWith("/api/");
+				const canonicalApiPath = isApiPath
+					? canonicalizeApiPathname(url.pathname)
+					: null;
+				if (isApiPath && !canonicalApiPath) {
+					rejectBadTarget();
+					return;
+				}
+				auditHttpRequest(req, res, canonicalApiPath ?? url.pathname);
 				for (const [key, value] of Object.entries(SECURITY_HEADERS)) {
 					res.setHeader(key, value);
 				}
-				if (url.pathname === "/api" || url.pathname.startsWith("/api/")) {
-					await handleApi(req, res, url);
+				if (canonicalApiPath) {
+					await handleApi(req, res, url, canonicalApiPath);
 					return;
 				}
 				await handleUi(req, res, url);
@@ -339,8 +358,10 @@ const main = async () => {
 				console.error("Request error", error);
 				if (!res.headersSent) {
 					res.writeHead(500, { "content-type": "text/plain" });
+					res.end("Internal Server Error");
+				} else if (!res.writableEnded && !res.destroyed) {
+					res.destroy();
 				}
-				res.end("Internal Server Error");
 			}
 		},
 	);
@@ -355,6 +376,13 @@ const main = async () => {
 	setupSandboxExecWebSocketServer(server);
 	if (!IS_CLOUD) {
 		setupDockerStatsMonitoringSocketServer(server);
+	}
+	if (isProd) {
+		server.on("upgrade", (_req, socket) => {
+			if (!isUpgradeHandled(socket) && !socket.destroyed) {
+				rejectUpgrade(socket, 404, "Not Found");
+			}
+		});
 	}
 	handleUi = isHeadless
 		? (_req: http.IncomingMessage, res: http.ServerResponse) =>

@@ -260,6 +260,37 @@ export const settingsRouter = createTRPCRouter({
 				newPorts = ports.filter((port) => port.targetPort !== 8080);
 			}
 
+			// Synchronize `api.insecure` in traefik.yml so HAProxy actually opens/closes fe_dashboard on :8080
+			// when port 8080 is toggled.
+			try {
+				const { MAIN_TRAEFIK_PATH } = paths(!!input.serverId);
+				const mainConfigPath = path.join(MAIN_TRAEFIK_PATH, "traefik.yml");
+				const rawMain = input.serverId
+					? await readConfigInPath(mainConfigPath, input.serverId)
+					: readMainConfig();
+				if (rawMain) {
+					const parsed = (parse(rawMain) ?? {}) as Record<string, any>;
+					parsed.api = {
+						...(typeof parsed.api === "object" && parsed.api !== null
+							? parsed.api
+							: {}),
+						insecure: input.enableDashboard,
+					};
+					const updatedYaml = stringify(parsed);
+					if (input.serverId) {
+						await writeTraefikConfigInPath(
+							mainConfigPath,
+							updatedYaml,
+							input.serverId,
+						);
+					} else {
+						writeMainConfig(updatedYaml);
+					}
+				}
+			} catch (err) {
+				console.error("toggleDashboard: failed to update api.insecure:", err);
+			}
+
 			// Run in background so the request returns immediately; client polls /api/health.
 			// Avoids proxy timeouts (520) while the proxy is recreated.
 			void writeTraefikSetup({
@@ -812,8 +843,14 @@ export const settingsRouter = createTRPCRouter({
 
 	getOpenApiDocument: protectedProcedure.query(
 		async ({ ctx }): Promise<unknown> => {
-			const protocol = ctx.req.headers["x-forwarded-proto"];
-			const url = `${protocol}://${ctx.req.headers.host}/api`;
+			const rawProto = ctx.req.headers["x-forwarded-proto"];
+			const firstProto = (Array.isArray(rawProto) ? rawProto[0] : rawProto)
+				?.split(",")[0]
+				?.trim()
+				.toLowerCase();
+			const protocol = firstProto === "https" ? "https" : "http";
+			const host = ctx.req.headers.host || "localhost:3000";
+			const url = `${protocol}://${host}/api`;
 			const { generateOpenApiDocument } = await import("@dokploy/trpc-openapi");
 			const openApiDocument = generateOpenApiDocument(appRouter, {
 				title: "tRPC OpenAPI",
@@ -1211,8 +1248,8 @@ export const settingsRouter = createTRPCRouter({
 				serverId: z.string().optional(),
 				additionalPorts: z.array(
 					z.object({
-						targetPort: z.number(),
-						publishedPort: z.number(),
+						targetPort: z.number().int().min(1).max(65535),
+						publishedPort: z.number().int().min(1).max(65535),
 						protocol: z.enum(["tcp", "udp", "sctp"]),
 					}),
 				),

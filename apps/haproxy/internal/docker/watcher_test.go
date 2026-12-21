@@ -197,4 +197,14 @@ func TestWatcherRejectsInvalidServerSchemeAndBracketsIPv6(t *testing.T) {
 	if _, ok := dyn.HTTP.Routers["pub@swarm"]; !ok {
 		t.Fatalf("expected Swarm service on dokploy-network to be discovered")
 	}
+
+	// System networks (ingress, docker_gwbridge, host, none) must NEVER be routable.
+	for _, sysNet := range []string{"ingress", "docker_gwbridge", "host", "none"} {
+		if !isSystemNonRoutableNetwork(sysNet) {
+			t.Fatalf("expected %q to be classified as non-routable system network", sysNet)
+		}
+	}
+	if isSystemNonRoutableNetwork("dokploy-network") {
+		t.Fatalf("dokploy-network must remain routable")
+	}
 }

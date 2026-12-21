@@ -10,11 +10,15 @@ import {
 	auditWssConnection,
 	getShell,
 	handleWssConnection,
+	isAllowedWssOrigin,
 	isValidContainerId,
 	isValidSearch,
 	isValidSince,
 	isValidTail,
+	markUpgradeHandled,
 	parseWssRequestUrl,
+	rejectUpgrade,
+	SSH_KEEPALIVE_CONFIG,
 } from "./utils";
 
 export const setupDockerContainerLogsWebSocketServer = (
@@ -28,7 +32,7 @@ export const setupDockerContainerLogsWebSocketServer = (
 	server.on("upgrade", (req, socket, head) => {
 		const url = parseWssRequestUrl(req);
 		if (!url) {
-			socket.destroy();
+			rejectUpgrade(socket, 400, "Bad Request");
 			return;
 		}
 		const { pathname } = url;
@@ -37,6 +41,11 @@ export const setupDockerContainerLogsWebSocketServer = (
 			return;
 		}
 		if (pathname === "/docker-container-logs") {
+			markUpgradeHandled(socket);
+			if (!isAllowedWssOrigin(req)) {
+				rejectUpgrade(socket, 403, "Forbidden");
+				return;
+			}
 			wssTerm.handleUpgrade(req, socket, head, function done(ws) {
 				wssTerm.emit("connection", ws, req);
 			});
@@ -176,7 +185,13 @@ export const setupDockerContainerLogsWebSocketServer = (
 					}
 				};
 				client
-					.once("close", clearDestroyTimer)
+					.once("close", () => {
+						clearInterval(pingInterval);
+						clearDestroyTimer();
+						if (ws.readyState === ws.OPEN) {
+							ws.close();
+						}
+					})
 					.once("ready", () => {
 						if (closed || ws.readyState !== ws.OPEN) {
 							stopLogs();
@@ -233,6 +248,7 @@ export const setupDockerContainerLogsWebSocketServer = (
 						client.end();
 					})
 					.connect({
+						...SSH_KEEPALIVE_CONFIG,
 						host: server.ipAddress,
 						port: server.port,
 						username: server.username,

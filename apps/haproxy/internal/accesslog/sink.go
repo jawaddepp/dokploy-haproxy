@@ -71,6 +71,8 @@ type ServiceURL struct {
 
 type Sink struct {
 	mu           sync.Mutex
+	wg           sync.WaitGroup
+	closeOnce    sync.Once
 	listen       string
 	filePath     string
 	file         *os.File
@@ -151,18 +153,19 @@ func (s *Sink) Start(ctx context.Context) error {
 		return err
 	}
 	_ = conn.SetReadBuffer(4 * 1024 * 1024)
+	s.mu.Lock()
 	s.conn = conn
+	s.mu.Unlock()
 
 	// Periodic flush so buffered entries appear quickly in Dokploy's Requests dashboard
+	s.wg.Add(1)
 	go func() {
+		defer s.wg.Done()
 		ticker := time.NewTicker(1 * time.Second)
 		defer ticker.Stop()
 		for {
 			select {
 			case <-ctx.Done():
-				s.mu.Lock()
-				s.closeFileLocked()
-				s.mu.Unlock()
 				_ = conn.Close()
 				return
 			case <-ticker.C:
@@ -178,7 +181,9 @@ func (s *Sink) Start(ctx context.Context) error {
 		}
 	}()
 
+	s.wg.Add(1)
 	go func() {
+		defer s.wg.Done()
 		buf := make([]byte, 16*1024)
 		for {
 			n, _, readErr := conn.ReadFromUDP(buf)
@@ -221,6 +226,22 @@ func (s *Sink) Start(ctx context.Context) error {
 	}()
 
 	return nil
+}
+
+// Close closes the UDP socket first, waits for reader/flusher goroutines to drain, then flushes and closes the log file.
+func (s *Sink) Close() {
+	s.closeOnce.Do(func() {
+		s.mu.Lock()
+		conn := s.conn
+		s.mu.Unlock()
+		if conn != nil {
+			_ = conn.Close()
+		}
+		s.wg.Wait()
+		s.mu.Lock()
+		s.closeFileLocked()
+		s.mu.Unlock()
+	})
 }
 
 // ParseSyslogMessage converts HAProxy's RFC3164/tab-delimited log datagram into Dokploy's TraefikLogEntry.
@@ -307,8 +328,13 @@ func (s *Sink) ParseSyslogMessage(raw string, now time.Time) (TraefikLogEntry, b
 	isoNano := now.Format(time.RFC3339Nano)
 	isoSec := now.Format(time.RFC3339)
 
+	clientAddr := clientHost + ":" + clientPort
+	if clientHost != "" && clientPort != "" {
+		clientAddr = net.JoinHostPort(clientHost, clientPort)
+	}
+
 	return TraefikLogEntry{
-		ClientAddr:            clientHost + ":" + clientPort,
+		ClientAddr:            clientAddr,
 		ClientHost:            clientHost,
 		ClientPort:            clientPort,
 		ClientUsername:        "-",

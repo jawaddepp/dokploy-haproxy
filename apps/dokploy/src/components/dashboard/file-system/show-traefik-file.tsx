@@ -171,14 +171,14 @@ routers:
 								htmlFor="skip-yaml-validation"
 								className="text-sm font-normal cursor-pointer"
 							>
-								Skip YAML validation (for Go templating)
+								Skip YAML validation (legacy Traefik Go templating only)
 							</Label>
 						</div>
 						<p className="text-sm text-muted-foreground -mt-2">
-							HAProxy supports Go templating in dynamic configs (e.g.{" "}
-							<code className="text-xs">{"{{range}}"}</code>). Configs using
-							templates will fail standard YAML validation. Check this to save
-							without validation.
+							HAProxy dynamic configs require standard YAML (Go templates like{" "}
+							<code className="text-xs">{"{{range}}"}</code> are only supported
+							when running legacy Traefik). Check this only if you need to save
+							without client-side YAML checks.
 						</p>
 						<div className="flex justify-end">
 							<Button

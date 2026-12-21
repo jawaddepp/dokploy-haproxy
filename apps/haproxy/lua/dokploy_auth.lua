@@ -69,6 +69,21 @@ local function all_header_vals(v)
     return out
 end
 
+local MAX_REPLY_BODY = 8192
+
+local FRAMING_HEADERS = {
+    ["connection"] = true,
+    ["keep-alive"] = true,
+    ["proxy-authenticate"] = true,
+    ["proxy-authorization"] = true,
+    ["te"] = true,
+    ["trailer"] = true,
+    ["transfer-encoding"] = true,
+    ["upgrade"] = true,
+    ["content-length"] = true,
+    ["host"] = true,
+}
+
 local function send_response(txn, status, headers, body)
     local reply = txn:reply()
     reply:set_status(status)
@@ -80,6 +95,9 @@ local function send_response(txn, status, headers, body)
         end
     end
     if body and #body > 0 then
+        if #body > MAX_REPLY_BODY then
+            body = string.sub(body, 1, MAX_REPLY_BODY)
+        end
         reply:set_body(body)
     end
     txn:done(reply)
@@ -102,9 +120,17 @@ core.register_action("dokploy_basic_auth", { "http-req" }, function(txn, mw_name
         timeout = 5000,
     })
 
-    if not res or res.status ~= 200 then
+    if not res or res.status == 503 or res.status == 403 then
+        send_response(txn, 503, {
+            ["Content-Type"] = "text/plain",
+            ["Retry-After"] = "2",
+        }, "503 Auth service busy\n")
+        return
+    end
+
+    if res.status ~= 200 then
         local realm = "Dokploy"
-        if res and res.headers and res.headers["x-auth-realm"] then
+        if res.headers and res.headers["x-auth-realm"] then
             realm = first_header_val(res.headers["x-auth-realm"]) or realm
         end
         send_response(txn, 401, {
@@ -183,7 +209,8 @@ core.register_action("dokploy_forward_auth", { "http-req" }, function(txn, mw_na
             if del_hdr then
                 local csv = first_header_val(del_hdr) or ""
                 for name in string.gmatch(csv, "([^,]+)") do
-                    if name ~= "" then
+                    local lname = string.lower(name)
+                    if name ~= "" and not FRAMING_HEADERS[lname] and string.sub(lname, 1, 10) ~= "x-dokploy-" then
                         txn.http:req_del_header(name)
                     end
                 end
@@ -192,7 +219,8 @@ core.register_action("dokploy_forward_auth", { "http-req" }, function(txn, mw_na
             for k, v in pairs(res.headers) do
                 if string.sub(k, 1, 12) == "x-copy-back-" then
                     local orig_name = string.sub(k, 13)
-                    if orig_name ~= "" then
+                    local lorig = string.lower(orig_name)
+                    if orig_name ~= "" and not FRAMING_HEADERS[lorig] and string.sub(lorig, 1, 10) ~= "x-dokploy-" then
                         local vals = all_header_vals(v)
                         if #vals > 0 then
                             txn.http:req_del_header(orig_name)

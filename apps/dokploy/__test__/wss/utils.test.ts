@@ -1,6 +1,7 @@
 import type { IncomingMessage } from "node:http";
 import { describe, expect, it } from "vitest";
 import {
+	isAllowedWssOrigin,
 	isValidContainerId,
 	isValidSearch,
 	isValidSince,
@@ -147,5 +148,74 @@ describe("parseWssRequestUrl", () => {
 		expect(parseWssRequestUrl(req("/\\evil.com/terminal"))).toBeNull();
 		expect(parseWssRequestUrl(req("http://evil.com/terminal"))).toBeNull();
 		expect(parseWssRequestUrl(req("terminal"))).toBeNull();
+	});
+});
+
+describe("isAllowedWssOrigin (CSWSH guard)", () => {
+	const req = (headers: Record<string, string>) =>
+		({ headers }) as unknown as IncomingMessage;
+
+	it("allows matching same-origin HTTP and HTTPS upgrades", () => {
+		expect(
+			isAllowedWssOrigin(
+				req({
+					host: "panel.example.com",
+					origin: "https://panel.example.com",
+					"x-forwarded-proto": "https",
+					cookie: "session=abc",
+				}),
+			),
+		).toBe(true);
+		expect(
+			isAllowedWssOrigin(
+				req({
+					host: "187.126.31.113:80",
+					origin: "http://187.126.31.113",
+					cookie: "session=abc",
+				}),
+			),
+		).toBe(true);
+	});
+
+	it("rejects cross-origin upgrades and cookie-bearing upgrades without Origin", () => {
+		expect(
+			isAllowedWssOrigin(
+				req({
+					host: "panel.example.com",
+					origin: "https://evil.example.com",
+					"x-forwarded-proto": "https",
+					cookie: "session=abc",
+				}),
+			),
+		).toBe(false);
+		expect(
+			isAllowedWssOrigin(
+				req({
+					host: "panel.example.com",
+					origin: "http://panel.example.com",
+					"x-forwarded-proto": "https",
+					cookie: "session=abc",
+				}),
+			),
+		).toBe(false);
+		expect(
+			isAllowedWssOrigin(
+				req({
+					host: "panel.example.com",
+					cookie: "session=abc",
+				}),
+			),
+		).toBe(false);
+	});
+
+	it("allows non-browser upgrades without Origin or Cookie", () => {
+		expect(
+			isAllowedWssOrigin(
+				req({
+					host: "127.0.0.1:3000",
+					"x-api-key": "test-key",
+				}),
+			),
+		).toBe(true);
 	});
 });
