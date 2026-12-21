@@ -21,6 +21,7 @@ import (
 	"math/big"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"sort"
@@ -530,9 +531,41 @@ func (m *Manager) RunLoop(ctx context.Context) {
 		case <-renewTicker.C:
 			m.reconcileACME(ctx)
 		case <-retryTicker.C:
-			m.reconcileACME(ctx)
+			if m.hasPendingOrDueRetry() {
+				m.reconcileACME(ctx)
+			}
 		}
 	}
+}
+
+func (m *Manager) hasPendingOrDueRetry() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if len(m.desired) == 0 {
+		return false
+	}
+	now := time.Now()
+	for key, b := range m.backoff {
+		if _, wanted := m.desired[key]; wanted && !now.Before(b.nextRetry) {
+			return true
+		}
+	}
+	known := make(map[string]bool, len(m.summary.Domains))
+	for _, d := range m.summary.Domains {
+		known[strings.ToLower(strings.TrimSpace(d))] = true
+	}
+	for key, dc := range m.desired {
+		if !isPublicDomain(dc.main) {
+			continue
+		}
+		if b, inBackoff := m.backoff[key]; inBackoff && now.Before(b.nextRetry) {
+			continue
+		}
+		if !known[strings.ToLower(dc.main)] {
+			return true
+		}
+	}
+	return false
 }
 
 func (m *Manager) writeCertIfChangedLocked(outPath string, combined []byte) (bool, error) {
@@ -1081,7 +1114,17 @@ func (m *Manager) recordFailure(key, domain, errMsg string) {
 	defer m.mu.Unlock()
 	b := m.backoff[key]
 	b.attempts++
-	delay := time.Minute * time.Duration(1<<min(b.attempts-1, 6)) // 1m -> 2m -> 4m ... max 64m
+	// Progressive backoff: 2m -> 6m -> 18m -> 54m -> 3h -> 6h to stay well inside
+	// Let's Encrypt's 5 failed-validations/hostname/hour rate limit.
+	delays := []time.Duration{
+		2 * time.Minute,
+		6 * time.Minute,
+		18 * time.Minute,
+		54 * time.Minute,
+		3 * time.Hour,
+		6 * time.Hour,
+	}
+	delay := delays[min(b.attempts-1, len(delays)-1)]
 	b.nextRetry = time.Now().Add(delay)
 	m.backoff[key] = b
 	m.summary.LastError = fmt.Sprintf("%s: %s", domain, errMsg)
@@ -1095,7 +1138,7 @@ func (m *Manager) recordSuccess(key string) {
 }
 
 const (
-	maxUntrustedDesiredCerts = 64
+	maxUntrustedDesiredCerts = 256
 	maxUntrustedSANsPerCert  = 16
 )
 
@@ -1167,6 +1210,7 @@ func collectDesiredCerts(static *config.StaticConfig, dynamic *config.DynamicCon
 			}
 		} else if !trusted {
 			if untrustedCertCount >= maxUntrustedDesiredCerts {
+				log.Printf("[acme] WARNING: untrusted ACME certificate cap (%d) reached; ignoring %s (%s)", maxUntrustedDesiredCerts, main, ownerTag)
 				return
 			}
 		}
@@ -1477,58 +1521,105 @@ func isPublicDomain(host string) bool {
 	return true
 }
 
-func needsIssuanceOrRenewal(rs *traefikResolverStore, mainDomain string, sans []string) bool {
-	if rs == nil {
+func dnsNameCovers(certName, target string) bool {
+	certName = strings.ToLower(strings.TrimSpace(certName))
+	target = strings.ToLower(strings.TrimSpace(target))
+	if certName == "" || target == "" {
+		return false
+	}
+	if certName == target {
 		return true
 	}
-	for _, sc := range rs.Certificates {
-		if sc == nil {
-			continue
+	if strings.HasPrefix(certName, "*.") {
+		base := certName[1:] // ".example.com"
+		if strings.HasSuffix(target, base) {
+			prefix := strings.TrimSuffix(target, base)
+			return prefix != "" && !strings.Contains(prefix, ".")
 		}
-		if !strings.EqualFold(sc.Domain.Main, mainDomain) {
-			continue
-		}
-		certPEM, err := base64.StdEncoding.DecodeString(sc.Certificate)
-		if err != nil {
-			return true
-		}
-		keyPEM, err := base64.StdEncoding.DecodeString(sc.Key)
-		if err != nil {
-			return true
-		}
-		if _, err := tls.X509KeyPair(certPEM, keyPEM); err != nil {
-			return true
-		}
-		block, _ := pem.Decode(certPEM)
-		if block == nil {
-			return true
-		}
-		x509Cert, err := x509.ParseCertificate(block.Bytes)
-		if err != nil {
-			return true
-		}
-		// Renew if less than 30 days remaining
-		if time.Until(x509Cert.NotAfter) < 30*24*time.Hour {
-			return true
-		}
-		// Ensure all requested SANs are covered by the existing certificate
-		for _, san := range sans {
-			san = strings.ToLower(strings.TrimSpace(san))
-			if san == "" {
-				continue
-			}
-			covered := false
-			for _, existing := range x509Cert.DNSNames {
-				if strings.EqualFold(existing, san) {
-					covered = true
-					break
-				}
-			}
-			if !covered {
+	}
+	return false
+}
+
+func certCoversAll(x509Cert *x509.Certificate, mainDomain string, sans []string) bool {
+	isCovered := func(host string) bool {
+		for _, existing := range x509Cert.DNSNames {
+			if dnsNameCovers(existing, host) {
 				return true
 			}
 		}
 		return false
+	}
+	if !isCovered(mainDomain) {
+		return false
+	}
+	for _, san := range sans {
+		san = strings.ToLower(strings.TrimSpace(san))
+		if san == "" {
+			continue
+		}
+		if !isCovered(san) {
+			return false
+		}
+	}
+	return true
+}
+
+func needsIssuanceOrRenewal(rs *traefikResolverStore, mainDomain string, sans []string) bool {
+	if rs == nil {
+		return true
+	}
+	parseValidCert := func(sc *traefikStoredCert) (*x509.Certificate, bool) {
+		if sc == nil {
+			return nil, false
+		}
+		certPEM, err := base64.StdEncoding.DecodeString(sc.Certificate)
+		if err != nil {
+			return nil, false
+		}
+		keyPEM, err := base64.StdEncoding.DecodeString(sc.Key)
+		if err != nil {
+			return nil, false
+		}
+		if _, err := tls.X509KeyPair(certPEM, keyPEM); err != nil {
+			return nil, false
+		}
+		block, _ := pem.Decode(certPEM)
+		if block == nil {
+			return nil, false
+		}
+		x509Cert, err := x509.ParseCertificate(block.Bytes)
+		if err != nil {
+			return nil, false
+		}
+		// Renew if less than 30 days remaining (or 1/3 lifetime for short-lived certs)
+		renewWindow := 30 * 24 * time.Hour
+		if lifetime := x509Cert.NotAfter.Sub(x509Cert.NotBefore); lifetime > 0 && lifetime/3 < renewWindow {
+			renewWindow = lifetime / 3
+		}
+		if time.Until(x509Cert.NotAfter) < renewWindow {
+			return nil, false
+		}
+		return x509Cert, true
+	}
+	// First check exact Main match, then fall back to checking wildcard/SAN coverage from an existing valid cert.
+	for _, sc := range rs.Certificates {
+		if sc == nil || !strings.EqualFold(sc.Domain.Main, mainDomain) {
+			continue
+		}
+		x509Cert, ok := parseValidCert(sc)
+		if !ok {
+			return true
+		}
+		return !certCoversAll(x509Cert, mainDomain, sans)
+	}
+	for _, sc := range rs.Certificates {
+		x509Cert, ok := parseValidCert(sc)
+		if !ok {
+			continue
+		}
+		if certCoversAll(x509Cert, mainDomain, sans) {
+			return false
+		}
 	}
 	return true
 }
@@ -1553,16 +1644,56 @@ func (u *legoUser) GetEmail() string                        { return u.Email }
 func (u *legoUser) GetRegistration() *registration.Resource { return u.Registration }
 func (u *legoUser) GetPrivateKey() crypto.PrivateKey        { return u.key }
 
+func sanitizeACMEEmail(raw string) string {
+	email := strings.TrimSpace(raw)
+	if email == "" {
+		return ""
+	}
+	low := strings.ToLower(email)
+	at := strings.LastIndexByte(low, '@')
+	if at <= 0 || at == len(low)-1 {
+		return ""
+	}
+	host := strings.TrimSuffix(low[at+1:], ".")
+	if host == "localhost" || host == "localhost.com" || host == "localhost.localdomain" ||
+		strings.HasSuffix(host, ".localdomain") || strings.HasSuffix(host, ".localhost") ||
+		strings.HasSuffix(host, ".invalid") || strings.HasSuffix(host, ".local") {
+		return ""
+	}
+	return email
+}
+
+func acmeCAHost(caServer string) string {
+	s := strings.TrimSpace(caServer)
+	if s == "" {
+		return "acme-v02.api.letsencrypt.org"
+	}
+	if u, err := url.Parse(s); err == nil && u.Hostname() != "" {
+		return strings.ToLower(u.Hostname())
+	}
+	return ""
+}
+
 func loadOrCreateAccount(rs *traefikResolverStore, cfg *config.ACMEConfig) (*legoUser, error) {
-	email := strings.TrimSpace(cfg.Email)
+	email := sanitizeACMEEmail(cfg.Email)
 
 	if rs.Account != nil && rs.Account.PrivateKey != "" {
 		keyBytes, err := base64.StdEncoding.DecodeString(rs.Account.PrivateKey)
 		if err == nil {
 			if priv, err := parsePrivateKeyDER(keyBytes); err == nil {
+				reg := rs.Account.Registration
+				// Invalidate stored registration if user switched ACME CA (e.g. staging <-> production).
+				if reg != nil && reg.URI != "" {
+					if regU, err := url.Parse(reg.URI); err == nil {
+						wantHost := acmeCAHost(cfg.CAServer)
+						if wantHost != "" && !strings.EqualFold(regU.Hostname(), wantHost) {
+							reg = nil
+						}
+					}
+				}
 				return &legoUser{
 					Email:        email,
-					Registration: rs.Account.Registration,
+					Registration: reg,
 					key:          priv,
 				}, nil
 			}

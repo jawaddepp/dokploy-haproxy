@@ -199,7 +199,8 @@ export const readMonitoringConfig = async (dateRange?: {
 				reachedStart = true;
 			} else if (
 				time >= startSecond &&
-				log.ServiceName !== "dokploy-service-app@file"
+				log.ServiceName !== "dokploy-service-app@file" &&
+				log.ServiceName !== "dokploy-entry-service@file"
 			) {
 				lines.push(trimmed);
 			}
@@ -331,6 +332,7 @@ export const writeTraefikConfigInPath = async (
 		if (byteLen > MAX_TRAEFIK_FILE_BYTES) {
 			throw new Error("Config file exceeds 4 MiB limit");
 		}
+		const isSingleFileMount = path.basename(configPath) === "traefik.yml";
 		if (serverId) {
 			const { MAIN_TRAEFIK_PATH } = paths(true);
 			const dir = path.dirname(configPath);
@@ -340,6 +342,11 @@ export const writeTraefikConfigInPath = async (
 			const qDir = quote([dir]);
 			const qFile = quote([configPath]);
 			const qTmp = quote([tmpPath]);
+			// traefik.yml is single-file bind-mounted into dokploy-haproxy; preserve its inode by writing
+			// in-place after validating the temp payload so the running container immediately observes edits.
+			const commitCmd = isSingleFileMount
+				? `cat ${qTmp} > ${qFile} && rm -f ${qTmp}`
+				: `mv ${qTmp} ${qFile}`;
 			const cmd = `
 mkdir -p ${qDir} || exit 1
 BASE_REAL=$(cd ${qBase} 2>/dev/null && pwd -P) || { echo "Proxy config directory not found" >&2; exit 2; }
@@ -352,7 +359,7 @@ if [ -L ${qFile} ] || { [ -e ${qFile} ] && [ ! -f ${qFile} ]; }; then
 	echo "Refusing to overwrite symlink or non-regular file" >&2
 	exit 2
 fi
-(printf '%s' ${quote([b64])} | base64 -d > ${qTmp} && [ "$(wc -c < ${qTmp} | tr -d ' ')" = "${byteLen}" ] && mv ${qTmp} ${qFile}) || (rm -f ${qTmp}; exit 1)`;
+(printf '%s' ${quote([b64])} | base64 -d > ${qTmp} && [ "$(wc -c < ${qTmp} | tr -d ' ')" = "${byteLen}" ] && ${commitCmd}) || (rm -f ${qTmp}; exit 1)`;
 			await execAsyncRemote(serverId, cmd, undefined, undefined, {
 				timeoutMs: 15_000,
 			});
@@ -363,15 +370,20 @@ fi
 					throw new Error("Refusing to overwrite symlink or non-regular file");
 				}
 			}
-			const tmpPath = `${configPath}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}.tmp`;
-			try {
-				fs.writeFileSync(tmpPath, traefikConfig, "utf8");
-				fs.renameSync(tmpPath, configPath);
-			} catch (err) {
+			if (isSingleFileMount && fs.existsSync(configPath)) {
+				// Preserve inode for the single-file bind mount (/etc/dokploy/traefik/traefik.yml).
+				fs.writeFileSync(configPath, traefikConfig, "utf8");
+			} else {
+				const tmpPath = `${configPath}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}.tmp`;
 				try {
-					fs.unlinkSync(tmpPath);
-				} catch {}
-				throw err;
+					fs.writeFileSync(tmpPath, traefikConfig, "utf8");
+					fs.renameSync(tmpPath, configPath);
+				} catch (err) {
+					try {
+						fs.unlinkSync(tmpPath);
+					} catch {}
+					throw err;
+				}
 			}
 		}
 	} catch (e) {

@@ -993,6 +993,11 @@ func TestCloudflareModeAndOriginLock(t *testing.T) {
 		"tcp-request connection silent-drop unless cf_origin_allowed",
 		`acl cf_breakglass_ip req.hdr(host),host_only,lower,regsub(\\.+$,) -m str -- 187.126.31.113`,
 		"http-request silent-drop if !is_cloudflare !cf_origin_exempt !cf_breakglass_ip",
+		"http-request return status 429 content-type text/plain string \"429 Too Many Requests\\n\" if is_cloudflare { var(txn.edge_limited) -m int eq 1 }",
+		"http-request silent-drop if !is_cloudflare { var(txn.edge_limited) -m int eq 1 }",
+		"http-request return status 404 hdr Cache-Control no-store if { var(sess.is_cf) -m int eq 1 }",
+		"http-request return status 404 hdr Cache-Control no-store if { var(sess.is_cf) -m int eq 1 } !{ var(txn.stealth_ok) -m int eq 1 }",
+		"http-response silent-drop unless { status 200 } || { var(sess.is_cf) -m int eq 1 }",
 		"server s0 127.0.0.1:4210",
 	} {
 		if !strings.Contains(resCF.Config, want) {

@@ -163,6 +163,7 @@ func Compile(static *config.StaticConfig, dynamic *config.DynamicConfig, tuning 
 		sb.WriteString("    chroot auto\n")
 	}
 	sb.WriteString("    hard-stop-after 5m\n")
+	sb.WriteString("    mworker-max-reloads 10\n")
 	sb.WriteString("    maxcompcpuusage 85\n")
 	if opts.ServerStateFile != "" {
 		fmt.Fprintf(&sb, "    server-state-file %s\n", opts.ServerStateFile)
@@ -274,7 +275,10 @@ func Compile(static *config.StaticConfig, dynamic *config.DynamicConfig, tuning 
 	if opts.ServerStateFile != "" {
 		sb.WriteString("    load-server-state-from-file global\n")
 	}
-	sb.WriteString("    default-server pool-max-conn 128 pool-low-conn 8 pool-purge-delay 10s http-hardening dokploy\n")
+	// Purge idle backend sockets at 2s (pool-low-conn 0) so HAProxy closes pooled connections
+	// strictly before Node.js / Next.js's 5s keepAliveTimeout, eliminating intermittent 502 races
+	// without retrying non-idempotent POST requests.
+	sb.WriteString("    default-server pool-max-conn 128 pool-low-conn 0 pool-purge-delay 2s http-hardening dokploy\n")
 	fmt.Fprintf(&sb, "    timeout connect %s\n", SanitizeDuration(tuning.TimeoutConnect, "5s"))
 	fmt.Fprintf(&sb, "    timeout client %s\n", timeoutClient)
 	fmt.Fprintf(&sb, "    timeout server %s\n", timeoutServer)
@@ -780,6 +784,9 @@ func Compile(static *config.StaticConfig, dynamic *config.DynamicConfig, tuning 
 			if !isHTTPS && sr.router.TLS != nil {
 				continue
 			}
+			if sr.router.TLS != nil && strings.TrimSpace(sr.router.TLS.Options) != "" {
+				res.Warnings = append(res.Warnings, fmt.Sprintf("router %s sets tls.options=%q which is not enforced by HAProxy (mTLS/custom TLS profiles are not applied)", sr.name, sr.router.TLS.Options))
+			}
 
 			node, err := rule.Parse(sr.router.Rule)
 			if err != nil {
@@ -914,7 +921,12 @@ func Compile(static *config.StaticConfig, dynamic *config.DynamicConfig, tuning 
 
 	sb.WriteString("backend be_acme_http01\n")
 	if opts.StealthDropUnmatched {
-		sb.WriteString("    http-response silent-drop unless { status 200 }\n")
+		if cfEnabled {
+			// Avoid silent-dropping Cloudflare edge sockets on unknown ACME probes so shared H2 origin pools stay intact.
+			sb.WriteString("    http-response silent-drop unless { status 200 } || { var(sess.is_cf) -m int eq 1 }\n")
+		} else {
+			sb.WriteString("    http-response silent-drop unless { status 200 }\n")
+		}
 		sb.WriteString("    errorfile 502 /dev/null\n")
 		sb.WriteString("    errorfile 503 /dev/null\n")
 		sb.WriteString("    errorfile 504 /dev/null\n")
@@ -923,6 +935,12 @@ func Compile(static *config.StaticConfig, dynamic *config.DynamicConfig, tuning 
 
 	sb.WriteString("backend be_default_404\n")
 	if opts.StealthDropUnmatched {
+		if cfEnabled {
+			// Return a fast empty 404 to Cloudflare edge peers instead of silent-drop so Cloudflare's
+			// shared HTTP/2 origin connection is never torn down (preventing 520 errors and 45-100s stalls),
+			// while direct non-Cloudflare scanners still receive 0-byte silent-drop.
+			sb.WriteString("    http-request return status 404 hdr Cache-Control no-store if { var(sess.is_cf) -m int eq 1 }\n")
+		}
 		sb.WriteString("    http-request silent-drop\n\n")
 	} else {
 		// "return" does not increment the native http_err_rate counter.
@@ -940,12 +958,12 @@ func Compile(static *config.StaticConfig, dynamic *config.DynamicConfig, tuning 
 		sb.WriteString("    resolve_retries 3\n")
 		sb.WriteString("    timeout resolve 1s\n")
 		sb.WriteString("    timeout retry 1s\n")
-		sb.WriteString("    hold other 10s\n")
+		sb.WriteString("    hold other 5s\n")
 		sb.WriteString("    hold refused 5s\n")
 		sb.WriteString("    hold nx 3s\n")
 		sb.WriteString("    hold timeout 5s\n")
-		sb.WriteString("    hold valid 20s\n")
-		sb.WriteString("    hold obsolete 30s\n\n")
+		sb.WriteString("    hold valid 5s\n")
+		sb.WriteString("    hold obsolete 5s\n\n")
 	}
 
 	// Append compiled application backends
@@ -1084,14 +1102,20 @@ func compileHTTPBackend(
 			fmt.Fprintf(sb, "    acl __stealth_magic_path path -m str -- /%s /%s/\n", entryTok, entryTok)
 			sb.WriteString("    acl __stealth_magic_method method GET HEAD\n")
 			fmt.Fprintf(sb, "    acl __stealth_valid_cookie req.cook(__dokploy_gate) -m str -- %s\n", cookieTok)
+			allowExpr := "__stealth_magic_path __stealth_magic_method || __stealth_valid_cookie"
 			if opts.StealthAllowWebhooks {
 				sb.WriteString("    acl __stealth_wh_method method POST\n")
 				sb.WriteString("    acl __stealth_wh_path path -m str -- /api/deploy/github /api/providers/github/webhook /api/stripe/webhook\n")
 				sb.WriteString("    acl __stealth_wh_deploy path_reg ^/api/deploy/(compose/)?([A-Za-z0-9_~-][A-Za-z0-9._~-]*|\\.[A-Za-z0-9_~-][A-Za-z0-9._~-]*|\\.\\.[A-Za-z0-9._~-]+)$\n")
-				sb.WriteString("    http-request silent-drop unless __stealth_magic_path __stealth_magic_method || __stealth_valid_cookie || __stealth_wh_method __stealth_wh_path || __stealth_wh_method __stealth_wh_deploy\n")
-			} else {
-				sb.WriteString("    http-request silent-drop unless __stealth_magic_path __stealth_magic_method || __stealth_valid_cookie\n")
+				allowExpr += " || __stealth_wh_method __stealth_wh_path || __stealth_wh_method __stealth_wh_deploy"
 			}
+			if tuning.CloudflareModeEnabled() {
+				// Return a fast empty 404 to Cloudflare edge peers instead of silent-drop so unauthorized
+				// requests never tear down Cloudflare's shared HTTP/2 origin connection (avoiding 520s & stalls).
+				fmt.Fprintf(sb, "    http-request set-var(txn.stealth_ok) int(1) if %s\n", allowExpr)
+				sb.WriteString("    http-request return status 404 hdr Cache-Control no-store if { var(sess.is_cf) -m int eq 1 } !{ var(txn.stealth_ok) -m int eq 1 }\n")
+			}
+			fmt.Fprintf(sb, "    http-request silent-drop unless %s\n", allowExpr)
 		} else {
 			res.Warnings = append(res.Warnings, "stealth entry gate skipped on backend due to invalid entry path or cookie token")
 		}

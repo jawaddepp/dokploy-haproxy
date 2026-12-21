@@ -85,6 +85,12 @@ type Sink struct {
 	counter         atomic.Uint64
 	droppedCount    atomic.Int64
 	writeErrors     atomic.Int64
+	redactedPath    atomic.Value // string: optional secret StealthEntryPath to scrub from RequestPath
+}
+
+func (s *Sink) SetRedactedPath(entryPath string) {
+	cleaned := strings.Trim(strings.TrimSpace(entryPath), "/")
+	s.redactedPath.Store(cleaned)
 }
 
 func (s *Sink) Stats() (dropped, writeErrors int64) {
@@ -377,6 +383,13 @@ func (s *Sink) ParseSyslogMessage(raw string, now time.Time) (TraefikLogEntry, b
 	clientAddr := clientHost + ":" + clientPort
 	if clientHost != "" && clientPort != "" {
 		clientAddr = net.JoinHostPort(clientHost, clientPort)
+	}
+
+	if secret, _ := s.redactedPath.Load().(string); secret != "" {
+		magic := "/" + secret
+		if reqPath == magic || strings.HasPrefix(reqPath, magic+"/") || strings.HasPrefix(reqPath, magic+"?") {
+			reqPath = "/[REDACTED_ENTRY_GATE]"
+		}
 	}
 
 	return TraefikLogEntry{

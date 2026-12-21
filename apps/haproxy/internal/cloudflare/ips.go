@@ -181,10 +181,38 @@ func (m *Manager) SetEnabled(enabled bool) {
 	}
 }
 
-// RunLoop refreshes Cloudflare's official IP lists every 24h while Cloudflare Mode is enabled.
+// RunLoop refreshes Cloudflare's official IP lists every 24h while Cloudflare Mode is enabled,
+// retrying with exponential backoff (1m -> 5m -> 15m -> 1h) if a startup or periodic fetch fails.
 func (m *Manager) RunLoop(ctx context.Context) {
 	ticker := time.NewTicker(refreshInterval)
 	defer ticker.Stop()
+
+	retryTimer := time.NewTimer(time.Hour)
+	if !retryTimer.Stop() {
+		select {
+		case <-retryTimer.C:
+		default:
+		}
+	}
+	defer retryTimer.Stop()
+	retryDelays := []time.Duration{time.Minute, 5 * time.Minute, 15 * time.Minute, time.Hour}
+	retryAttempt := 0
+
+	runRefresh := func() {
+		if _, err := m.Refresh(ctx); err != nil {
+			delay := retryDelays[min(retryAttempt, len(retryDelays)-1)]
+			retryAttempt++
+			retryTimer.Reset(delay)
+			return
+		}
+		retryAttempt = 0
+		if !retryTimer.Stop() {
+			select {
+			case <-retryTimer.C:
+			default:
+			}
+		}
+	}
 
 	for {
 		select {
@@ -195,14 +223,21 @@ func (m *Manager) RunLoop(ctx context.Context) {
 			stale := m.enabled && (m.lastUpdated.IsZero() || time.Since(m.lastUpdated) > time.Hour)
 			m.mu.RUnlock()
 			if stale {
-				_, _ = m.Refresh(ctx)
+				runRefresh()
+			}
+		case <-retryTimer.C:
+			m.mu.RLock()
+			active := m.enabled
+			m.mu.RUnlock()
+			if active {
+				runRefresh()
 			}
 		case <-ticker.C:
 			m.mu.RLock()
 			active := m.enabled
 			m.mu.RUnlock()
 			if active {
-				_, _ = m.Refresh(ctx)
+				runRefresh()
 			}
 		}
 	}
@@ -253,8 +288,10 @@ func (m *Manager) Refresh(ctx context.Context) (bool, error) {
 func (m *Manager) recordError(msg string) {
 	m.mu.Lock()
 	m.lastError = msg
+	v4Count := len(m.ipv4)
+	v6Count := len(m.ipv6)
 	m.mu.Unlock()
-	log.Printf("[cloudflare] %s (keeping existing %d IPv4 + %d IPv6 ranges)", msg, len(m.ipv4), len(m.ipv6))
+	log.Printf("[cloudflare] %s (keeping existing %d IPv4 + %d IPv6 ranges)", msg, v4Count, v6Count)
 }
 
 func (m *Manager) fetchCIDRList(ctx context.Context, rawURL string, expectIPv6 bool) ([]string, error) {

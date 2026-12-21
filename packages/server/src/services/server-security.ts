@@ -353,18 +353,23 @@ $SUDO fail2ban-client set ${FAIL2BAN_MANUAL_JAIL} banip ${quote([ip])} >/dev/nul
 
 export type PortRisk = "critical" | "high" | "medium" | "info";
 
+const PROXY_LABEL =
+	process.env.DOKPLOY_PROXY_ENGINE?.trim().toLowerCase() === "traefik"
+		? "Traefik"
+		: "HAProxy";
+
 const KNOWN_PORTS: Record<string, { label: string; risk: PortRisk }> = {
 	"tcp/22": { label: "SSH", risk: "info" },
-	"tcp/80": { label: "HTTP (Traefik)", risk: "info" },
-	"tcp/443": { label: "HTTPS (Traefik)", risk: "info" },
-	"udp/443": { label: "HTTP/3 (Traefik)", risk: "info" },
+	"tcp/80": { label: `HTTP (${PROXY_LABEL})`, risk: "info" },
+	"tcp/443": { label: `HTTPS (${PROXY_LABEL})`, risk: "info" },
+	"udp/443": { label: `HTTP/3 (${PROXY_LABEL})`, risk: "info" },
 	"tcp/2375": { label: "Docker API (unencrypted)", risk: "critical" },
 	"tcp/2376": { label: "Docker API (TLS)", risk: "high" },
 	"tcp/2377": { label: "Docker Swarm management", risk: "high" },
 	"tcp/7946": { label: "Docker Swarm node communication", risk: "high" },
 	"udp/7946": { label: "Docker Swarm node communication", risk: "high" },
 	"udp/4789": { label: "Docker Swarm overlay network (VXLAN)", risk: "high" },
-	"tcp/8080": { label: "Traefik dashboard", risk: "high" },
+	"tcp/8080": { label: `${PROXY_LABEL} dashboard`, risk: "high" },
 	"tcp/5432": { label: "PostgreSQL", risk: "high" },
 	"tcp/3306": { label: "MySQL / MariaDB", risk: "high" },
 	"tcp/27017": { label: "MongoDB", risk: "high" },

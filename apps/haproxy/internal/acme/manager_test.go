@@ -276,3 +276,23 @@ func TestAppendCrtListEntryPropagatesReadError(t *testing.T) {
 		t.Fatalf("expected appendCrtListEntry to propagate non-ENOENT read error")
 	}
 }
+
+func TestSanitizeACMEEmailAndWildcardCoverage(t *testing.T) {
+	for _, placeholder := range []string{"", "admin@localhost.localdomain", "test@localhost.com", "foo@bar.local", "x@host.invalid"} {
+		if got := sanitizeACMEEmail(placeholder); got != "" {
+			t.Errorf("expected placeholder email %q to sanitize to empty, got %q", placeholder, got)
+		}
+	}
+	if got := sanitizeACMEEmail("ops@acecodex.com"); got != "ops@acecodex.com" {
+		t.Errorf("expected real email preserved, got %q", got)
+	}
+	if !dnsNameCovers("*.acecodex.com", "preview.acecodex.com") {
+		t.Errorf("expected wildcard cert to cover single-label subdomain")
+	}
+	if dnsNameCovers("*.acecodex.com", "a.b.acecodex.com") {
+		t.Errorf("expected wildcard cert NOT to cover multi-label subdomain")
+	}
+	if dnsNameCovers("*.acecodex.com", "acecodex.com") {
+		t.Errorf("expected wildcard cert NOT to cover apex domain")
+	}
+}

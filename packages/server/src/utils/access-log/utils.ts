@@ -24,7 +24,10 @@ export function processLogs(
 		.map((entry) => {
 			try {
 				const log: LogEntry = JSON.parse(entry);
-				if (log.ServiceName === "dokploy-service-app@file") {
+				if (
+					log.ServiceName === "dokploy-service-app@file" ||
+					log.ServiceName === "dokploy-entry-service@file"
+				) {
 					return null;
 				}
 				const date = new Date(log.StartUTC);
@@ -101,7 +104,9 @@ export function parseRawConfig(
 
 		// Filter out Dokploy dashboard requests
 		parsedLogs = parsedLogs.filter(
-			(log) => log.ServiceName !== "dokploy-service-app@file",
+			(log) =>
+				log.ServiceName !== "dokploy-service-app@file" &&
+				log.ServiceName !== "dokploy-entry-service@file",
 		);
 
 		// Apply date range filter if provided

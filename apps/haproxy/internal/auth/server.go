@@ -1163,15 +1163,37 @@ func (s *Server) handleForwardAuth(w http.ResponseWriter, r *http.Request) {
 
 			if rewriteCode >= 300 && rewriteCode <= 308 {
 				var loc string
-				if strings.HasPrefix(targetQuery, "/") && !strings.HasPrefix(targetQuery, "//") && origHost != "" {
-					// Relative redirect path targets the public host rather than an internal Docker service hostname.
-					loc = fmt.Sprintf("%s://%s%s", origProto, origHost, targetQuery)
-				} else if strings.HasPrefix(targetQuery, "http://") || strings.HasPrefix(targetQuery, "https://") {
+				if strings.HasPrefix(targetQuery, "http://") || strings.HasPrefix(targetQuery, "https://") {
 					loc = targetQuery
-				} else {
+				} else if strings.HasPrefix(targetQuery, "/") && !strings.HasPrefix(targetQuery, "//") {
+					// When forwardAuth points to an external public auth host (e.g. Dokploy SSO
+					// https://auth.acme.com/oauth2/auth), redirect relative /oauth2/sign_in queries
+					// to that auth host rather than the app host (which has no /oauth2/ router).
+					// Fall back to origHost when forwardAuth points to an internal Docker/loopback host.
+					authHost := ""
+					if targetURL != nil {
+						h := strings.TrimSpace(targetURL.Hostname())
+						if h != "" && net.ParseIP(h) == nil && strings.Contains(h, ".") && !strings.EqualFold(h, "localhost") && !strings.HasSuffix(strings.ToLower(h), ".internal") && !strings.HasSuffix(strings.ToLower(h), ".local") {
+							authHost = targetURL.Host
+						}
+					}
+					if authHost != "" {
+						scheme := targetURL.Scheme
+						if scheme == "" {
+							scheme = origProto
+						}
+						loc = fmt.Sprintf("%s://%s%s", scheme, authHost, targetQuery)
+					} else if origHost != "" {
+						loc = fmt.Sprintf("%s://%s%s", origProto, origHost, targetQuery)
+					} else if targetURL != nil && targetURL.Host != "" {
+						loc = fmt.Sprintf("%s://%s%s", targetURL.Scheme, targetURL.Host, targetQuery)
+					}
+				} else if targetURL != nil && targetURL.Host != "" {
 					loc = fmt.Sprintf("%s://%s%s", targetURL.Scheme, targetURL.Host, targetQuery)
 				}
-				w.Header().Set("Location", loc)
+				if loc != "" {
+					w.Header().Set("Location", loc)
+				}
 			}
 			w.WriteHeader(rewriteCode)
 			return

@@ -262,7 +262,7 @@ export const createEntryGate = (options: {
 					: "";
 				res.writeHead(302, {
 					Location: "/",
-					"Set-Cookie": `${ENTRY_GATE_COOKIE_NAME}=${cookieValue}; Path=/; HttpOnly; SameSite=Lax${secureAttr}`,
+					"Set-Cookie": `${ENTRY_GATE_COOKIE_NAME}=${cookieValue}; Path=/; Max-Age=2592000; HttpOnly; SameSite=Lax${secureAttr}`,
 					"Cache-Control": "no-store, no-cache, must-revalidate, private",
 					Pragma: "no-cache",
 					"Referrer-Policy": "no-referrer",

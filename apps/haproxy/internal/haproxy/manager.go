@@ -978,13 +978,14 @@ func (m *Manager) Stop() {
 	if cmd == nil || cmd.Process == nil {
 		return
 	}
-	// Request graceful drain (SIGUSR1 soft-stop) first so active HTTP/WS requests finish cleanly.
+	// Request graceful drain (SIGUSR1 soft-stop) first so active HTTP/WS requests finish cleanly,
+	// staying under Docker's default 10s StopTimeout so the controller can flush logs & exit cleanly.
 	_ = cmd.Process.Signal(syscall.SIGUSR1)
 	if ch != nil {
 		select {
 		case <-ch:
 			return
-		case <-time.After(7 * time.Second):
+		case <-time.After(5 * time.Second):
 		}
 	}
 	_ = cmd.Process.Signal(syscall.SIGTERM)
@@ -992,7 +993,7 @@ func (m *Manager) Stop() {
 		select {
 		case <-ch:
 			return
-		case <-time.After(3 * time.Second):
+		case <-time.After(2 * time.Second):
 		}
 	}
 	killProcessTree(cmd)

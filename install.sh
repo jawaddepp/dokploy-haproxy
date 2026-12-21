@@ -843,7 +843,7 @@ api:
 certificatesResolvers:
   letsencrypt:
     acme:
-      email: admin@localhost.localdomain
+      email: ""
       storage: /etc/dokploy/traefik/dynamic/acme.json
       httpChallenge:
         entryPoint: web

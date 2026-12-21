@@ -101,7 +101,7 @@ func (c *controller) Warnings() []string {
 
 func (c *controller) isIgnoredPath(path string) bool {
 	base := filepath.Base(path)
-	if strings.HasPrefix(base, ".") || base == "access.log" || strings.HasSuffix(base, ".tmp") || strings.HasSuffix(base, ".bak") || strings.HasSuffix(base, ".lock") {
+	if strings.HasPrefix(base, ".") || base == "access.log" || base == "acme.json" || strings.HasSuffix(base, ".tmp") || strings.HasSuffix(base, ".bak") || strings.HasSuffix(base, ".lock") {
 		return true
 	}
 	c.mu.RLock()
@@ -304,6 +304,9 @@ func (c *controller) reconcile(ctx context.Context) {
 
 	// Keep Cloudflare IP auto-refresher aligned with live tuning state.
 	var cfCIDRs []string
+	if c.logSink != nil {
+		c.logSink.SetRedactedPath(stealthPath)
+	}
 	if c.cfMgr != nil {
 		c.cfMgr.SetEnabled(tuning.CloudflareModeEnabled())
 		if tuning.CloudflareModeEnabled() {
@@ -628,7 +631,7 @@ func main() {
 		Pusher:         hapMgr,
 		OnReloadNeeded: ctrl.triggerReconcile,
 	})
-	cfMgr := cloudflare.NewManager("/var/lib/dokploy-haproxy/cloudflare-ips.json", ctrl.triggerReconcile)
+	cfMgr := cloudflare.NewManager(filepath.Join(*dynamicDir, ".cloudflare-ips.json"), ctrl.triggerReconcile)
 	ctrl.acmeMgr = acmeMgr
 	ctrl.cfMgr = cfMgr
 	ctrl.apiSrv = api.NewServer("127.0.0.1:9402", ctrl)

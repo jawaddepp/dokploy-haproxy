@@ -183,7 +183,12 @@ const resolveTraefikFilePath = (
 const isSensitiveProxyKeyFile = (resolvedPath: string): boolean => {
 	const normalized = resolvedPath.replace(/\\/g, "/").toLowerCase();
 	const base = path.posix.basename(normalized);
-	if (base === "acme.json" || base.endsWith(".key") || base.endsWith(".pem")) {
+	if (
+		base === "acme.json" ||
+		base === "access.log" ||
+		base.endsWith(".key") ||
+		base.endsWith(".pem")
+	) {
 		return true;
 	}
 	return normalized.includes("/certificates/");

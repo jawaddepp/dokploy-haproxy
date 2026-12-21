@@ -39,4 +39,15 @@ func TestParseSyslogToDokployJSON(t *testing.T) {
 	if entry2.RequestUserAgent != "Bad\tAgent\"Injected" || entry2.RouterName != "r1@file" {
 		t.Fatalf("unexpected escaped parse result: ua=%q router=%q", entry2.RequestUserAgent, entry2.RouterName)
 	}
+
+	// Verify StealthEntryPath is redacted from access logs.
+	sink.SetRedactedPath("ROfiqwJvseGmtJSRxja6sz4V")
+	magicRaw := "<134>Dec 14 00:00:01 haproxy[42]: 10.0.0.1\t1234\t302\t0\t0\t1\t2\t2\tGET\t/ROfiqwJvseGmtJSRxja6sz4V\t-\tHTTP/2.0\tpanel.example.com\tMozilla/5.0\t-\t-\tdokploy-ip-entry@file\tdokploy-entry-service@file\tweb\thttp\t10.0.1.5:3000\t0\t-\t-"
+	entry3, ok := sink.ParseSyslogMessage(magicRaw, now)
+	if !ok {
+		t.Fatalf("failed to parse stealth entry syslog message")
+	}
+	if entry3.RequestPath != "/[REDACTED_ENTRY_GATE]" {
+		t.Fatalf("expected stealth entry path to be redacted, got %q", entry3.RequestPath)
+	}
 }

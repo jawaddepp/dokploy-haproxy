@@ -170,7 +170,15 @@ func (l edgeLimits) writeHTTPRequest(sb *strings.Builder, ep *config.EntryPoint,
 		writeSourceACL(sb, "edge_client_exempt", "src", clientExempt)
 		sb.WriteString("    http-request track-sc1 src,ipmask(32,64) table be_edge_limits if is_cloudflare { var(txn.cf_ip) -m found } !edge_client_exempt\n")
 	}
-	if stealth {
+	if stealth && trackRestoredCloudflare {
+		// Never execute `silent-drop` on Cloudflare edge connections: tearing down the TCP socket
+		// without FIN/RST destroys Cloudflare's multiplexed HTTP/2 origin pool for unrelated users
+		// and triggers 45-100s stalls + Cloudflare 520 errors. Return a clean 429 to Cloudflare while
+		// keeping silent-drop for direct non-Cloudflare peers.
+		fmt.Fprintf(sb, "    http-request set-var(txn.edge_limited) int(1) if %s\n", l.request)
+		sb.WriteString("    http-request return status 429 content-type text/plain string \"429 Too Many Requests\\n\" if is_cloudflare { var(txn.edge_limited) -m int eq 1 }\n")
+		sb.WriteString("    http-request silent-drop if !is_cloudflare { var(txn.edge_limited) -m int eq 1 }\n")
+	} else if stealth {
 		fmt.Fprintf(sb, "    http-request silent-drop if %s\n", l.request)
 	} else {
 		// Use `return` (not `deny`) so 429 rate-limit rejections do not feed back into http_err_rate.

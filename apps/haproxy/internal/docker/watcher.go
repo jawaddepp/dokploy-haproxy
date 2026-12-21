@@ -372,8 +372,9 @@ func (w *Watcher) Discover(ctx context.Context) (*config.DynamicConfig, []string
 				if strings.ToLower(c.State) != "running" {
 					continue
 				}
-				// Skip containers failing their Docker HEALTHCHECK so failing replicas don't receive traffic.
-				if strings.Contains(strings.ToLower(c.Status), "(unhealthy)") {
+				// Skip containers failing or still booting their Docker HEALTHCHECK so unready/failing replicas don't receive traffic.
+				lowStatus := strings.ToLower(c.Status)
+				if strings.Contains(lowStatus, "(unhealthy)") || strings.Contains(lowStatus, "(health: starting)") {
 					continue
 				}
 				if !isEnabled(c.Labels, w.dockerExposedByDefault) {
