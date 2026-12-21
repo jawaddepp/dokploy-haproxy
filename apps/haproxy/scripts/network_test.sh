@@ -167,4 +167,68 @@ command_exists() { command -v "$1" >/dev/null 2>&1; }
 test "$(rand_hex 16 | tr -d '\n' | wc -c | tr -d ' ')" -eq 32
 test "$(rand_magic_path | wc -c | tr -d ' ')" -eq 24
 
+# Verify extra proxy network preservation keeps static IPv4 addresses (e.g. gateway-edge|10.120.52.2)
+# and drops invalid IPs cleanly when re-attaching dokploy-haproxy.
+grep -qF '{{if $v.IPAMConfig}}{{$v.IPAMConfig.IPv4Address}}{{end}}' "$root/install.sh"
+grep -qF 'docker network connect --ip "$net_ip" "$net_name" dokploy-haproxy' "$root/install.sh"
+net_test_out="$(sh -eu -c '
+    SYSTEM_NET_IDS=" sys1 "
+    RAW_EXTRA_NETS="gateway-edge|10.120.52.2 gateway-edge| app-net| bad-ip|not-an-ip dokploy-network|10.0.0.5"
+    docker() {
+        if [ "$1" = "network" ] && [ "$2" = "inspect" ]; then
+            case "$5" in
+                gateway-edge) echo "id-gw" ;;
+                app-net)      echo "id-app" ;;
+                bad-ip)       echo "id-bad" ;;
+                *)            return 1 ;;
+            esac
+            return 0
+        fi
+        printf "CONNECT:%s\n" "$*"
+    }
+    EXTRA_PROXY_NETS=""
+    SEEN_NET_IDS=" ${SYSTEM_NET_IDS} "
+    set -f
+    for cand_spec in $RAW_EXTRA_NETS; do
+        cand_net="${cand_spec%%|*}"
+        case "$cand_spec" in
+            *\|*) cand_ip="${cand_spec#*|}" ;;
+            *)    cand_ip="" ;;
+        esac
+        case "$cand_net" in
+            ""|dokploy-network|ingress|docker_gwbridge|bridge|host|none) continue ;;
+        esac
+        if [ -n "$cand_ip" ]; then
+            if ! printf "%s\n" "$cand_ip" | grep -Eq "^[0-9]{1,3}(\.[0-9]{1,3}){3}$"; then
+                cand_ip=""
+            fi
+        fi
+        canon_id="$(docker network inspect --format "{{.Id}}" "$cand_net" 2>/dev/null || true)"
+        [ -n "$canon_id" ] || continue
+        case "$SEEN_NET_IDS" in
+            *" ${canon_id} "*) continue ;;
+        esac
+        SEEN_NET_IDS="${SEEN_NET_IDS}${canon_id} "
+        if [ -z "$EXTRA_PROXY_NETS" ]; then
+            EXTRA_PROXY_NETS="${cand_net}|${cand_ip}"
+        else
+            EXTRA_PROXY_NETS="${EXTRA_PROXY_NETS}
+${cand_net}|${cand_ip}"
+        fi
+    done
+    set +f
+    printf "%s\n" "$EXTRA_PROXY_NETS" | while IFS="|" read -r net_name net_ip; do
+        [ -n "$net_name" ] || continue
+        if [ -n "$net_ip" ]; then
+            docker network connect --ip "$net_ip" "$net_name" dokploy-haproxy
+        else
+            docker network connect "$net_name" dokploy-haproxy
+        fi
+    done
+')"
+printf '%s\n' "$net_test_out" | grep -qxF 'CONNECT:network connect --ip 10.120.52.2 gateway-edge dokploy-haproxy'
+printf '%s\n' "$net_test_out" | grep -qxF 'CONNECT:network connect app-net dokploy-haproxy'
+printf '%s\n' "$net_test_out" | grep -qxF 'CONNECT:network connect bad-ip dokploy-haproxy'
+test "$(printf '%s\n' "$net_test_out" | wc -l | tr -d ' ')" -eq 3
+
 echo "Installer network profile & helper tests passed"
