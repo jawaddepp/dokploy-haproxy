@@ -27,6 +27,7 @@ import (
 	"github.com/dokploy/dokploy-haproxy/internal/acme"
 	"github.com/dokploy/dokploy-haproxy/internal/api"
 	"github.com/dokploy/dokploy-haproxy/internal/auth"
+	"github.com/dokploy/dokploy-haproxy/internal/cloudflare"
 	"github.com/dokploy/dokploy-haproxy/internal/compiler"
 	"github.com/dokploy/dokploy-haproxy/internal/config"
 	"github.com/dokploy/dokploy-haproxy/internal/docker"
@@ -45,6 +46,7 @@ type controller struct {
 	accessLogPath  string
 	haproxyMgr     *haproxy.Manager
 	acmeMgr        *acme.Manager
+	cfMgr          *cloudflare.Manager
 	authSrv        *auth.Server
 	apiSrv         *api.Server
 	logSink        *accesslog.Sink
@@ -68,6 +70,16 @@ func (c *controller) HAProxyVersion() string                { return c.haproxyMg
 func (c *controller) Ready() (bool, string)                 { return c.haproxyMgr.Ready() }
 func (c *controller) CurrentConfig() (string, error)        { return c.haproxyMgr.ReadCurrentConfig() }
 func (c *controller) CertSummary() api.CertSummary          { return c.acmeMgr.Summary() }
+func (c *controller) CloudflareStatus() cloudflare.Status {
+	tune := c.CurrentTuning()
+	if c.cfMgr == nil {
+		return cloudflare.Status{
+			Enabled:    tune.CloudflareModeEnabled(),
+			OriginLock: tune.CloudflareOriginLockEnabled(),
+		}
+	}
+	return c.cfMgr.Status(tune.CloudflareModeEnabled(), tune.CloudflareOriginLockEnabled())
+}
 
 func (c *controller) CurrentDynamic() *config.DynamicConfig {
 	c.mu.RLock()
@@ -290,6 +302,15 @@ func (c *controller) reconcile(ctx context.Context) {
 	// Load optional Edge Ghost Mode / Stealth Entry Gate credentials from host-mounted secret files.
 	stealthPath, stealthCookie, stealthDrop, stealthWebhooks := loadStealthGateConfig()
 
+	// Keep Cloudflare IP auto-refresher aligned with live tuning state.
+	var cfCIDRs []string
+	if c.cfMgr != nil {
+		c.cfMgr.SetEnabled(tuning.CloudflareModeEnabled())
+		if tuning.CloudflareModeEnabled() {
+			cfCIDRs = c.cfMgr.CIDRs()
+		}
+	}
+
 	// Compile HAProxy configuration (workers drop privileges to haproxy + chroot auto when running as root)
 	runAsRoot := os.Geteuid() == 0
 	var nofile syscall.Rlimit
@@ -314,6 +335,7 @@ func (c *controller) reconcile(ctx context.Context) {
 		StealthGateCookie:    stealthCookie,
 		StealthDropUnmatched: stealthDrop,
 		StealthAllowWebhooks: stealthWebhooks,
+		CloudflareCIDRs:      cfCIDRs,
 	})
 	if err != nil {
 		log.Printf("[ctrl] compile error: %v", err)
@@ -606,7 +628,9 @@ func main() {
 		Pusher:         hapMgr,
 		OnReloadNeeded: ctrl.triggerReconcile,
 	})
+	cfMgr := cloudflare.NewManager("/var/lib/dokploy-haproxy/cloudflare-ips.json", ctrl.triggerReconcile)
 	ctrl.acmeMgr = acmeMgr
+	ctrl.cfMgr = cfMgr
 	ctrl.apiSrv = api.NewServer("127.0.0.1:9402", ctrl)
 
 	if err := authSrv.Start(); err != nil {
@@ -624,6 +648,7 @@ func main() {
 
 	go hapMgr.Supervise(ctx)
 	go acmeMgr.RunLoop(ctx)
+	go cfMgr.RunLoop(ctx)
 	go watchFilesystem(ctx, []string{*staticPath, *dynamicDir, *tuningPath}, ctrl.isIgnoredPath, ctrl.triggerReconcile)
 	go pollFilesystemMetadata(ctx, *staticPath, ctrl.effectiveDynamicDir, *tuningPath, ctrl.isIgnoredPath, ctrl.triggerReconcile)
 

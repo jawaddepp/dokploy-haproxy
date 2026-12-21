@@ -48,7 +48,7 @@ func TestHAProxy351(t *testing.T) {
 	t.Setenv("BETTER_AUTH_SECRET", "offline-test-only")
 	t.Setenv("DOKPLOY_STEALTH_DROP", "true")
 	t.Setenv("DOKPLOY_ENTRY_ALLOW_WEBHOOKS", "true")
-	for _, scenario := range []string{"default", "ghost100", "mixed1000", "h2c", "quic", "no-http3", "custom", "small-nofile", "tcp-sni-proxy-dashboard", "ipv6-host", "batch1-hardening", "deep-audit-hardening"} {
+	for _, scenario := range []string{"default", "ghost100", "mixed1000", "h2c", "quic", "no-http3", "custom", "small-nofile", "tcp-sni-proxy-dashboard", "ipv6-host", "batch1-hardening", "deep-audit-hardening", "cloudflare-mode", "cloudflare-origin-lock"} {
 		t.Run(scenario, func(t *testing.T) {
 			dir := t.TempDir()
 			certs := acme.NewManager(acme.Options{CertsDir: filepath.Join(dir, "certs"), CrtListPath: filepath.Join(dir, "crt-list.txt")})
@@ -238,6 +238,44 @@ func TestHAProxy351(t *testing.T) {
 				}
 				dyn.HTTP.Routers["docker-catchall@docker"] = &config.HTTPRouter{
 					Provider: "docker", Rule: "PathPrefix(`/public`)", EntryPoints: []string{"web"}, Service: "docker-svc",
+				}
+			case "cloudflare-mode", "cloudflare-origin-lock":
+				opts.StealthEntryPath, opts.StealthGateCookie, opts.StealthDropUnmatched, opts.StealthAllowWebhooks = loadStealthGateConfig()
+				tune.CloudflareMode = config.BoolPtr(true)
+				tune.CloudflareOriginLock = config.BoolPtr(scenario == "cloudflare-origin-lock")
+				tune.TrustedProxies = []string{"198.51.100.10"}
+				staticCfg = &config.StaticConfig{
+					EntryPoints: map[string]*config.EntryPoint{
+						"web":       {Address: ":80"},
+						"websecure": {Address: ":443", HTTP3: &config.EntryPointHTTP3{AdvertisedPort: 443}},
+					},
+					AccessLog: &config.AccessLogConfig{FilePath: "/tmp/access.log"},
+				}
+				dyn.HTTP.Middlewares["redirect-to-https@file"] = &config.HTTPMiddleware{
+					Provider:       "file",
+					RedirectScheme: &config.RedirectSchemeMW{Scheme: "https", Permanent: true},
+				}
+				dyn.HTTP.Services["dokploy-entry-service@file"] = &config.HTTPService{
+					Provider:     "file",
+					LoadBalancer: &config.HTTPLoadBalancer{Servers: []config.HTTPServer{{URL: "http://127.0.0.1:3000"}}},
+				}
+				dyn.HTTP.Routers["dokploy-ip-entry@file"] = &config.HTTPRouter{
+					Provider: "file", Rule: "Host(`187.126.31.113`)", EntryPoints: []string{"web"}, Service: "dokploy-entry-service",
+				}
+				dyn.HTTP.Services["cf-app@file"] = &config.HTTPService{
+					Provider:     "file",
+					LoadBalancer: &config.HTTPLoadBalancer{Servers: []config.HTTPServer{{URL: "http://127.0.0.1:4210"}}},
+				}
+				dyn.HTTP.Routers["cf-app-web@file"] = &config.HTTPRouter{
+					Provider: "file", Rule: "Host(`app.cf-example.com`)", EntryPoints: []string{"web"}, Middlewares: []string{"redirect-to-https"}, Service: "cf-app",
+				}
+				dyn.HTTP.Routers["cf-app-tls@file"] = &config.HTTPRouter{
+					Provider: "file", Rule: "Host(`app.cf-example.com`)", EntryPoints: []string{"websecure"}, Service: "cf-app", TLS: &config.RouterTLS{CertResolver: "letsencrypt"},
+				}
+				if scenario == "cloudflare-origin-lock" {
+					// Also verify SNI passthrough multiplex + Origin Lock passes HAProxy 3.5.1 -dW.
+					dyn.TCP.Services["sni@file"] = &config.TCPService{Provider: "file", LoadBalancer: &config.TCPLoadBalancer{Servers: []config.TCPServer{{Address: "127.0.0.1:8443"}}}}
+					dyn.TCP.Routers["sni@file"] = &config.TCPRouter{Provider: "file", EntryPoints: []string{"websecure"}, Rule: "HostSNI(`sni.cf-example.com`)", Service: "sni", TLS: &config.TCPRouterTLS{Passthrough: true}}
 				}
 			}
 			res, err := compiler.Compile(staticCfg, dyn, tune, opts)

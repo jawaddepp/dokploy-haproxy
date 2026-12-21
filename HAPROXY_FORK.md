@@ -63,7 +63,19 @@ connRatePerIP: 3000
 httpReqRatePerIP: 20000
 httpErrRatePerIP: 2000
 trustedProxies: []
+cloudflareMode: false
+cloudflareOriginLock: false
 ```
+
+### Cloudflare Compatibility & Origin Lock
+
+Enable **Cloudflare Proxy Mode** (`cloudflareMode: true`) from **Settings -> Web Server -> HAProxy -> Performance & TLS** (or via `DOKPLOY_CLOUDFLARE_MODE=1` on install) when proxying domains behind Cloudflare (Orange Cloud):
+
+- **Official CIDR Auto-Sync:** Bundles Cloudflare's verified IPv4 (15) and IPv6 (7) ranges and refreshes them automatically over HTTPS every 24 hours with strict CIDR validation and atomic disk caching (`/var/lib/dokploy-haproxy/cloudflare-ips.json`).
+- **Anti-Spoofing Real Client IP Restoration:** Evaluates Cloudflare peer membership once per TCP/QUIC session (`sess.orig_src`), authoritatively restores the real visitor IP from `CF-Connecting-IP` into HAProxy's `src`, `X-Real-IP`, and `X-Forwarded-For` (preventing attacker-injected `X-Forwarded-For` spoofing through Cloudflare), and strips spoofed `CF-Connecting-IP`, `True-Client-IP`, `CF-Visitor`, `CF-IPCountry`, and `CF-RAY` headers on all non-Cloudflare requests.
+- **L4 PoP Exemption + L7 Per-Visitor Flood Protection:** Cloudflare PoP IPs are exempted from L4 connection limits so multiplexed HTTP/2 keep-alive pools never drop, while L7 `httpReqRatePerIP`, `httpErrRatePerIP`, per-route `rateLimit`, `inFlightReq`, `ipAllowList`, and access logs operate on each real visitor's restored IP.
+- **Zero-Loop SSL & Always Use HTTPS ACME:** Supports Cloudflare **Full (Strict)** (recommended), **Full**, and **Flexible** SSL without redirect loops, routes ACME HTTP-01 challenges on both `:80` and `:443` (for renewals behind "Always Use HTTPS"), and supports Cloudflare DNS-01 wildcards (`CF_DNS_API_TOKEN`) and Cloudflare Origin Certificates out of the box.
+- **Strict Origin Lock (`cloudflareOriginLock: true`):** Optionally drops all non-Cloudflare direct-to-IP domain traffic silently at TCP L4 (`:443`) and HTTP (`:80`) to block Cloudflare WAF bypass while keeping the secret IP break-glass panel entry URL reachable.
 
 - Each peer shares its HTTP and HTTPS counters across sites. HAProxy tracks IPv4 per `/32` and IPv6 per `/64` (`src,ipmask(32,64)`) in a bounded table with 30-second expiry so IPv6 suffix rotation cannot bypass ceilings or churn the table. Rates use rolling 10-second windows. A multiplexed TLS passthrough listener has a separate connection table so internal forwarding does not charge the client twice.
 - Excess connections are silently dropped (including pre-handshake `quic-initial dgram-drop` for HTTP/3). Excess requests and error floods receive HTTP 429 (`http-request return`, which does not feed back into `http_err_rate`), or a silent drop in Ghost Mode. The error limit applies to the request following the ceiling. Route-specific `rateLimit` and `inFlightReq` policies keep their own counters (`inFlightReq` tracks concurrent active requests per source IP, including multiplexed HTTP/2 and HTTP/3 streams).

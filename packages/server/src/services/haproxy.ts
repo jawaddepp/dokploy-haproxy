@@ -357,6 +357,15 @@ export interface HaproxyRuntimeStatus {
 		domains: string[];
 		lastError?: string;
 	};
+	cloudflare?: {
+		enabled: boolean;
+		originLock: boolean;
+		ipv4Count: number;
+		ipv6Count: number;
+		source: string;
+		lastUpdated?: string;
+		lastError?: string;
+	};
 	tuning: HaproxyTuningConfig;
 	warnings: string[];
 }

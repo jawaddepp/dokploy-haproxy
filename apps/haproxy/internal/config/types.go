@@ -170,6 +170,8 @@ type TuningConfig struct {
 	HTTPReqRatePerIP      *int     `yaml:"httpReqRatePerIP" json:"httpReqRatePerIP"`
 	HTTPErrRatePerIP      *int     `yaml:"httpErrRatePerIP" json:"httpErrRatePerIP"`
 	TrustedProxies        []string `yaml:"trustedProxies" json:"trustedProxies"`
+	CloudflareMode        *bool    `yaml:"cloudflareMode" json:"cloudflareMode"`
+	CloudflareOriginLock  *bool    `yaml:"cloudflareOriginLock" json:"cloudflareOriginLock"`
 	NbThread              *int     `yaml:"nbthread" json:"nbthread"`
 	HTTP3                 *bool    `yaml:"http3" json:"http3"`
 	DefaultBalance        string   `yaml:"defaultBalance" json:"defaultBalance"`
@@ -202,6 +204,14 @@ func (t TuningConfig) SecurityHeadersEnabled() bool {
 	return t.EnableSecurityHeaders == nil || *t.EnableSecurityHeaders
 }
 
+func (t TuningConfig) CloudflareModeEnabled() bool {
+	return t.CloudflareMode != nil && *t.CloudflareMode
+}
+
+func (t TuningConfig) CloudflareOriginLockEnabled() bool {
+	return t.CloudflareModeEnabled() && t.CloudflareOriginLock != nil && *t.CloudflareOriginLock
+}
+
 func (t TuningConfig) EffectiveNbThread() int {
 	if t.NbThread == nil || *t.NbThread < 0 {
 		return 0
@@ -227,6 +237,8 @@ func DefaultTuning() TuningConfig {
 		HTTPReqRatePerIP:      IntPtr(20000),
 		HTTPErrRatePerIP:      IntPtr(2000),
 		TrustedProxies:        []string{},
+		CloudflareMode:        BoolPtr(false),
+		CloudflareOriginLock:  BoolPtr(false),
 		NbThread:              IntPtr(0),
 		HTTP3:                 BoolPtr(true),
 		DefaultBalance:        "leastconn",
@@ -269,6 +281,12 @@ func (t TuningConfig) Merge(override *TuningConfig) TuningConfig {
 	t.HTTPErrRatePerIP = mergeInt(t.HTTPErrRatePerIP, override.HTTPErrRatePerIP)
 	if override.TrustedProxies != nil {
 		t.TrustedProxies = append([]string{}, override.TrustedProxies...)
+	}
+	if override.CloudflareMode != nil {
+		t.CloudflareMode = BoolPtr(*override.CloudflareMode)
+	}
+	if override.CloudflareOriginLock != nil {
+		t.CloudflareOriginLock = BoolPtr(*override.CloudflareOriginLock)
 	}
 	if override.NbThread != nil && *override.NbThread >= 0 {
 		t.NbThread = IntPtr(*override.NbThread)

@@ -72,6 +72,8 @@ export const haproxyLimitsSchema = z.object({
 
 export const haproxyCoreTuningSchema = z.object({
 	...haproxyLimitsSchema.shape,
+	cloudflareMode: z.boolean().default(false),
+	cloudflareOriginLock: z.boolean().default(false),
 	maxconn: z.number().int().min(100).max(1_000_000).default(20000),
 	nbthread: z.number().int().min(0).max(1024).default(0),
 	http3: z.boolean().default(true),

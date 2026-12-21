@@ -7,6 +7,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { detectCDNProvider } from "@dokploy/server/services/cdn";
 import {
 	DEFAULT_HAPROXY_TUNING,
 	haproxyTuningSchema,
@@ -444,5 +445,34 @@ describe("edge traffic limits", () => {
 				(cmd) => cmd.includes("base64 -d") && cmd.includes("wc -c"),
 			),
 		).toBe(true);
+	});
+
+	it("persists Cloudflare Mode & Origin Lock flags cleanly and detects Cloudflare IPv4 & IPv6 addresses", async () => {
+		const dir = mkdtempSync(path.join(tmpdir(), "dokploy-hp-test-"));
+		tempDirs.push(dir);
+
+		const saved = await writeHaproxyTuning({
+			...DEFAULT_HAPROXY_TUNING,
+			cloudflareMode: true,
+			cloudflareOriginLock: true,
+			timeoutClient: "100s",
+			timeoutServer: "100s",
+			timeoutHttpKeepAlive: "65s",
+		});
+		expect(saved.cloudflareMode).toBe(true);
+		expect(saved.cloudflareOriginLock).toBe(true);
+		const reloaded = await readHaproxyTuning();
+		expect(reloaded.cloudflareMode).toBe(true);
+		expect(reloaded.cloudflareOriginLock).toBe(true);
+		expect(reloaded.timeoutHttpKeepAlive).toBe("65s");
+
+		expect(detectCDNProvider("104.21.45.12")?.name).toBe("cloudflare");
+		expect(detectCDNProvider("172.67.180.55")?.name).toBe("cloudflare");
+		expect(detectCDNProvider("2606:4700:3031::6815:2d0c")?.name).toBe(
+			"cloudflare",
+		);
+		expect(detectCDNProvider("2a06:98c1:3120::1")?.name).toBe("cloudflare");
+		expect(detectCDNProvider("187.126.31.113")).toBeNull();
+		expect(detectCDNProvider("2001:db8::1")).toBeNull();
 	});
 });

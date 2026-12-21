@@ -9,27 +9,100 @@ export interface CDNProvider {
 const isIPInCIDR = (ip: string, cidr: string): boolean => {
 	const [network, prefixLength] = cidr.split("/");
 	if (!network || !prefixLength) return false;
+	if (!ip.includes(".") || !network.includes(".")) return false;
 	const prefix = Number.parseInt(prefixLength, 10);
+	if (!Number.isInteger(prefix) || prefix < 0 || prefix > 32) return false;
 
-	// Convert IP addresses to 32-bit integers
-	const ipToInt = (ipStr: string): number => {
-		return (
-			ipStr
-				.split(".")
-				.reduce((acc, octet) => (acc << 8) + Number.parseInt(octet, 10), 0) >>>
-			0
-		);
+	// Convert IPv4 addresses to 32-bit integers
+	const ipToInt = (ipStr: string): number | null => {
+		const parts = ipStr.split(".");
+		if (parts.length !== 4) return null;
+		let acc = 0;
+		for (const part of parts) {
+			const n = Number.parseInt(part, 10);
+			if (!Number.isInteger(n) || n < 0 || n > 255) return null;
+			acc = ((acc << 8) + n) >>> 0;
+		}
+		return acc;
 	};
 
 	const ipInt = ipToInt(ip);
 	const networkInt = ipToInt(network);
-	const mask = (0xffffffff << (32 - prefix)) >>> 0;
+	if (ipInt === null || networkInt === null) return false;
+	const mask = prefix === 0 ? 0 : (0xffffffff << (32 - prefix)) >>> 0;
 
 	return (ipInt & mask) === (networkInt & mask);
 };
 
+const parseIPv6ToBigInt = (raw: string): bigint | null => {
+	if (!raw.includes(":")) return null;
+	const clean = raw.replace(/^\[|\]$/g, "").split("%")[0] ?? "";
+	const halves = clean.split("::");
+	if (halves.length > 2) return null;
+
+	const parsePart = (part: string): number[] | null => {
+		if (!part) return [];
+		const groups = part.split(":");
+		const out: number[] = [];
+		for (let i = 0; i < groups.length; i++) {
+			const g = groups[i] ?? "";
+			if (i === groups.length - 1 && g.includes(".")) {
+				const octets = g.split(".").map((o) => Number.parseInt(o, 10));
+				if (
+					octets.length !== 4 ||
+					octets.some((o) => !Number.isInteger(o) || o < 0 || o > 255)
+				) {
+					return null;
+				}
+				out.push(((octets[0]! << 8) | octets[1]!) >>> 0);
+				out.push(((octets[2]! << 8) | octets[3]!) >>> 0);
+			} else if (/^[0-9a-fA-F]{1,4}$/.test(g)) {
+				out.push(Number.parseInt(g, 16));
+			} else {
+				return null;
+			}
+		}
+		return out;
+	};
+
+	const left = parsePart(halves[0] ?? "");
+	if (!left) return null;
+	let groups: number[];
+	if (halves.length === 2) {
+		const right = parsePart(halves[1] ?? "");
+		if (!right || left.length + right.length >= 8) return null;
+		groups = [
+			...left,
+			...new Array<number>(8 - left.length - right.length).fill(0),
+			...right,
+		];
+	} else {
+		if (left.length !== 8) return null;
+		groups = left;
+	}
+
+	let value = 0n;
+	for (const g of groups) {
+		value = (value << 16n) | BigInt(g);
+	}
+	return value;
+};
+
+const isIPv6InCIDR = (ip: string, cidr: string): boolean => {
+	const [network, prefixLength] = cidr.split("/");
+	if (!network || !prefixLength) return false;
+	const prefix = Number.parseInt(prefixLength, 10);
+	if (!Number.isInteger(prefix) || prefix < 0 || prefix > 128) return false;
+	const ipVal = parseIPv6ToBigInt(ip);
+	const netVal = parseIPv6ToBigInt(network);
+	if (ipVal === null || netVal === null) return false;
+	if (prefix === 0) return true;
+	const shift = BigInt(128 - prefix);
+	return (ipVal >> shift) === (netVal >> shift);
+};
+
 // Cloudflare IP ranges
-// https://www.cloudflare.com/ips-v4
+// https://www.cloudflare.com/ips-v4 & https://www.cloudflare.com/ips-v6
 const CLOUDFLARE_IP_RANGES = [
 	"173.245.48.0/20",
 	"103.21.244.0/22",
@@ -46,6 +119,16 @@ const CLOUDFLARE_IP_RANGES = [
 	"104.24.0.0/14",
 	"172.64.0.0/13",
 	"131.0.72.0/22",
+];
+
+const CLOUDFLARE_IPV6_RANGES = [
+	"2400:cb00::/32",
+	"2606:4700::/32",
+	"2803:f800::/32",
+	"2405:b500::/32",
+	"2405:8100::/32",
+	"2a06:98c0::/29",
+	"2c0f:f248::/32",
 ];
 
 // Fastly IP ranges
@@ -645,7 +728,8 @@ const CDN_PROVIDERS: CDNProvider[] = [
 		name: "cloudflare",
 		displayName: "Cloudflare",
 		checkIp: (ip: string) =>
-			CLOUDFLARE_IP_RANGES.some((range) => isIPInCIDR(ip, range)),
+			CLOUDFLARE_IP_RANGES.some((range) => isIPInCIDR(ip, range)) ||
+			CLOUDFLARE_IPV6_RANGES.some((range) => isIPv6InCIDR(ip, range)),
 		warningMessage:
 			"Domain is behind Cloudflare - actual IP is masked by Cloudflare proxy",
 	},

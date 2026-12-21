@@ -9,6 +9,7 @@ import {
 	Activity,
 	AlertTriangle,
 	CheckCircle2,
+	Cloud,
 	Copy,
 	FileCode2,
 	Gauge,
@@ -163,6 +164,7 @@ export const HaproxyTuningModal = ({ children, serverId }: Props) => {
 		control,
 		handleSubmit,
 		getValues,
+		setValue,
 		resetField,
 		reset,
 		watch,
@@ -172,6 +174,7 @@ export const HaproxyTuningModal = ({ children, serverId }: Props) => {
 		defaultValues: defaultFormValues,
 	});
 	const protectionEnabled = watch("enableFloodProtection");
+	const cloudflareEnabled = watch("cloudflareMode");
 
 	useEffect(() => {
 		if (!isOpen) {
@@ -318,6 +321,13 @@ export const HaproxyTuningModal = ({ children, serverId }: Props) => {
 								v{status.haproxy.version} Active
 							</Badge>
 						)}
+						{status?.cloudflare?.enabled && (
+							<Badge variant="blue" className="gap-1">
+								<Cloud aria-hidden="true" className="size-3" />
+								Cloudflare
+								{status.cloudflare.originLock ? " (Origin Lock)" : ""}
+							</Badge>
+						)}
 					</DialogTitle>
 					<DialogDescription>
 						Check live status, set traffic limits and review the generated
@@ -421,6 +431,20 @@ export const HaproxyTuningModal = ({ children, serverId }: Props) => {
 										}
 									/>
 								</div>
+
+								{status.cloudflare?.enabled && (
+									<AlertBlock
+										type="info"
+										icon={<Cloud className="size-4" />}
+									>
+										Cloudflare Proxy Mode active ({status.cloudflare.ipv4Count}{" "}
+										IPv4 + {status.cloudflare.ipv6Count} IPv6 official ranges,
+										source: {status.cloudflare.source})
+										{status.cloudflare.originLock
+											? " — Strict Origin Lock enabled (direct domain bypass silently dropped)."
+											: " — Real visitor IP restored from CF-Connecting-IP."}
+									</AlertBlock>
+								)}
 
 								{status.warnings && status.warnings.length > 0 && (
 									<AlertBlock type="warning">
@@ -831,6 +855,105 @@ export const HaproxyTuningModal = ({ children, serverId }: Props) => {
 										/>
 									</div>
 								</div>
+
+								<fieldset className="flex min-w-0 flex-col gap-4 rounded-lg border p-4">
+									<legend className="flex items-center gap-1.5 px-1 font-medium">
+										<Cloud aria-hidden="true" className="size-4" />
+										Cloudflare Integration
+									</legend>
+									<div className="flex items-center justify-between gap-4">
+										<div className="space-y-0.5">
+											<Label htmlFor="hp-cf-mode" className="cursor-pointer">
+												Cloudflare Proxy Mode (Orange Cloud)
+											</Label>
+											<p className="text-xs text-muted-foreground">
+												Auto-syncs official Cloudflare IPv4/IPv6 ranges every
+												24h, restores real client IPs from{" "}
+												<code>CF-Connecting-IP</code> (preventing header
+												spoofing), exempts Cloudflare PoPs from L4 connection
+												limits while tracking visitors per-IP at L7, and avoids
+												SSL redirect loops.
+											</p>
+										</div>
+										<Controller
+											name="cloudflareMode"
+											control={control}
+											render={({ field }) => (
+												<Switch
+													id="hp-cf-mode"
+													checked={field.value}
+													onCheckedChange={(checked) => {
+														field.onChange(checked);
+														if (!checked) {
+															setValue("cloudflareOriginLock", false, {
+																shouldDirty: true,
+															});
+														}
+													}}
+												/>
+											)}
+										/>
+									</div>
+									<div className="flex items-center justify-between gap-4">
+										<div className="space-y-0.5">
+											<Label
+												htmlFor="hp-cf-origin-lock"
+												className="cursor-pointer"
+											>
+												Strict Origin Lock (Cloudflare-Only Domains)
+											</Label>
+											<p className="text-xs text-muted-foreground">
+												Silently drops direct-to-IP domain requests at TCP L4
+												(:443) and HTTP (:80) unless they originate from
+												Cloudflare or a trusted proxy — blocking WAF bypass
+												while keeping your secret IP break-glass login URL
+												reachable. Enable only once all domains are proxied
+												through Cloudflare.
+											</p>
+										</div>
+										<Controller
+											name="cloudflareOriginLock"
+											control={control}
+											render={({ field }) => (
+												<Switch
+													id="hp-cf-origin-lock"
+													disabled={!cloudflareEnabled}
+													checked={cloudflareEnabled && field.value}
+													onCheckedChange={field.onChange}
+												/>
+											)}
+										/>
+									</div>
+									<div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+										<p className="text-xs text-muted-foreground">
+											Recommended Cloudflare settings: SSL{" "}
+											<strong>Full (Strict)</strong>, HTTP/2 to Origin ON,
+											WebSockets ON.
+										</p>
+										<Button
+											type="button"
+											variant="outline"
+											size="sm"
+											disabled={!cloudflareEnabled}
+											onClick={() => {
+												setValue("timeoutClient", "100s", {
+													shouldDirty: true,
+												});
+												setValue("timeoutServer", "100s", {
+													shouldDirty: true,
+												});
+												setValue("timeoutHttpKeepAlive", "65s", {
+													shouldDirty: true,
+												});
+												toast.success(
+													"Applied Cloudflare optimal timeouts (100s client/server, 65s keep-alive). Click Save to apply.",
+												);
+											}}
+										>
+											Apply Cloudflare Timeouts (100s / 65s)
+										</Button>
+									</div>
+								</fieldset>
 
 								<fieldset className="flex min-w-0 flex-col gap-4 rounded-lg border p-4">
 									<legend className="px-1 font-medium">Traffic limits</legend>

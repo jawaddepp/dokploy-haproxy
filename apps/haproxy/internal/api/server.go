@@ -13,6 +13,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/dokploy/dokploy-haproxy/internal/cloudflare"
 	"github.com/dokploy/dokploy-haproxy/internal/config"
 	"github.com/dokploy/dokploy-haproxy/internal/haproxy"
 )
@@ -765,6 +766,10 @@ func redactErrorText(s string) string {
 	return out.String()
 }
 
+type cloudflareStatusProvider interface {
+	CloudflareStatus() cloudflare.Status
+}
+
 func (s *Server) handleHAProxyStatus(w http.ResponseWriter, _ *http.Request) {
 	st := s.provider.HAProxyStatus()
 	st.LastError = redactErrorText(st.LastError)
@@ -782,7 +787,7 @@ func (s *Server) handleHAProxyStatus(w http.ResponseWriter, _ *http.Request) {
 		services = len(dyn.HTTP.Services)
 		middlewares = len(dyn.HTTP.Middlewares)
 	}
-	writeJSON(w, map[string]any{
+	payload := map[string]any{
 		"engine":       "haproxy",
 		"haproxy":      st,
 		"routers":      routers,
@@ -791,7 +796,13 @@ func (s *Server) handleHAProxyStatus(w http.ResponseWriter, _ *http.Request) {
 		"certificates": certs,
 		"tuning":       s.provider.CurrentTuning(),
 		"warnings":     warns,
-	})
+	}
+	if cp, ok := s.provider.(cloudflareStatusProvider); ok {
+		cfSt := cp.CloudflareStatus()
+		cfSt.LastError = redactErrorText(cfSt.LastError)
+		payload["cloudflare"] = cfSt
+	}
+	writeJSON(w, payload)
 }
 
 func (s *Server) handleHAProxyConfig(w http.ResponseWriter, _ *http.Request) {

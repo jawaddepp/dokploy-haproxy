@@ -12,9 +12,11 @@ set -eu
 #   DOKPLOY_ENTRY_PATH   Custom fixed secret path segment (8-128 chars, e.g. mySecretPortal2026)
 #                        If omitted, a cryptographically random 24-char string is generated once
 #                        and persisted in /etc/dokploy/entry-path across restarts and upgrades.
-#   DOKPLOY_SKIP_SYSCTL  Set to 1 to leave Linux network settings untouched.
-#   DOKPLOY_FORCE_SYSCTL Set to 1 to reapply an unchanged network profile.
-#   HAPROXY_NOFILE       Override HAProxy RLIMIT_NOFILE target (default: 1048576; 0 = inherit daemon default).
+#   DOKPLOY_SKIP_SYSCTL          Set to 1 to leave Linux network settings untouched.
+#   DOKPLOY_FORCE_SYSCTL         Set to 1 to reapply an unchanged network profile.
+#   DOKPLOY_CLOUDFLARE_MODE      Set to 1/true to bootstrap HAProxy in Cloudflare Proxy Mode.
+#   DOKPLOY_CLOUDFLARE_ORIGIN_LOCK Set to 1/true (with CLOUDFLARE_MODE) to block direct non-Cloudflare domain traffic.
+#   HAPROXY_NOFILE               Override HAProxy RLIMIT_NOFILE target (default: 1048576; 0 = inherit daemon default).
 #   ADVERTISE_ADDR       Override Docker Swarm / server IP address.
 #   DOKPLOY_IMAGE        Override panel image (default: ghcr.io/jawaddepp/dokploy-haproxy/panel:latest)
 #   HAPROXY_IMAGE_FULL   Override HAProxy image (default: ghcr.io/jawaddepp/dokploy-haproxy/proxy:3.5.1)
@@ -859,6 +861,26 @@ http:
 EOF
     fi
 
+    case "$(printf '%s' "${DOKPLOY_CLOUDFLARE_MODE:-false}" | tr '[:upper:]' '[:lower:]')" in
+        1|true)
+            if [ ! -f "${DYNAMIC_DIR}/haproxy-tuning.yml" ]; then
+                cf_lock="false"
+                case "$(printf '%s' "${DOKPLOY_CLOUDFLARE_ORIGIN_LOCK:-false}" | tr '[:upper:]' '[:lower:]')" in
+                    1|true) cf_lock="true" ;;
+                esac
+                cat > "${DYNAMIC_DIR}/haproxy-tuning.yml" <<EOF
+cloudflareMode: true
+cloudflareOriginLock: ${cf_lock}
+timeoutClient: 100s
+timeoutServer: 100s
+timeoutHttpKeepAlive: 65s
+EOF
+                chmod 644 "${DYNAMIC_DIR}/haproxy-tuning.yml"
+                ok "Bootstrapped Cloudflare Proxy Mode in ${DYNAMIC_DIR}/haproxy-tuning.yml (originLock=${cf_lock})."
+            fi
+            ;;
+    esac
+
     # Route direct server IP traffic on port 80 through HAProxy's Edge Ghost Mode,
     # which silently drops unauthorized requests with 0 bytes and forwards only /<MAGIC_PATH>
     # or sessions carrying the signed gate cookie to Dokploy. Hosted project domains are unaffected.
@@ -1086,7 +1108,7 @@ EOF
         HAS_STANDALONE_HAPROXY=1
     fi
     if docker ps -a --format '{{.Names}}' | grep -qx 'dokploy-traefik'; then
-        RAW_EXTRA_NETS="${RAW_EXTRA_NETS} $(docker inspect --format '{{range $k, $v := .NetworkSettings.Networks}}{{if ne $k "dokploy-network"}}{{$k}} {{end}}{{end}}' dokploy-traefik 2>/dev/null || true)"
+        RAW_EXTRA_NETS="${RAW_EXTRA_NETS} $(docker inspect --format '{{range $k, $v := .NetworkSettings.Networks}}{{if ne $k "dokploy-network"}}{{$k}}|{{if $v.IPAMConfig}}{{$v.IPAMConfig.IPv4Address}}{{end}} {{end}}{{end}}' dokploy-traefik 2>/dev/null || true)"
         if [ "$HAS_STANDALONE_HAPROXY" -eq 0 ]; then
             log "Migrating legacy dokploy-traefik container to dokploy-haproxy (keeping previous for rollback)..."
             docker rm -f dokploy-traefik-previous >/dev/null 2>&1 || true
@@ -1104,8 +1126,8 @@ EOF
         fi
     fi
     if [ "$HAS_STANDALONE_HAPROXY" -eq 1 ]; then
-        # Preserve any additional user project networks attached to the standalone proxy before recreating it.
-        RAW_EXTRA_NETS="${RAW_EXTRA_NETS} $(docker inspect --format '{{range $k, $v := .NetworkSettings.Networks}}{{if ne $k "dokploy-network"}}{{$k}} {{end}}{{end}}' dokploy-haproxy 2>/dev/null || true)"
+        # Preserve any additional user project networks (and static IPv4 addresses) attached to the standalone proxy before recreating it.
+        RAW_EXTRA_NETS="${RAW_EXTRA_NETS} $(docker inspect --format '{{range $k, $v := .NetworkSettings.Networks}}{{if ne $k "dokploy-network"}}{{$k}}|{{if $v.IPAMConfig}}{{$v.IPAMConfig.IPv4Address}}{{end}} {{end}}{{end}}' dokploy-haproxy 2>/dev/null || true)"
         log "Recreating dokploy-haproxy container with ${HAPROXY_IMAGE_FULL} (keeping previous for rollback)..."
         docker rm -f dokploy-haproxy-previous >/dev/null 2>&1 || true
         docker stop dokploy-haproxy >/dev/null 2>&1 || true
@@ -1118,14 +1140,25 @@ EOF
         fi
     fi
 
-    # Deduplicate extra networks by canonical network ID so name+ID references are never attached twice.
+    # Deduplicate extra networks by canonical network ID so name+ID references are never attached twice,
+    # preserving any configured static IPv4 address (e.g. isolated gateway-edge 10.120.52.2).
     EXTRA_PROXY_NETS=""
     SEEN_NET_IDS=" ${SYSTEM_NET_IDS} "
     set -f
-    for cand_net in $RAW_EXTRA_NETS; do
+    for cand_spec in $RAW_EXTRA_NETS; do
+        cand_net="${cand_spec%%|*}"
+        case "$cand_spec" in
+            *\|*) cand_ip="${cand_spec#*|}" ;;
+            *)    cand_ip="" ;;
+        esac
         case "$cand_net" in
             ""|dokploy-network|ingress|docker_gwbridge|bridge|host|none) continue ;;
         esac
+        if [ -n "$cand_ip" ]; then
+            if ! printf '%s\n' "$cand_ip" | grep -Eq '^[0-9]{1,3}(\.[0-9]{1,3}){3}$'; then
+                cand_ip=""
+            fi
+        fi
         canon_id="$(docker network inspect --format '{{.Id}}' "$cand_net" 2>/dev/null || true)"
         [ -n "$canon_id" ] || continue
         case "$SEEN_NET_IDS" in
@@ -1133,10 +1166,10 @@ EOF
         esac
         SEEN_NET_IDS="${SEEN_NET_IDS}${canon_id} "
         if [ -z "$EXTRA_PROXY_NETS" ]; then
-            EXTRA_PROXY_NETS="$cand_net"
+            EXTRA_PROXY_NETS="${cand_net}|${cand_ip}"
         else
             EXTRA_PROXY_NETS="${EXTRA_PROXY_NETS}
-${cand_net}"
+${cand_net}|${cand_ip}"
         fi
     done
     set +f
@@ -1169,10 +1202,15 @@ ${cand_net}"
     fi
 
     if [ -n "$EXTRA_PROXY_NETS" ]; then
-        printf '%s\n' "$EXTRA_PROXY_NETS" | while IFS= read -r net_name; do
+        printf '%s\n' "$EXTRA_PROXY_NETS" | while IFS='|' read -r net_name net_ip; do
             [ -n "$net_name" ] || continue
-            log "Re-attaching preserved network '${net_name}' to dokploy-haproxy..."
-            docker network connect "$net_name" dokploy-haproxy >/dev/null 2>&1 || warn "Could not re-attach network '${net_name}'."
+            if [ -n "$net_ip" ]; then
+                log "Re-attaching preserved network '${net_name}' (static IP ${net_ip}) to dokploy-haproxy..."
+                docker network connect --ip "$net_ip" "$net_name" dokploy-haproxy >/dev/null 2>&1 || warn "Could not re-attach network '${net_name}' with static IP ${net_ip}."
+            else
+                log "Re-attaching preserved network '${net_name}' to dokploy-haproxy..."
+                docker network connect "$net_name" dokploy-haproxy >/dev/null 2>&1 || warn "Could not re-attach network '${net_name}'."
+            fi
         done
     fi
 

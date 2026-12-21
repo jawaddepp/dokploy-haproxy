@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/dokploy/dokploy-haproxy/internal/cloudflare"
 	"github.com/dokploy/dokploy-haproxy/internal/config"
 	"github.com/dokploy/dokploy-haproxy/internal/rule"
 )
@@ -35,8 +36,9 @@ type Options struct {
 	ServerStateFile      string // optional server-state-file path for instant DNS-less reloads
 	StealthEntryPath     string // single-segment secret path that unlocks Dokploy panel
 	StealthGateCookie    string // expected HMAC-SHA256 base64url token for __dokploy_gate cookie
-	StealthDropUnmatched bool   // silent-drop unmatched HTTP hosts & enforce strict-sni on TLS
-	StealthAllowWebhooks bool   // opt-in POST webhook bypass on Dokploy panel backend
+	StealthDropUnmatched bool     // silent-drop unmatched HTTP hosts & enforce strict-sni on TLS
+	StealthAllowWebhooks bool     // opt-in POST webhook bypass on Dokploy panel backend
+	CloudflareCIDRs      []string // optional verified Cloudflare edge CIDRs (falls back to embedded list when cloudflareMode=true)
 }
 
 type CompileResult struct {
@@ -69,7 +71,20 @@ func Compile(static *config.StaticConfig, dynamic *config.DynamicConfig, tuning 
 	if err := tuning.ValidateLimits(); err != nil {
 		return nil, err
 	}
-	limits := newEdgeLimits(tuning)
+	cfEnabled := tuning.CloudflareModeEnabled()
+	cfOriginLock := tuning.CloudflareOriginLockEnabled()
+	var cfCIDRs []string
+	if cfEnabled {
+		for _, cidr := range opts.CloudflareCIDRs {
+			if ValidateIPOrCIDR(cidr) {
+				cfCIDRs = append(cfCIDRs, strings.TrimSpace(cidr))
+			}
+		}
+		if len(cfCIDRs) == 0 {
+			cfCIDRs = cloudflare.DefaultCIDRs()
+		}
+	}
+	limits := newEdgeLimits(tuning, cfCIDRs)
 	if static == nil {
 		static = &config.StaticConfig{
 			EntryPoints: map[string]*config.EntryPoint{
@@ -322,6 +337,17 @@ func Compile(static *config.StaticConfig, dynamic *config.DynamicConfig, tuning 
 	for h := range reservedFileHosts {
 		reservedAllFileHosts[h] = true
 	}
+	var panelBreakGlassIPs []string
+	if cfOriginLock && opts.StealthEntryPath != "" {
+		for h := range reservedPanelHosts {
+			if IsIPLiteral(h) {
+				if tok, err := EscapeToken(h); err == nil && tok != "" {
+					panelBreakGlassIPs = append(panelBreakGlassIPs, tok)
+				}
+			}
+		}
+		sort.Strings(panelBreakGlassIPs)
+	}
 
 	// ── Emit Frontends per EntryPoint ─────────────────────────────────
 	http3Enabled := tuning.HTTP3Enabled()
@@ -358,7 +384,7 @@ func Compile(static *config.StaticConfig, dynamic *config.DynamicConfig, tuning 
 		}
 		if isHTTPS && hasTCPPassthrough {
 			sniSock := fmt.Sprintf("abns@%s_%s", opts.SNISocketPrefix, SafeID("sni", epName))
-			writeSNIMultiplexFrontend(&sb, &backendBlocks, compiledBackends, epName, bindAddr, sniSock, epTCP, dynamic, ep, limits, reservedPanelHosts, opts, res)
+			writeSNIMultiplexFrontend(&sb, &backendBlocks, compiledBackends, epName, bindAddr, sniSock, epTCP, dynamic, ep, limits, reservedPanelHosts, cfOriginLock, cfCIDRs, tuning.TrustedProxies, opts, res)
 			httpBindAddr = sniSock
 			isSNIMultiplex = true
 		}
@@ -414,7 +440,58 @@ func Compile(static *config.StaticConfig, dynamic *config.DynamicConfig, tuning 
 			sb.WriteString("    tcp-request connection reject unless trusted_proxy_protocol\n")
 		}
 
-		limits.writeHTTP(&sb, ep, usesAcceptProxy, hasQUIC, opts.StealthDropUnmatched)
+		// Cloudflare Origin Lock: silently drop direct-to-origin non-Cloudflare connections.
+		// On HTTPS (:443) and on HTTP without break-glass IP panel entry, drop at L4 BEFORE TLS handshake.
+		// On HTTP (:80) with Stealth break-glass IP entry, enforce at L7 so direct domain bypass still drops
+		// while the secret IP login URL remains reachable during a Cloudflare outage.
+		cfOriginLockL7 := false
+		if cfOriginLock {
+			originAllowed := collectCloudflareOriginAllowedPeers(cfCIDRs, tuning.TrustedProxies, ep)
+			if isHTTPS || len(panelBreakGlassIPs) == 0 {
+				writeSourceACL(&sb, "cf_origin_allowed", "src", originAllowed)
+				if hasQUIC {
+					sb.WriteString("    quic-initial dgram-drop unless cf_origin_allowed\n")
+				}
+				if !isSNIMultiplex {
+					lockStage := "connection"
+					if extProxyEnabled {
+						lockStage = "session"
+					}
+					fmt.Fprintf(&sb, "    tcp-request %s silent-drop unless cf_origin_allowed\n", lockStage)
+				}
+			} else {
+				cfOriginLockL7 = true
+			}
+		}
+
+		limits.writeHTTPConnection(&sb, ep, usesAcceptProxy, hasQUIC)
+
+		if cfEnabled {
+			// Evaluate Cloudflare edge CIDR membership ONCE per session after L4 connection rules
+			// and before any http-request set-src, so keep-alive and multiplexed HTTP/2 streams
+			// never bleed previous visitor IPs across requests.
+			writeSourceACL(&sb, "cf_peer", "src", cfCIDRs)
+			sb.WriteString("    tcp-request session set-var(sess.orig_src) src\n")
+			sb.WriteString("    tcp-request session set-var(sess.is_cf) int(1) if cf_peer\n")
+			sb.WriteString("    acl is_cloudflare var(sess.is_cf) -m int eq 1\n")
+		}
+
+		if cfOriginLockL7 {
+			exemptPeers := collectCloudflareOriginAllowedPeers(nil, tuning.TrustedProxies, ep)
+			writeSourceACL(&sb, "cf_origin_exempt", "var(sess.orig_src) -m ip", exemptPeers)
+			writeChunkedHostACL(&sb, "cf_breakglass_ip", panelBreakGlassIPs, 32)
+			sb.WriteString("    http-request silent-drop if !is_cloudflare !cf_origin_exempt !cf_breakglass_ip\n")
+		}
+
+		if cfEnabled {
+			// Authoritatively restore real client IP from Cloudflare's CF-Connecting-IP ONLY for verified
+			// Cloudflare edge sessions, resetting src to sess.orig_src if CF-Connecting-IP is absent.
+			sb.WriteString("    http-request set-var(txn.cf_ip) req.hdr_ip(CF-Connecting-IP) if is_cloudflare { req.fhdr_cnt(CF-Connecting-IP) eq 1 } { req.hdr_ip(CF-Connecting-IP) -m found }\n")
+			sb.WriteString("    http-request set-src var(txn.cf_ip) if { var(txn.cf_ip) -m found }\n")
+			sb.WriteString("    http-request set-src var(sess.orig_src) if is_cloudflare !{ var(txn.cf_ip) -m found }\n")
+		}
+
+		limits.writeHTTPRequest(&sb, ep, usesAcceptProxy, opts.StealthDropUnmatched, cfEnabled)
 		// Bidirectional/client-streaming gRPC requests may pause between client frames longer than timeout client.
 		fmt.Fprintf(&sb, "    http-request set-timeout client %s if { req.hdr(Content-Type) -m beg -i application/grpc }\n", timeoutTunnel)
 
@@ -440,7 +517,91 @@ func Compile(static *config.StaticConfig, dynamic *config.DynamicConfig, tuning 
 		sb.WriteString("    http-request del-header Proxy\n")
 
 		portStr := strconv.Itoa(portNum)
-		if ep.ForwardedHeaders != nil && ep.ForwardedHeaders.Insecure {
+		if cfEnabled {
+			var validTrusted []string
+			if ep.ForwardedHeaders != nil && len(ep.ForwardedHeaders.TrustedIPs) > 0 {
+				for _, cidr := range ep.ForwardedHeaders.TrustedIPs {
+					if ValidateIPOrCIDR(cidr) {
+						validTrusted = append(validTrusted, strings.TrimSpace(cidr))
+					}
+				}
+			}
+			// Always strip untrusted proxy headers; Cloudflare sets CF-Connecting-IP/X-Forwarded-Proto/CF-Visitor.
+			sb.WriteString("    http-request del-header Forwarded if is_cloudflare\n")
+			sb.WriteString("    http-request del-header X-Forwarded-Prefix if is_cloudflare\n")
+			sb.WriteString("    http-request del-header X-Replaced-Path if is_cloudflare\n")
+			// For verified Cloudflare peers, overwrite X-Forwarded-For & X-Real-IP with the single authoritative
+			// CF-Connecting-IP so an attacker cannot inject spoofed IPs via X-Forwarded-For through Cloudflare.
+			sb.WriteString("    http-request set-header X-Real-IP %[var(txn.cf_ip)] if { var(txn.cf_ip) -m found }\n")
+			sb.WriteString("    http-request set-header X-Forwarded-For %[var(txn.cf_ip)] if { var(txn.cf_ip) -m found }\n")
+			sb.WriteString("    http-request set-header X-Real-IP %[var(sess.orig_src)] if is_cloudflare !{ var(txn.cf_ip) -m found }\n")
+			sb.WriteString("    http-request set-header X-Forwarded-For %[var(sess.orig_src)] if is_cloudflare !{ var(txn.cf_ip) -m found }\n")
+			sb.WriteString("    http-request set-header X-Forwarded-Host %[req.hdr(Host)] if is_cloudflare\n")
+			sb.WriteString("    http-request set-var(txn.cf_proto) str(https) if is_cloudflare { req.hdr(X-Forwarded-Proto) -i https } || is_cloudflare { req.hdr(CF-Visitor) -m sub \\\"https\\\" }\n")
+			sb.WriteString("    http-request set-var(txn.cf_proto) str(http) if is_cloudflare !{ var(txn.cf_proto) -m found } { req.hdr(X-Forwarded-Proto) -i http } || is_cloudflare !{ var(txn.cf_proto) -m found } { req.hdr(CF-Visitor) -m sub \\\"http\\\" }\n")
+			sb.WriteString("    http-request set-header X-Forwarded-Proto https if { var(txn.cf_proto) -m str https }\n")
+			sb.WriteString("    http-request set-header X-Forwarded-Port 443 if { var(txn.cf_proto) -m str https }\n")
+			sb.WriteString("    http-request set-header X-Forwarded-Proto http if { var(txn.cf_proto) -m str http }\n")
+			sb.WriteString("    http-request set-header X-Forwarded-Port 80 if { var(txn.cf_proto) -m str http }\n")
+			fmt.Fprintf(&sb, "    http-request set-header X-Forwarded-Proto %s if is_cloudflare !{ var(txn.cf_proto) -m found }\n", protoVal)
+			fmt.Fprintf(&sb, "    http-request set-header X-Forwarded-Port %s if is_cloudflare !{ var(txn.cf_proto) -m found }\n", portStr)
+			if accessLogEnabled || usesSchemeVar {
+				sb.WriteString("    http-request set-var(txn.scheme) str(https) if { var(txn.cf_proto) -m str https }\n")
+				sb.WriteString("    http-request set-var(txn.scheme) str(http) if { var(txn.cf_proto) -m str http }\n")
+			}
+
+			// Handle non-Cloudflare peers strictly (stripping spoofed CF-* headers unless explicitly trusted).
+			if ep.ForwardedHeaders != nil && ep.ForwardedHeaders.Insecure {
+				sb.WriteString("    http-request set-header X-Forwarded-Host %[req.hdr(Host)] if !is_cloudflare !{ req.hdr(X-Forwarded-Host) -m found }\n")
+				fmt.Fprintf(&sb, "    http-request set-header X-Forwarded-Port %s if !is_cloudflare !{ req.hdr(X-Forwarded-Port) -m found }\n", portStr)
+				fmt.Fprintf(&sb, "    http-request set-header X-Forwarded-Proto %s if !is_cloudflare !{ req.hdr(X-Forwarded-Proto) -m found }\n", protoVal)
+				sb.WriteString("    http-request set-header X-Real-IP %[src] if !is_cloudflare !{ req.hdr(X-Real-IP) -m found }\n")
+				sb.WriteString("    http-request set-header X-Forwarded-For %[req.hdr(X-Forwarded-For)],\\ %[src] if !is_cloudflare { req.hdr(X-Forwarded-For) -m found }\n")
+				sb.WriteString("    http-request set-header X-Forwarded-For %[src] if !is_cloudflare !{ req.hdr(X-Forwarded-For) -m found }\n")
+				if !isHTTPS && (accessLogEnabled || usesSchemeVar) {
+					sb.WriteString("    http-request set-var(txn.scheme) str(https) if !is_cloudflare { req.hdr(X-Forwarded-Proto) -i https }\n")
+				}
+			} else if len(validTrusted) > 0 {
+				writeSourceACL(&sb, "trusted_fwd_proxy", "var(sess.orig_src) -m ip", validTrusted)
+				sb.WriteString("    http-request del-header CF-Connecting-IP if !is_cloudflare !trusted_fwd_proxy\n")
+				sb.WriteString("    http-request del-header True-Client-IP if !is_cloudflare !trusted_fwd_proxy\n")
+				sb.WriteString("    http-request del-header CF-Visitor if !is_cloudflare !trusted_fwd_proxy\n")
+				sb.WriteString("    http-request del-header CF-IPCountry if !is_cloudflare !trusted_fwd_proxy\n")
+				sb.WriteString("    http-request del-header CF-RAY if !is_cloudflare !trusted_fwd_proxy\n")
+				sb.WriteString("    http-request del-header X-Forwarded-For if !is_cloudflare !trusted_fwd_proxy\n")
+				sb.WriteString("    http-request del-header Forwarded if !is_cloudflare !trusted_fwd_proxy\n")
+				sb.WriteString("    http-request del-header X-Forwarded-Prefix if !is_cloudflare !trusted_fwd_proxy\n")
+				sb.WriteString("    http-request del-header X-Replaced-Path if !is_cloudflare !trusted_fwd_proxy\n")
+				sb.WriteString("    http-request set-header X-Forwarded-For %[src] if !is_cloudflare !trusted_fwd_proxy\n")
+				sb.WriteString("    http-request set-header X-Forwarded-For %[req.hdr(X-Forwarded-For)],\\ %[src] if !is_cloudflare trusted_fwd_proxy { req.hdr(X-Forwarded-For) -m found }\n")
+				sb.WriteString("    http-request set-header X-Forwarded-For %[src] if !is_cloudflare trusted_fwd_proxy !{ req.hdr(X-Forwarded-For) -m found }\n")
+				sb.WriteString("    http-request set-header X-Real-IP %[src] if !is_cloudflare !trusted_fwd_proxy\n")
+				sb.WriteString("    http-request set-header X-Real-IP %[src] if !is_cloudflare trusted_fwd_proxy !{ req.hdr(X-Real-IP) -m found }\n")
+				fmt.Fprintf(&sb, "    http-request set-header X-Forwarded-Proto %s if !is_cloudflare !trusted_fwd_proxy\n", protoVal)
+				fmt.Fprintf(&sb, "    http-request set-header X-Forwarded-Proto %s if !is_cloudflare trusted_fwd_proxy !{ req.hdr(X-Forwarded-Proto) -m found }\n", protoVal)
+				sb.WriteString("    http-request set-header X-Forwarded-Host %[req.hdr(Host)] if !is_cloudflare !trusted_fwd_proxy\n")
+				sb.WriteString("    http-request set-header X-Forwarded-Host %[req.hdr(Host)] if !is_cloudflare trusted_fwd_proxy !{ req.hdr(X-Forwarded-Host) -m found }\n")
+				fmt.Fprintf(&sb, "    http-request set-header X-Forwarded-Port %s if !is_cloudflare !trusted_fwd_proxy\n", portStr)
+				fmt.Fprintf(&sb, "    http-request set-header X-Forwarded-Port %s if !is_cloudflare trusted_fwd_proxy !{ req.hdr(X-Forwarded-Port) -m found }\n", portStr)
+				if !isHTTPS && (accessLogEnabled || usesSchemeVar) {
+					sb.WriteString("    http-request set-var(txn.scheme) str(https) if !is_cloudflare trusted_fwd_proxy { req.hdr(X-Forwarded-Proto) -i https }\n")
+				}
+			} else {
+				sb.WriteString("    http-request del-header CF-Connecting-IP if !is_cloudflare\n")
+				sb.WriteString("    http-request del-header True-Client-IP if !is_cloudflare\n")
+				sb.WriteString("    http-request del-header CF-Visitor if !is_cloudflare\n")
+				sb.WriteString("    http-request del-header CF-IPCountry if !is_cloudflare\n")
+				sb.WriteString("    http-request del-header CF-RAY if !is_cloudflare\n")
+				sb.WriteString("    http-request del-header Forwarded if !is_cloudflare\n")
+				sb.WriteString("    http-request del-header X-Forwarded-Prefix if !is_cloudflare\n")
+				sb.WriteString("    http-request del-header X-Replaced-Path if !is_cloudflare\n")
+				sb.WriteString("    http-request set-header X-Forwarded-For %[src] if !is_cloudflare\n")
+				sb.WriteString("    http-request set-header X-Real-IP %[src] if !is_cloudflare\n")
+				fmt.Fprintf(&sb, "    http-request set-header X-Forwarded-Proto %s if !is_cloudflare\n", protoVal)
+				sb.WriteString("    http-request set-header X-Forwarded-Host %[req.hdr(Host)] if !is_cloudflare\n")
+				fmt.Fprintf(&sb, "    http-request set-header X-Forwarded-Port %s if !is_cloudflare\n", portStr)
+			}
+		} else if ep.ForwardedHeaders != nil && ep.ForwardedHeaders.Insecure {
 			sb.WriteString("    http-request set-header X-Forwarded-Host %[req.hdr(Host)] if !{ req.hdr(X-Forwarded-Host) -m found }\n")
 			fmt.Fprintf(&sb, "    http-request set-header X-Forwarded-Port %s if !{ req.hdr(X-Forwarded-Port) -m found }\n", portStr)
 			fmt.Fprintf(&sb, "    http-request set-header X-Forwarded-Proto %s if !{ req.hdr(X-Forwarded-Proto) -m found }\n", protoVal)
@@ -458,11 +619,16 @@ func Compile(static *config.StaticConfig, dynamic *config.DynamicConfig, tuning 
 			}
 			if len(validTrusted) > 0 {
 				writeSourceACL(&sb, "trusted_fwd_proxy", "src", validTrusted)
-				// Strip untrusted client forwarding headers; preserve upstream headers from trusted proxies.
+				// Strip untrusted client forwarding & Cloudflare spoof headers; preserve upstream headers from trusted proxies.
 				sb.WriteString("    http-request del-header X-Forwarded-For if !trusted_fwd_proxy\n")
 				sb.WriteString("    http-request del-header Forwarded if !trusted_fwd_proxy\n")
 				sb.WriteString("    http-request del-header X-Forwarded-Prefix if !trusted_fwd_proxy\n")
 				sb.WriteString("    http-request del-header X-Replaced-Path if !trusted_fwd_proxy\n")
+				sb.WriteString("    http-request del-header CF-Connecting-IP if !trusted_fwd_proxy\n")
+				sb.WriteString("    http-request del-header True-Client-IP if !trusted_fwd_proxy\n")
+				sb.WriteString("    http-request del-header CF-Visitor if !trusted_fwd_proxy\n")
+				sb.WriteString("    http-request del-header CF-IPCountry if !trusted_fwd_proxy\n")
+				sb.WriteString("    http-request del-header CF-RAY if !trusted_fwd_proxy\n")
 				sb.WriteString("    http-request set-header X-Real-IP %[src] if !trusted_fwd_proxy\n")
 				sb.WriteString("    http-request set-header X-Real-IP %[src] if trusted_fwd_proxy !{ req.hdr(X-Real-IP) -m found }\n")
 				fmt.Fprintf(&sb, "    http-request set-header X-Forwarded-Proto %s if !trusted_fwd_proxy\n", protoVal)
@@ -477,6 +643,11 @@ func Compile(static *config.StaticConfig, dynamic *config.DynamicConfig, tuning 
 				}
 			} else {
 				// Invalid TrustedIPs fail closed to strict anti-spoofing mode.
+				sb.WriteString("    http-request del-header CF-Connecting-IP\n")
+				sb.WriteString("    http-request del-header True-Client-IP\n")
+				sb.WriteString("    http-request del-header CF-Visitor\n")
+				sb.WriteString("    http-request del-header CF-IPCountry\n")
+				sb.WriteString("    http-request del-header CF-RAY\n")
 				sb.WriteString("    http-request del-header Forwarded\n")
 				sb.WriteString("    http-request del-header X-Forwarded-Prefix\n")
 				sb.WriteString("    http-request del-header X-Replaced-Path\n")
@@ -487,8 +658,13 @@ func Compile(static *config.StaticConfig, dynamic *config.DynamicConfig, tuning 
 				fmt.Fprintf(&sb, "    http-request set-header X-Forwarded-Port %s\n", portStr)
 			}
 		} else {
-			// Default secure fast path: set-header atomically strips all client-supplied occurrences
-			// before writing authoritative peer/listener values in a single C pass.
+			// Default secure fast path: strip spoofable Cloudflare & forwarding headers and atomically write
+			// authoritative peer/listener values in a single C pass.
+			sb.WriteString("    http-request del-header CF-Connecting-IP\n")
+			sb.WriteString("    http-request del-header True-Client-IP\n")
+			sb.WriteString("    http-request del-header CF-Visitor\n")
+			sb.WriteString("    http-request del-header CF-IPCountry\n")
+			sb.WriteString("    http-request del-header CF-RAY\n")
 			sb.WriteString("    http-request del-header Forwarded\n")
 			sb.WriteString("    http-request del-header X-Forwarded-Prefix\n")
 			sb.WriteString("    http-request del-header X-Replaced-Path\n")
@@ -500,25 +676,25 @@ func Compile(static *config.StaticConfig, dynamic *config.DynamicConfig, tuning 
 		}
 
 		var acmeRule string
-		// Intercept ACME HTTP-01 challenges strictly on GET/HEAD + valid token path before redirects.
-		// Emit all ACLs and `http-request redirect` BEFORE `use_backend be_acme_http01` so HAProxy never warns
-		// about `http-request` rules appearing after `use_backend`.
-		if !isHTTPS {
-			hasAcmeBackend := false
-			if opts.StealthDropUnmatched {
-				acmeHosts := collectConfiguredDomainHosts(static, dynamic)
-				if len(acmeHosts) > 0 {
-					sb.WriteString("    acl is_acme_http01 method GET HEAD\n")
-					sb.WriteString("    acl is_acme_path path_reg ^/\\.well-known/acme-challenge/[A-Za-z0-9_-]{1,256}$\n")
-					writeChunkedHostACL(&sb, "is_acme_host", acmeHosts, 32)
-					hasAcmeBackend = true
-				}
-			} else {
+		// Intercept ACME HTTP-01 challenges strictly on GET/HEAD + valid token path on BOTH HTTP (:80)
+		// and HTTPS (:443) so Let's Encrypt renewals succeed even when Cloudflare "Always Use HTTPS"
+		// redirects /.well-known/acme-challenge/* from :80 to :443.
+		hasAcmeBackend := false
+		if opts.StealthDropUnmatched {
+			acmeHosts := collectConfiguredDomainHosts(static, dynamic)
+			if len(acmeHosts) > 0 {
 				sb.WriteString("    acl is_acme_http01 method GET HEAD\n")
 				sb.WriteString("    acl is_acme_path path_reg ^/\\.well-known/acme-challenge/[A-Za-z0-9_-]{1,256}$\n")
+				writeChunkedHostACL(&sb, "is_acme_host", acmeHosts, 32)
 				hasAcmeBackend = true
 			}
+		} else {
+			sb.WriteString("    acl is_acme_http01 method GET HEAD\n")
+			sb.WriteString("    acl is_acme_path path_reg ^/\\.well-known/acme-challenge/[A-Za-z0-9_-]{1,256}$\n")
+			hasAcmeBackend = true
+		}
 
+		if !isHTTPS {
 			// Entrypoint-level redirection (supports both `scheme` and `to` target entrypoint/port).
 			// In Ghost Mode, restrict the global entrypoint redirect strictly to configured non-panel hosts
 			// so unknown hosts and unauthorized panel probes still fall through to silent-drop.
@@ -554,13 +730,13 @@ func Compile(static *config.StaticConfig, dynamic *config.DynamicConfig, tuning 
 					}
 				}
 			}
+		}
 
-			if hasAcmeBackend {
-				if opts.StealthDropUnmatched {
-					acmeRule = "    use_backend be_acme_http01 if is_acme_http01 is_acme_path is_acme_host\n"
-				} else {
-					acmeRule = "    use_backend be_acme_http01 if is_acme_http01 is_acme_path\n"
-				}
+		if hasAcmeBackend {
+			if opts.StealthDropUnmatched {
+				acmeRule = "    use_backend be_acme_http01 if is_acme_http01 is_acme_path is_acme_host\n"
+			} else {
+				acmeRule = "    use_backend be_acme_http01 if is_acme_http01 is_acme_path\n"
 			}
 		}
 
@@ -661,7 +837,7 @@ func Compile(static *config.StaticConfig, dynamic *config.DynamicConfig, tuning 
 					}
 				}
 			}
-			beID, sharedScheme, sharedCode := resolveBackendID(sr.name, epName, sr.router, ep, isHTTPS, dynamic, accessLogEnabled, opts.StealthEntryPath != "")
+			beID, sharedScheme, sharedCode := resolveBackendID(sr.name, epName, sr.router, ep, isHTTPS, dynamic, accessLogEnabled, opts.StealthEntryPath != "", cfEnabled)
 			if !compiledBackends[beID] {
 				if sharedScheme != "" {
 					emitSharedRedirectBackend(&backendBlocks, beID, sharedScheme, sharedCode)
@@ -800,6 +976,7 @@ func resolveBackendID(
 	dynamic *config.DynamicConfig,
 	accessLogEnabled bool,
 	stealthEnabled bool,
+	cloudflareEnabled bool,
 ) (beID, sharedScheme string, sharedCode int) {
 	defaultID := SafeID("be", routerName+"_"+epName)
 	if accessLogEnabled || epIsHTTPS || (rt.HAProxy != nil && rt.HAProxy.RateLimitRate > 0) {
@@ -814,7 +991,7 @@ func resolveBackendID(
 			return defaultID, "", 0
 		}
 	}
-	if ep != nil && ep.ForwardedHeaders != nil && (ep.ForwardedHeaders.Insecure || len(ep.ForwardedHeaders.TrustedIPs) > 0) {
+	if cloudflareEnabled || (ep != nil && ep.ForwardedHeaders != nil && (ep.ForwardedHeaders.Insecure || len(ep.ForwardedHeaders.TrustedIPs) > 0)) {
 		return defaultID, "", 0
 	}
 	mwNames := make([]string, 0, len(rt.Middlewares)+2)
@@ -1105,9 +1282,9 @@ func compileHTTPBackend(
 		sb.WriteString("\n")
 		return nil
 	}
-	// On plaintext entrypoints without trusted proxies, an unconditional redirectScheme-to-https router never reaches servers.
-	// Retain servers when redirecting to http (since plaintext requests fall through directly to the backend).
-	if !epIsHTTPS && hasRedirectToHTTPS && (ep == nil || ep.ForwardedHeaders == nil || (!ep.ForwardedHeaders.Insecure && len(ep.ForwardedHeaders.TrustedIPs) == 0)) {
+	// On plaintext entrypoints without trusted proxies or Cloudflare Mode, an unconditional redirectScheme-to-https router never reaches servers.
+	// Retain servers when redirecting to http or when Cloudflare/trusted proxies may send X-Forwarded-Proto: https.
+	if !epIsHTTPS && hasRedirectToHTTPS && !tuning.CloudflareModeEnabled() && (ep == nil || ep.ForwardedHeaders == nil || (!ep.ForwardedHeaders.Insecure && len(ep.ForwardedHeaders.TrustedIPs) == 0)) {
 		sb.WriteString("\n")
 		return nil
 	}
@@ -2243,6 +2420,9 @@ func writeTCPFrontend(
 	feID := SafeID("fe_tcp", epName)
 	fmt.Fprintf(sb, "frontend %s\n", feID)
 	sb.WriteString("    mode tcp\n")
+	if opts.StealthDropUnmatched {
+		sb.WriteString("    no option http-ignore-probes\n")
+	}
 	sb.WriteString("    no log\n")
 	extProxyEnabled, trustedProxyProtocolIPs, invalidProxyIPs := extractExternalProxyProtocol(ep)
 	if len(invalidProxyIPs) > 0 {
@@ -2358,6 +2538,28 @@ func writeTCPFrontend(
 	sb.WriteString("\n")
 }
 
+func collectCloudflareOriginAllowedPeers(cfCIDRs, trustedProxies []string, ep *config.EntryPoint) []string {
+	peers := []string{"127.0.0.0/8", "::1"}
+	seen := map[string]bool{"127.0.0.0/8": true, "::1": true}
+	add := func(list []string) {
+		for _, p := range list {
+			if ValidateIPOrCIDR(p) {
+				c := strings.TrimSpace(p)
+				if !seen[c] {
+					seen[c] = true
+					peers = append(peers, c)
+				}
+			}
+		}
+	}
+	add(cfCIDRs)
+	add(trustedProxies)
+	if ep != nil && ep.ForwardedHeaders != nil {
+		add(ep.ForwardedHeaders.TrustedIPs)
+	}
+	return peers
+}
+
 func writeSNIMultiplexFrontend(
 	sb *strings.Builder,
 	backends *strings.Builder,
@@ -2368,12 +2570,18 @@ func writeSNIMultiplexFrontend(
 	ep *config.EntryPoint,
 	limits edgeLimits,
 	reservedPanelHosts map[string]bool,
+	cfOriginLock bool,
+	cfCIDRs []string,
+	trustedProxies []string,
 	opts Options,
 	res *CompileResult,
 ) {
 	feID := SafeID("fe_sni", epName)
 	fmt.Fprintf(sb, "frontend %s\n", feID)
 	sb.WriteString("    mode tcp\n")
+	if opts.StealthDropUnmatched {
+		sb.WriteString("    no option http-ignore-probes\n")
+	}
 	sb.WriteString("    no log\n")
 	extProxyEnabled, trustedProxyProtocolIPs, _ := extractExternalProxyProtocol(ep)
 	proxyOpt := ""
@@ -2384,6 +2592,15 @@ func writeSNIMultiplexFrontend(
 	if len(trustedProxyProtocolIPs) > 0 {
 		writeSourceACL(sb, "trusted_proxy_protocol", "fc_src", trustedProxyProtocolIPs)
 		sb.WriteString("    tcp-request connection reject unless trusted_proxy_protocol\n")
+	}
+	if cfOriginLock {
+		originAllowed := collectCloudflareOriginAllowedPeers(cfCIDRs, trustedProxies, ep)
+		writeSourceACL(sb, "cf_origin_allowed", "src", originAllowed)
+		lockStage := "connection"
+		if extProxyEnabled {
+			lockStage = "session"
+		}
+		fmt.Fprintf(sb, "    tcp-request %s silent-drop unless cf_origin_allowed\n", lockStage)
 	}
 	limits.writeTCP(sb, ep, true, extProxyEnabled)
 	sb.WriteString("    tcp-request inspect-delay 5s\n")

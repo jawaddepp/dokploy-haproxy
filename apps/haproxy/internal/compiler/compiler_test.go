@@ -903,3 +903,100 @@ func TestExternalProxyProtocolOnMultiplexedTLSAndTCP(t *testing.T) {
 		t.Errorf("ProxyProtocol.Insecure=true must also suppress direct UDP QUIC:\n%s", resInsec.Config)
 	}
 }
+
+func TestCloudflareModeAndOriginLock(t *testing.T) {
+	staticCfg := &config.StaticConfig{
+		EntryPoints: map[string]*config.EntryPoint{
+			"web":       {Address: ":80"},
+			"websecure": {Address: ":443", HTTP3: &config.EntryPointHTTP3{AdvertisedPort: 443}},
+		},
+		AccessLog: &config.AccessLogConfig{FilePath: "/tmp/access.log"},
+	}
+	dyn := config.NewDynamicConfig()
+	dyn.HTTP.Middlewares["redirect-to-https@file"] = &config.HTTPMiddleware{
+		Provider:       "file",
+		RedirectScheme: &config.RedirectSchemeMW{Scheme: "https", Permanent: true},
+	}
+	dyn.HTTP.Services["dokploy-entry-service@file"] = &config.HTTPService{
+		Provider:     "file",
+		LoadBalancer: &config.HTTPLoadBalancer{Servers: []config.HTTPServer{{URL: "http://127.0.0.1:3000"}}},
+	}
+	dyn.HTTP.Routers["dokploy-ip-entry@file"] = &config.HTTPRouter{
+		Provider: "file", Rule: "Host(`187.126.31.113`)", EntryPoints: []string{"web"}, Service: "dokploy-entry-service",
+	}
+	dyn.HTTP.Services["app@file"] = &config.HTTPService{
+		Provider:     "file",
+		LoadBalancer: &config.HTTPLoadBalancer{Servers: []config.HTTPServer{{URL: "http://127.0.0.1:4210"}}},
+	}
+	dyn.HTTP.Routers["app-web@file"] = &config.HTTPRouter{
+		Provider: "file", Rule: "Host(`app.cf.test`)", EntryPoints: []string{"web"}, Middlewares: []string{"redirect-to-https"}, Service: "app",
+	}
+	dyn.HTTP.Routers["app-tls@file"] = &config.HTTPRouter{
+		Provider: "file", Rule: "Host(`app.cf.test`)", EntryPoints: []string{"websecure"}, Service: "app", TLS: &config.RouterTLS{CertResolver: "letsencrypt"},
+	}
+
+	// 1. Default strict mode (CloudflareMode=false) must strip spoofable CF-* headers and still serve ACME HTTP-01 on :443.
+	resStrict, err := Compile(staticCfg, dyn, config.DefaultTuning(), Options{
+		StealthEntryPath:     "SecretPath123456",
+		StealthGateCookie:    "cookieToken123456",
+		StealthDropUnmatched: true,
+	})
+	if err != nil {
+		t.Fatalf("Compile strict failed: %v", err)
+	}
+	for _, want := range []string{
+		"http-request del-header CF-Connecting-IP",
+		"http-request del-header True-Client-IP",
+		"http-request del-header CF-Visitor",
+		"http-request del-header CF-IPCountry",
+		"http-request del-header CF-RAY",
+	} {
+		if !strings.Contains(resStrict.Config, want) {
+			t.Errorf("strict mode missing %q", want)
+		}
+	}
+	if strings.Count(resStrict.Config, "use_backend be_acme_http01 if is_acme_http01 is_acme_path is_acme_host") != 2 {
+		t.Errorf("expected ACME HTTP-01 routing on both :80 and :443 frontends:\n%s", resStrict.Config)
+	}
+
+	// 2. CloudflareMode=true + CloudflareOriginLock=true must restore real IP, exempt CF PoPs at L4, track restored IP at L7,
+	// retain backend servers on :80 for Flexible SSL, lock :443 at L4, and preserve break-glass IP on :80.
+	tune := config.DefaultTuning()
+	tune.CloudflareMode = config.BoolPtr(true)
+	tune.CloudflareOriginLock = config.BoolPtr(true)
+	tune.TrustedProxies = []string{"198.51.100.5"}
+
+	resCF, err := Compile(staticCfg, dyn, tune, Options{
+		StealthEntryPath:     "SecretPath123456",
+		StealthGateCookie:    "cookieToken123456",
+		StealthDropUnmatched: true,
+	})
+	if err != nil {
+		t.Fatalf("Compile Cloudflare mode failed: %v", err)
+	}
+	for _, want := range []string{
+		"acl cf_peer src ",
+		"173.245.48.0/20",
+		"2400:cb00::/32",
+		"tcp-request session set-var(sess.orig_src) src",
+		"tcp-request session set-var(sess.is_cf) int(1) if cf_peer",
+		"acl is_cloudflare var(sess.is_cf) -m int eq 1",
+		"http-request set-var(txn.cf_ip) req.hdr_ip(CF-Connecting-IP) if is_cloudflare",
+		"http-request set-src var(txn.cf_ip) if { var(txn.cf_ip) -m found }",
+		"http-request set-src var(sess.orig_src) if is_cloudflare !{ var(txn.cf_ip) -m found }",
+		"http-request track-sc1 src,ipmask(32,64) table be_edge_limits if is_cloudflare { var(txn.cf_ip) -m found } !edge_client_exempt",
+		"http-request set-header X-Forwarded-For %[var(txn.cf_ip)] if { var(txn.cf_ip) -m found }",
+		"http-request set-header X-Real-IP %[var(txn.cf_ip)] if { var(txn.cf_ip) -m found }",
+		"http-request del-header CF-Connecting-IP if !is_cloudflare",
+		"http-request set-header X-Forwarded-Proto https if { var(txn.cf_proto) -m str https }",
+		"quic-initial dgram-drop unless cf_origin_allowed",
+		"tcp-request connection silent-drop unless cf_origin_allowed",
+		`acl cf_breakglass_ip req.hdr(host),host_only,lower,regsub(\\.+$,) -m str -- 187.126.31.113`,
+		"http-request silent-drop if !is_cloudflare !cf_origin_exempt !cf_breakglass_ip",
+		"server s0 127.0.0.1:4210",
+	} {
+		if !strings.Contains(resCF.Config, want) {
+			t.Errorf("Cloudflare mode config missing %q\n%s", want, resCF.Config)
+		}
+	}
+}
