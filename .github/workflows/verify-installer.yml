@@ -1,0 +1,27 @@
+name: Verify Installer
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "install.sh"
+      - "scripts/build-haproxy.sh"
+      - "apps/haproxy/scripts/network_test.sh"
+
+permissions:
+  contents: read
+
+jobs:
+  verify-installer:
+    name: Verify Installer & Network Profile Scripts
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Check POSIX shell syntax and network profile tests
+        run: |
+          sh -n install.sh
+          bash -n scripts/build-haproxy.sh
+          sh apps/haproxy/scripts/network_test.sh

@@ -519,7 +519,7 @@ describe("initializeStandaloneTraefik", () => {
 		]);
 	});
 
-	it("retries without elevated ulimits/sysctls when the host rejects kernel limits on start", async () => {
+	it("selectively drops only ulimits while preserving sysctls when host rejects rlimits on start", async () => {
 		const fake = fakeDocker({
 			startError: new Error(
 				"OCI runtime create failed: error setting rlimits for ready process: operation not permitted",
@@ -532,12 +532,44 @@ describe("initializeStandaloneTraefik", () => {
 		expect(fake.containers).toEqual([
 			{ id: "new2", name: "dokploy-haproxy", running: true },
 		]);
-		expect(fake.createdWith()).toMatchObject({
-			HostConfig: {
-				Ulimits: undefined,
-				Sysctls: undefined,
-			},
+		const hc = (fake.createdWith() as { HostConfig?: Record<string, unknown> })
+			?.HostConfig;
+		expect(hc?.Ulimits).toBeUndefined();
+		expect(hc?.Sysctls).toBeDefined();
+	});
+
+	it("selectively drops only sysctls while preserving ulimits when host rejects sysctls on start", async () => {
+		const fake = fakeDocker({
+			startError: new Error(
+				"OCI runtime create failed: open sysctl net.core.somaxconn: operation not permitted",
+			),
 		});
+
+		const error = await recreate(fake);
+
+		expect(error).toBeNull();
+		expect(fake.containers).toEqual([
+			{ id: "new2", name: "dokploy-haproxy", running: true },
+		]);
+		const hc = (fake.createdWith() as { HostConfig?: Record<string, unknown> })
+			?.HostConfig;
+		expect(hc?.Sysctls).toBeUndefined();
+		expect(hc?.Ulimits).toBeDefined();
+	});
+
+	it("does not retry createContainer or leak containers when network.connect fails with permission error", async () => {
+		const fake = fakeDocker({
+			oldNetworks: { "manual-net": { NetworkID: "manual-net-id" } },
+			connectError: new Error("operation not permitted"),
+		});
+
+		const error = await recreate(fake);
+
+		expect(error?.message).toBe("operation not permitted");
+		expect(fake.log).toEqual(["create new", "remove new"]);
+		expect(fake.containers).toEqual([
+			{ id: "old", name: "dokploy-haproxy", running: true },
+		]);
 	});
 });
 

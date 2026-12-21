@@ -15,7 +15,7 @@ import {
 	RefreshCcw,
 	ShieldCheck,
 } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Controller, useForm } from "react-hook-form";
 import { toast } from "sonner";
 import { AlertBlock } from "~/components/shared/alert-block";
@@ -78,8 +78,34 @@ export const HaproxyTuningModal = ({ children, serverId }: Props) => {
 	// Track which server's tuning config has been hydrated into the form for the current open cycle.
 	const currentKey = serverId ?? "local";
 	const [hydratedKey, setHydratedKey] = useState<string | null>(null);
+	const [isRefreshingAfterSave, setIsRefreshingAfterSave] = useState(false);
 	const isHydrated = hydratedKey === currentKey;
+	const hydratedDataRef = useRef<unknown>(null);
+	const mountedRef = useRef(true);
+	const isOpenRef = useRef(isOpen);
+	const currentKeyRef = useRef(currentKey);
+	const activeTabRef = useRef(activeTab);
+	const saveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 	const utils = api.useUtils();
+
+	isOpenRef.current = isOpen;
+	currentKeyRef.current = currentKey;
+	activeTabRef.current = activeTab;
+
+	const clearSaveTimer = () => {
+		if (saveTimerRef.current !== null) {
+			clearTimeout(saveTimerRef.current);
+			saveTimerRef.current = null;
+		}
+	};
+
+	useEffect(() => {
+		mountedRef.current = true;
+		return () => {
+			mountedRef.current = false;
+			clearSaveTimer();
+		};
+	}, []);
 
 	const {
 		data: status,
@@ -141,13 +167,19 @@ export const HaproxyTuningModal = ({ children, serverId }: Props) => {
 
 	useEffect(() => {
 		if (!isOpen) {
+			clearSaveTimer();
+			hydratedDataRef.current = null;
 			setHydratedKey(null);
 			return;
 		}
 		if (!tuning || tuningFetching || tuningError) return;
+		// Skip redundant resets when this exact server + data snapshot was already hydrated
+		// (prevents mid-typing resets if isDirty toggles through the initial value).
+		if (hydratedKey === currentKey && hydratedDataRef.current === tuning) return;
 		if (hydratedKey === currentKey && isDirty) return;
 		const parsed = haproxyCoreTuningSchema.parse(tuning);
 		reset({ ...parsed, trustedProxies: parsed.trustedProxies.join("\n") });
+		hydratedDataRef.current = tuning;
 		setHydratedKey(currentKey);
 	}, [
 		isOpen,
@@ -183,32 +215,70 @@ export const HaproxyTuningModal = ({ children, serverId }: Props) => {
 
 	const handleSave = handleSubmit(async ({ trustedProxies, ...values }) => {
 		if (!tuning || tuningFetching || tuningError || !isHydrated) return;
+		const saveKey = currentKey;
+		const saveServerId = serverId;
+		setIsRefreshingAfterSave(true);
 		try {
 			const saved = await saveTuning({
-				serverId,
+				serverId: saveServerId,
 				tuning: {
 					...tuning,
 					...values,
 					trustedProxies: splitProxies(trustedProxies),
 				},
 			});
+			utils.settings.readHaproxyTuning.setData({ serverId: saveServerId }, saved);
+			// Invalidate generated config so it refreshes lazily when the Config tab is opened.
+			void utils.settings.readGeneratedHaproxyConfig.invalidate({
+				serverId: saveServerId,
+			});
+			if (
+				!mountedRef.current ||
+				!isOpenRef.current ||
+				currentKeyRef.current !== saveKey
+			) {
+				return;
+			}
 			const parsed = haproxyCoreTuningSchema.parse(saved);
-			utils.settings.readHaproxyTuning.setData({ serverId }, saved);
 			reset({ ...parsed, trustedProxies: parsed.trustedProxies.join("\n") });
-			setHydratedKey(currentKey);
+			hydratedDataRef.current = saved;
+			setHydratedKey(saveKey);
 			toast.success(
 				"HAProxy tuning saved. The controller will validate it before applying.",
 			);
 			await refetchTuning();
-			// Wait past the controller's 250ms debounce so live status & haproxy.cfg reflect the new reload.
-			await new Promise((resolve) => setTimeout(resolve, 600));
-			await Promise.all([refetchStatus(), refetchConfig()]);
+			// Wait past the controller's 250ms debounce so live status (& config if open) reflect the reload.
+			await new Promise<void>((resolve) => {
+				clearSaveTimer();
+				saveTimerRef.current = setTimeout(() => {
+					saveTimerRef.current = null;
+					resolve();
+				}, 600);
+			});
+			if (
+				!mountedRef.current ||
+				!isOpenRef.current ||
+				currentKeyRef.current !== saveKey
+			) {
+				return;
+			}
+			const tasks: Promise<unknown>[] = [refetchStatus()];
+			if (activeTabRef.current === "config") {
+				tasks.push(refetchConfig());
+			}
+			await Promise.all(tasks);
 		} catch (error) {
-			toast.error(
-				error instanceof Error
-					? error.message
-					: "Failed to save HAProxy tuning",
-			);
+			if (mountedRef.current) {
+				toast.error(
+					error instanceof Error
+						? error.message
+						: "Failed to save HAProxy tuning",
+				);
+			}
+		} finally {
+			if (mountedRef.current) {
+				setIsRefreshingAfterSave(false);
+			}
 		}
 	});
 
@@ -370,6 +440,7 @@ export const HaproxyTuningModal = ({ children, serverId }: Props) => {
 									variant="link"
 									disabled={tuningFetching}
 									onClick={() => {
+										hydratedDataRef.current = null;
 										setHydratedKey(null);
 										void refetchTuning();
 									}}
@@ -875,8 +946,13 @@ export const HaproxyTuningModal = ({ children, serverId }: Props) => {
 								<DialogFooter>
 									<Button
 										type="submit"
-										disabled={tuningFetching || tuningError || isSaving}
-										isLoading={isSaving}
+										disabled={
+											tuningFetching ||
+											tuningError ||
+											isSaving ||
+											isRefreshingAfterSave
+										}
+										isLoading={isSaving || isRefreshingAfterSave}
 									>
 										Save &amp; Apply Hitless Reload
 									</Button>

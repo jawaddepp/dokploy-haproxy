@@ -26,9 +26,10 @@ This fork replaces Traefik with **HAProxy 3.5.1** (`epoll` + `splice` + `PCRE2-J
 bash scripts/build-haproxy.sh
 
 # 2. For multi-server (remote VPS) deployments, push to your registry and set on Dokploy:
-# HAPROXY_IMAGE=ghcr.io/your-org/dokploy-haproxy
+# HAPROXY_IMAGE_FULL=ghcr.io/your-org/dokploy-haproxy/proxy:3.5.1  # highest precedence (full repo:tag or digest)
+# HAPROXY_IMAGE=ghcr.io/your-org/dokploy-haproxy/proxy             # used with HAPROXY_VERSION when HAPROXY_IMAGE_FULL is unset
 # HAPROXY_VERSION=3.5.1
-# DOKPLOY_PROXY_ENGINE=haproxy   # (default; set to "traefik" to fall back)
+# DOKPLOY_PROXY_ENGINE=haproxy                                     # (default; set to "traefik" to fall back)
 ```
 
 ## Native `haproxy.*` Container Labels

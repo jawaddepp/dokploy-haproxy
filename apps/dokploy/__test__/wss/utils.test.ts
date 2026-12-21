@@ -1,9 +1,11 @@
+import type { IncomingMessage } from "node:http";
 import { describe, expect, it } from "vitest";
 import {
 	isValidContainerId,
 	isValidSearch,
 	isValidSince,
 	isValidTail,
+	parseWssRequestUrl,
 } from "../../server/wss/utils";
 
 describe("isValidTail (docker-container-logs)", () => {
@@ -128,5 +130,22 @@ describe("isValidContainerId (docker-container-logs)", () => {
 		expect(isValidContainerId("`id`")).toBe(false);
 		expect(isValidContainerId("container|cat /etc/passwd")).toBe(false);
 		expect(isValidContainerId("x; env | grep DATABASE")).toBe(false);
+	});
+});
+
+describe("parseWssRequestUrl", () => {
+	const req = (url: string) => ({ url }) as IncomingMessage;
+
+	it("accepts origin-form request targets", () => {
+		const parsed = parseWssRequestUrl(req("/terminal?serverId=srv-1"));
+		expect(parsed?.pathname).toBe("/terminal");
+		expect(parsed?.searchParams.get("serverId")).toBe("srv-1");
+	});
+
+	it("rejects scheme-relative, backslash-relative, and absolute-form URLs", () => {
+		expect(parseWssRequestUrl(req("//evil.com/terminal"))).toBeNull();
+		expect(parseWssRequestUrl(req("/\\evil.com/terminal"))).toBeNull();
+		expect(parseWssRequestUrl(req("http://evil.com/terminal"))).toBeNull();
+		expect(parseWssRequestUrl(req("terminal"))).toBeNull();
 	});
 });

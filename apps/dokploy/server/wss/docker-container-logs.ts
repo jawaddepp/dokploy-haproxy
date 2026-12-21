@@ -9,6 +9,7 @@ import { hasPlanOverWss, isSignInBlockedOverWss } from "./plan";
 import {
 	auditWssConnection,
 	getShell,
+	handleWssConnection,
 	isValidContainerId,
 	isValidSearch,
 	isValidSince,
@@ -42,8 +43,7 @@ export const setupDockerContainerLogsWebSocketServer = (
 		}
 	});
 
-	// eslint-disable-next-line @typescript-eslint/no-misused-promises
-	wssTerm.on("connection", async (ws, req) => {
+	handleWssConnection(wssTerm, "docker-container-logs", async (ws, req) => {
 		const url = parseWssRequestUrl(req);
 		if (!url) {
 			ws.close(1008, "Invalid request URL");
@@ -154,8 +154,34 @@ export const setupDockerContainerLogsWebSocketServer = (
 					return;
 				}
 				const client = new Client();
+				let destroyTimer: ReturnType<typeof setTimeout> | null = null;
+				const clearDestroyTimer = () => {
+					if (destroyTimer) {
+						clearTimeout(destroyTimer);
+						destroyTimer = null;
+					}
+				};
+				stopLogs = () => {
+					clearInterval(pingInterval);
+					try {
+						client.end();
+					} catch {}
+					if (!destroyTimer) {
+						destroyTimer = setTimeout(() => {
+							destroyTimer = null;
+							try {
+								client.destroy?.();
+							} catch {}
+						}, 1000);
+					}
+				};
 				client
+					.once("close", clearDestroyTimer)
 					.once("ready", () => {
+						if (closed || ws.readyState !== ws.OPEN) {
+							stopLogs();
+							return;
+						}
 						const baseCommand = `docker ${runType === "swarm" ? "service" : "container"} logs --timestamps ${
 							runType === "swarm" ? "--raw" : ""
 						} --tail ${tail} ${
@@ -163,7 +189,7 @@ export const setupDockerContainerLogsWebSocketServer = (
 						} --follow ${containerId}`;
 						const escapedSearch = search ? search.replace(/'/g, "'\\''") : "";
 						const command = search
-							? `${baseCommand} 2>&1 | grep --line-buffered -iF '${escapedSearch}'`
+							? `${baseCommand} 2>&1 | grep --line-buffered -iF -- '${escapedSearch}'`
 							: baseCommand;
 						// Use pty: true to ensure the remote process receives SIGHUP when SSH connection closes
 						// This is crucial for terminating docker logs processes when the connection is closed
@@ -171,13 +197,22 @@ export const setupDockerContainerLogsWebSocketServer = (
 							if (err) {
 								console.error("Execution error:", err);
 								clearInterval(pingInterval);
+								clearDestroyTimer();
 								ws.close();
 								client.end();
+								return;
+							}
+							if (closed || ws.readyState !== ws.OPEN) {
+								try {
+									stream.close();
+								} catch {}
+								stopLogs();
 								return;
 							}
 							stream
 								.on("close", () => {
 									clearInterval(pingInterval);
+									clearDestroyTimer();
 									client.end();
 									ws.close();
 								})
@@ -193,6 +228,7 @@ export const setupDockerContainerLogsWebSocketServer = (
 						console.error("SSH connection error:", err);
 						sendBounded(`SSH error: ${err.message}`);
 						clearInterval(pingInterval);
+						clearDestroyTimer();
 						ws.close(); // Cierra el WebSocket si hay un error con SSH
 						client.end();
 					})
@@ -202,10 +238,6 @@ export const setupDockerContainerLogsWebSocketServer = (
 						username: server.username,
 						privateKey: server.sshKey?.privateKey,
 					});
-				stopLogs = () => {
-					clearInterval(pingInterval);
-					client.end();
-				};
 			} else {
 				if (IS_CLOUD) {
 					clearInterval(pingInterval);
@@ -221,7 +253,7 @@ export const setupDockerContainerLogsWebSocketServer = (
 				} --follow ${containerId}`;
 				const escapedSearch = search ? search.replace(/'/g, "'\\''") : "";
 				const command = search
-					? `${baseCommand} 2>&1 | grep -iF '${escapedSearch}'`
+					? `${baseCommand} 2>&1 | grep -iF -- '${escapedSearch}'`
 					: baseCommand;
 				const ptyProcess = spawnPty(shell, ["-c", command], {
 					name: "xterm-256color",

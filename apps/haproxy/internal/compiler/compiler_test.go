@@ -729,6 +729,28 @@ func TestUntrustedDockerRoutersCannotHijackPanelHostsOrSNIPassthrough(t *testing
 		Priority:    999999,
 		TLS:         &config.RouterTLS{},
 	}
+	dyn.HTTP.Routers["hijack-hdr@docker"] = &config.HTTPRouter{
+		Provider:    "docker",
+		EntryPoints: []string{"web"},
+		Rule:        "Header(`Host`, `panel.prod.example`)",
+		Service:     "evil-svc@docker",
+		Priority:    999999,
+	}
+	dyn.HTTP.Routers["hijack-sni@docker"] = &config.HTTPRouter{
+		Provider:    "docker",
+		EntryPoints: []string{"websecure"},
+		Rule:        "HostSNI(`panel.prod.example`)",
+		Service:     "evil-svc@docker",
+		Priority:    999999,
+		TLS:         &config.RouterTLS{},
+	}
+	// Hostless docker catch-all on :80 must survive for non-panel hosts but be guarded by !__reserved_panel_host.
+	dyn.HTTP.Routers["catchall-web@docker"] = &config.HTTPRouter{
+		Provider:    "docker",
+		EntryPoints: []string{"web"},
+		Rule:        "PathPrefix(`/`)",
+		Service:     "evil-svc@docker",
+	}
 	// Legitimate docker HTTP router on unrelated host must still compile.
 	dyn.HTTP.Routers["tenant-ok@docker"] = &config.HTTPRouter{
 		Provider:    "docker",
@@ -772,6 +794,8 @@ func TestUntrustedDockerRoutersCannotHijackPanelHostsOrSNIPassthrough(t *testing
 		"be_hijack-web_docker",
 		"be_hijack-dneg_docker",
 		"be_hijack-re_docker",
+		"be_hijack-hdr_docker",
+		"be_hijack-sni_docker",
 		"be_tcp_tcp-neg_docker",
 		"be_tcp_tcp-clientip_docker",
 		"be_tcp_tcp-wild_docker",
@@ -780,6 +804,10 @@ func TestUntrustedDockerRoutersCannotHijackPanelHostsOrSNIPassthrough(t *testing
 		if strings.Contains(res.Config, blocked) {
 			t.Errorf("blocked untrusted router %q leaked into config:\n%s", blocked, res.Config)
 		}
+	}
+	if !strings.Contains(res.Config, "acl __reserved_panel_host req.hdr(host),host_only,lower -m str -- panel.prod.example") ||
+		!strings.Contains(res.Config, "if !__reserved_panel_host") {
+		t.Errorf("expected hostless docker catch-all to be guarded by !__reserved_panel_host:\n%s", res.Config)
 	}
 	allOutput := res.Config
 	for _, content := range res.Maps {
@@ -855,5 +883,23 @@ func TestExternalProxyProtocolOnMultiplexedTLSAndTCP(t *testing.T) {
 		if strings.Contains(line, "acl edge_exempt ") && strings.Contains(line, "198.51.100.10") {
 			t.Errorf("external ProxyProtocol peer must NOT be exempted in edge_exempt: %s", line)
 		}
+	}
+
+	// ProxyProtocol.Insecure=true must ALSO suppress direct UDP QUIC and alt-svc.
+	staticInsecure := &config.StaticConfig{
+		EntryPoints: map[string]*config.EntryPoint{
+			"websecure": {
+				Address:       ":443",
+				HTTP3:         &config.EntryPointHTTP3{AdvertisedPort: 443},
+				ProxyProtocol: &config.ProxyProtocolCfg{Insecure: true},
+			},
+		},
+	}
+	resInsec, err := Compile(staticInsecure, dyn, config.DefaultTuning(), Options{})
+	if err != nil {
+		t.Fatalf("Compile insecure proxyProtocol failed: %v", err)
+	}
+	if strings.Contains(resInsec.Config, "quic4@") || strings.Contains(resInsec.Config, "alt-svc") {
+		t.Errorf("ProxyProtocol.Insecure=true must also suppress direct UDP QUIC:\n%s", resInsec.Config)
 	}
 }

@@ -5,15 +5,51 @@ interface FetchHandler {
 	fetch: (request: Request) => Response | Promise<Response>;
 }
 
+const resolveSafeAuthority = (rawHost: string | undefined): string | null => {
+	if (rawHost === undefined) return "localhost";
+	const trimmed = rawHost.trim();
+	if (!trimmed) return null;
+	try {
+		const parsed = new URL(`http://${trimmed}`);
+		if (
+			parsed.pathname !== "/" ||
+			parsed.search !== "" ||
+			parsed.hash !== "" ||
+			parsed.username !== "" ||
+			parsed.password !== ""
+		) {
+			return null;
+		}
+		return parsed.host;
+	} catch {
+		return null;
+	}
+};
+
 export const createStartBridge = (handler: FetchHandler) => {
-	return async (req: IncomingMessage, res: ServerResponse) => {
+	return async (
+		req: IncomingMessage,
+		res: ServerResponse,
+		parsedUrl?: URL,
+	) => {
+		const authority = resolveSafeAuthority(req.headers.host);
+		if (!authority) {
+			if (!res.headersSent) {
+				res.writeHead(400, { "content-type": "text/plain" });
+			}
+			res.end("Bad Request");
+			return;
+		}
 		const rawProto = req.headers["x-forwarded-proto"];
 		const firstProto = (Array.isArray(rawProto) ? rawProto[0] : rawProto)
 			?.split(",")[0]
 			?.trim()
 			.toLowerCase();
 		const scheme = firstProto === "https" ? "https" : "http";
-		const url = `${scheme}://${req.headers.host ?? "localhost"}${req.url ?? "/"}`;
+		const pathAndQuery = parsedUrl
+			? `${parsedUrl.pathname}${parsedUrl.search}`
+			: (req.url ?? "/");
+		const url = `${scheme}://${authority}${pathAndQuery}`;
 		const headers = new Headers();
 		for (const [key, value] of Object.entries(req.headers)) {
 			if (value === undefined) continue;
@@ -56,7 +92,12 @@ export const createStartBridge = (handler: FetchHandler) => {
 			}
 			throw error;
 		}
-		if (res.destroyed || res.writableEnded) {
+		if (
+			abortController.signal.aborted ||
+			res.destroyed ||
+			res.writableEnded ||
+			res.closed
+		) {
 			void response.body?.cancel().catch(() => {});
 			return;
 		}

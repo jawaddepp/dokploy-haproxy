@@ -122,8 +122,15 @@ type dockerContainer struct {
 }
 
 type dockerNetwork struct {
+	ID       string `json:"Id"`
 	Name     string `json:"Name"`
 	Internal bool   `json:"Internal"`
+}
+
+type networkInventory struct {
+	internalByName map[string]bool
+	internalByID   map[string]bool
+	nameByID       map[string]string
 }
 
 type dockerPort struct {
@@ -134,8 +141,13 @@ type dockerPort struct {
 type swarmService struct {
 	ID   string `json:"ID"`
 	Spec struct {
-		Name   string            `json:"Name"`
-		Labels map[string]string `json:"Labels"`
+		Name         string            `json:"Name"`
+		Labels       map[string]string `json:"Labels"`
+		TaskTemplate struct {
+			Networks []struct {
+				Target string `json:"Target"`
+			} `json:"Networks"`
+		} `json:"TaskTemplate"`
 	} `json:"Spec"`
 	Endpoint struct {
 		VirtualIPs []struct {
@@ -242,25 +254,31 @@ func (w *Watcher) Discover(ctx context.Context) (*config.DynamicConfig, []string
 	out := config.NewDynamicConfig()
 	var errs []string
 
-	if w.enableDocker {
-		internalNets, netErr := w.listInternalNetworks(ctx)
+	var netInv networkInventory
+	var netErr error
+	if w.enableDocker || w.enableSwarm {
+		netInv, netErr = w.listNetworkInventory(ctx)
 		if netErr != nil {
 			errs = append(errs, fmt.Sprintf("docker list networks: %v", netErr))
-			w.mu.Lock()
-			if w.hasInternalNets {
-				internalNets = w.lastInternalNets
-			}
-			hasPrev := w.hasInternalNets
-			w.mu.Unlock()
-			if !hasPrev {
-				// Fail closed: never expose containers without knowing which Docker networks are `internal: true`.
-				goto discoverSwarm
-			}
 		} else {
 			w.mu.Lock()
-			w.lastInternalNets = internalNets
+			w.lastInternalNets = netInv.internalByName
 			w.hasInternalNets = true
 			w.mu.Unlock()
+		}
+	}
+
+	var proxyNets map[string]bool
+	if w.enableDocker {
+		if netErr != nil {
+			// Retain complete last-known-good Docker snapshot on network inventory failure instead of
+			// evaluating newly discovered containers against stale internal-network metadata.
+			w.mu.Lock()
+			if w.hasDockerSnapshot && w.lastDockerDyn != nil {
+				config.MergeDynamic(out, w.lastDockerDyn, "docker")
+			}
+			w.mu.Unlock()
+			goto discoverSwarm
 		}
 
 		containers, err := w.listContainers(ctx)
@@ -273,7 +291,7 @@ func (w *Watcher) Discover(ctx context.Context) (*config.DynamicConfig, []string
 			w.mu.Unlock()
 		} else {
 			dockerDoc := config.NewDynamicConfig()
-			proxyNets := detectProxyNetworks(containers, w.defaultNetwork)
+			proxyNets = detectProxyNetworks(containers, w.defaultNetwork)
 			sort.Slice(containers, func(i, j int) bool { return containers[i].ID < containers[j].ID })
 			for _, c := range containers {
 				if strings.ToLower(c.State) != "running" {
@@ -287,7 +305,7 @@ func (w *Watcher) Discover(ctx context.Context) (*config.DynamicConfig, []string
 					continue
 				}
 				targetNet, explicitNet := w.resolveNetworkName(c.Labels, "traefik.docker.network")
-				ip := pickContainerIP(c, targetNet, explicitNet, internalNets, proxyNets)
+				ip := pickContainerIP(c, targetNet, explicitNet, netInv.internalByName, proxyNets)
 				if ip == "" {
 					continue
 				}
@@ -306,6 +324,17 @@ func (w *Watcher) Discover(ctx context.Context) (*config.DynamicConfig, []string
 
 discoverSwarm:
 	if w.enableSwarm {
+		if netErr != nil {
+			w.mu.Lock()
+			if w.hasSwarmSnapshot && w.lastSwarmDyn != nil {
+				config.MergeDynamic(out, w.lastSwarmDyn, "swarm")
+			}
+			w.mu.Unlock()
+			return out, errs
+		}
+		if len(proxyNets) == 0 && w.defaultNetwork != "" {
+			proxyNets = map[string]bool{w.defaultNetwork: true}
+		}
 		services, err := w.listSwarmServices(ctx)
 		if err != nil {
 			if !strings.Contains(err.Error(), "status 503") {
@@ -326,6 +355,10 @@ discoverSwarm:
 				// In Docker Swarm, service name resolves via Docker embedded DNS (127.0.0.11) on overlay networks.
 				host := svc.Spec.Name
 				if host == "" {
+					continue
+				}
+				targetNet, explicitNet := w.resolveNetworkName(svc.Spec.Labels, "traefik.swarm.network")
+				if !swarmServiceHasAllowedNetwork(svc, targetNet, explicitNet, netInv, proxyNets) {
 					continue
 				}
 				doc := ParseLabels(host, host, 80, svc.Spec.Labels, "swarm", w.defaultRule)
@@ -399,33 +432,91 @@ func isEnabled(labels map[string]string, exposedByDefault bool) bool {
 	return exposedByDefault
 }
 
-func (w *Watcher) listInternalNetworks(ctx context.Context) (map[string]bool, error) {
+func (w *Watcher) listNetworkInventory(ctx context.Context) (networkInventory, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://docker/networks", nil)
 	if err != nil {
-		return nil, err
+		return networkInventory{}, err
 	}
 	resp, err := w.client.Do(req)
 	if err != nil {
-		return nil, err
+		return networkInventory{}, err
 	}
 	defer func() {
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 		_ = resp.Body.Close()
 	}()
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("status %d", resp.StatusCode)
+		return networkInventory{}, fmt.Errorf("status %d", resp.StatusCode)
 	}
 	var nets []dockerNetwork
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 16<<20)).Decode(&nets); err != nil {
-		return nil, err
+		return networkInventory{}, err
 	}
-	out := make(map[string]bool)
+	inv := networkInventory{
+		internalByName: make(map[string]bool),
+		internalByID:   make(map[string]bool),
+		nameByID:       make(map[string]string, len(nets)),
+	}
 	for _, n := range nets {
-		if n.Internal && n.Name != "" {
-			out[n.Name] = true
+		if n.ID != "" && n.Name != "" {
+			inv.nameByID[n.ID] = n.Name
+		}
+		if n.Internal {
+			if n.Name != "" {
+				inv.internalByName[n.Name] = true
+			}
+			if n.ID != "" {
+				inv.internalByID[n.ID] = true
+			}
 		}
 	}
-	return out, nil
+	return inv, nil
+}
+
+// swarmServiceHasAllowedNetwork verifies that a Swarm service (VIP or DNSRR) is attached to
+// at least one non-internal network shared with the proxy (honoring explicit network labels).
+func swarmServiceHasAllowedNetwork(svc swarmService, preferredNet string, explicitNet bool, inv networkInventory, proxyNets map[string]bool) bool {
+	var attached []string
+	seen := make(map[string]bool)
+	addRef := func(ref string) {
+		ref = strings.TrimSpace(ref)
+		if ref == "" || seen[ref] {
+			return
+		}
+		seen[ref] = true
+		attached = append(attached, ref)
+	}
+	for _, vip := range svc.Endpoint.VirtualIPs {
+		addRef(vip.NetworkID)
+	}
+	for _, na := range svc.Spec.TaskTemplate.Networks {
+		addRef(na.Target)
+	}
+	if len(attached) == 0 {
+		// Fail closed if Swarm returned no network attachments at all.
+		return false
+	}
+	for _, ref := range attached {
+		name := ref
+		if mapped, ok := inv.nameByID[ref]; ok {
+			name = mapped
+		}
+		if inv.internalByID[ref] || inv.internalByName[name] {
+			continue
+		}
+		if explicitNet {
+			if name == preferredNet || ref == preferredNet {
+				if len(proxyNets) == 0 || proxyNets[name] {
+					return true
+				}
+			}
+			continue
+		}
+		if len(proxyNets) == 0 || proxyNets[name] || name == preferredNet {
+			return true
+		}
+	}
+	return false
 }
 
 // detectProxyNetworks discovers the Docker networks attached to this proxy container so we never
@@ -433,21 +524,37 @@ func (w *Watcher) listInternalNetworks(ctx context.Context) (map[string]bool, er
 // Fails closed to defaultNetwork when self-identity cannot be resolved.
 func detectProxyNetworks(containers []dockerContainer, defaultNetwork string) map[string]bool {
 	candidates := selfContainerIDCandidates()
-	for _, c := range containers {
-		matched := false
-		for _, id := range candidates {
-			if id != "" && (c.ID == id || strings.HasPrefix(c.ID, id)) {
-				matched = true
-				break
+	// First pass: prefer exact 64-char container ID matches (never ambiguous).
+	for _, id := range candidates {
+		if len(id) < 64 {
+			continue
+		}
+		for _, c := range containers {
+			if c.ID == id {
+				nets := make(map[string]bool, len(c.NetworkSettings.Networks))
+				for name := range c.NetworkSettings.Networks {
+					nets[name] = true
+				}
+				if len(nets) > 0 {
+					return nets
+				}
 			}
 		}
-		if matched {
-			nets := make(map[string]bool, len(c.NetworkSettings.Networks))
-			for name := range c.NetworkSettings.Networks {
-				nets[name] = true
-			}
-			if len(nets) > 0 {
-				return nets
+	}
+	// Second pass: prefix match only on >=12-char IDs so short custom hostnames never collide.
+	for _, id := range candidates {
+		if len(id) < 12 {
+			continue
+		}
+		for _, c := range containers {
+			if strings.HasPrefix(c.ID, id) {
+				nets := make(map[string]bool, len(c.NetworkSettings.Networks))
+				for name := range c.NetworkSettings.Networks {
+					nets[name] = true
+				}
+				if len(nets) > 0 {
+					return nets
+				}
 			}
 		}
 	}
@@ -467,15 +574,16 @@ func selfContainerIDCandidates() []string {
 			out = append(out, s)
 		}
 	}
-	if host, err := os.Hostname(); err == nil {
-		add(host)
-	}
+	// Prefer full 64-char IDs from procfs before shorter hostname aliases.
 	for _, procPath := range []string{"/proc/self/mountinfo", "/proc/self/cgroup"} {
 		if b, err := os.ReadFile(procPath); err == nil {
 			for _, m := range containerIDHexRe.FindAllString(string(b), -1) {
 				add(m)
 			}
 		}
+	}
+	if host, err := os.Hostname(); err == nil {
+		add(host)
 	}
 	return out
 }
@@ -768,9 +876,9 @@ func ParseLabels(resourceName, targetHost string, defaultPort int, labels map[st
 					doc.TCP.Services[name] = svc
 				}
 				if rest == "loadbalancer.server.port" {
-					if p, err := strconv.Atoi(val); err == nil && p > 0 {
+					if p, err := strconv.Atoi(val); err == nil && p > 0 && p <= 65535 {
 						svc.LoadBalancer.Servers = []config.TCPServer{{
-							Address: fmt.Sprintf("%s:%d", targetHost, p),
+							Address: net.JoinHostPort(targetHost, strconv.Itoa(p)),
 						}}
 					}
 				}

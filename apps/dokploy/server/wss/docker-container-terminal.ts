@@ -8,6 +8,7 @@ import { containerBelongsToService } from "./container-ownership";
 import { hasPlanOverWss, isSignInBlockedOverWss } from "./plan";
 import {
 	auditWssConnection,
+	handleWssConnection,
 	isValidContainerId,
 	isValidShell,
 	parseResizeMessage,
@@ -41,8 +42,12 @@ export const setupDockerContainerTerminalWebSocketServer = (
 		}
 	});
 
-	// eslint-disable-next-line @typescript-eslint/no-misused-promises
-	wssTerm.on("connection", async (ws, req) => {
+	handleWssConnection(wssTerm, "docker-container-terminal", async (ws, req) => {
+		const safeSend = (data: string) => {
+			if (ws.readyState === ws.OPEN) {
+				ws.send(data);
+			}
+		};
 		const url = parseWssRequestUrl(req);
 		if (!url) {
 			ws.close(1008, "Invalid request URL");
@@ -112,17 +117,22 @@ export const setupDockerContainerTerminalWebSocketServer = (
 					return;
 				}
 
-				if (!server.sshKeyId)
-					throw new Error("No SSH key available for this server");
+				if (!server.sshKeyId) {
+					safeSend("No SSH key available for this server\n");
+					ws.close(4000, "No SSH key configured");
+					return;
+				}
 
 				if (ws.readyState !== ws.OPEN) return;
 
 				const conn = new Client();
 				ws.once("close", () => conn.destroy());
-				let _stdout = "";
-				let _stderr = "";
 				conn
 					.once("ready", () => {
+						if (ws.readyState !== ws.OPEN) {
+							conn.destroy();
+							return;
+						}
 						// Use array-style arguments to prevent shell injection
 						const dockerCommand = [
 							"docker",
@@ -143,17 +153,15 @@ export const setupDockerContainerTerminalWebSocketServer = (
 
 							stream
 								.on("close", (code: number, _signal: string) => {
-									ws.send(`\nContainer closed with code: ${code}\n`);
+									safeSend(`\nContainer closed with code: ${code}\n`);
 									conn.end();
 									ws.close();
 								})
 								.on("data", (data: string) => {
-									_stdout += data.toString();
-									ws.send(data.toString());
+									safeSend(data.toString());
 								})
 								.stderr.on("data", (data) => {
-									_stderr += data.toString();
-									ws.send(data.toString());
+									safeSend(data.toString());
 									console.error("Error: ", data.toString());
 								});
 
@@ -175,7 +183,7 @@ export const setupDockerContainerTerminalWebSocketServer = (
 								} catch (error) {
 									// @ts-expect-error
 									const errorMessage = error?.message as unknown as string;
-									ws.send(errorMessage);
+									safeSend(errorMessage || "Terminal input error");
 								}
 							});
 						});
@@ -196,7 +204,7 @@ export const setupDockerContainerTerminalWebSocketServer = (
 					});
 			} else {
 				if (IS_CLOUD) {
-					ws.send("This feature is not available in the cloud version.");
+					safeSend("This feature is not available in the cloud version.");
 					ws.close();
 					return;
 				}
@@ -210,9 +218,7 @@ export const setupDockerContainerTerminalWebSocketServer = (
 				);
 
 				ptyProcess.onData((data) => {
-					if (ws.readyState === ws.OPEN) {
-						ws.send(data);
-					}
+					safeSend(data);
 				});
 				ptyProcess.onExit(({ exitCode }) => {
 					if (ws.readyState === ws.OPEN) {
@@ -241,15 +247,17 @@ export const setupDockerContainerTerminalWebSocketServer = (
 					} catch (error) {
 						// @ts-expect-error
 						const errorMessage = error?.message as unknown as string;
-						ws.send(errorMessage);
+						safeSend(errorMessage || "Terminal input error");
 					}
 				});
 			}
 		} catch (error) {
 			// @ts-expect-error
 			const errorMessage = error?.message as unknown as string;
-
-			ws.send(errorMessage);
+			if (ws.readyState === ws.OPEN) {
+				ws.send(errorMessage || "An error occurred");
+				ws.close(1011, "Terminal error");
+			}
 		}
 	});
 };

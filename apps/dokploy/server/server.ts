@@ -165,7 +165,12 @@ const getDocumentProps = async (
 	req: http.IncomingMessage,
 ): Promise<DocumentProps> => {
 	const host = req.headers.host || "localhost:3000";
-	const protocol = req.headers["x-forwarded-proto"] || "http";
+	const rawProto = req.headers["x-forwarded-proto"];
+	const firstProto = (Array.isArray(rawProto) ? rawProto[0] : rawProto)
+		?.split(",")[0]
+		?.trim()
+		.toLowerCase();
+	const protocol = firstProto === "https" ? "https" : "http";
 	const baseUrl = `${protocol}://${host}`;
 
 	const cache = globalThis.__SETTINGS_CACHE;
@@ -260,7 +265,7 @@ const createUiHandler = async () => {
 		if (await serveStatic(req, res, url)) {
 			return;
 		}
-		await ssrRequest.run({ req, res }, () => bridge(req, res));
+		await ssrRequest.run({ req, res }, () => bridge(req, res, url));
 	};
 };
 
@@ -286,10 +291,8 @@ const main = async () => {
 		"request",
 		async (req: http.IncomingMessage, res: http.ServerResponse) => {
 			try {
-				let url: URL;
-				try {
-					url = new URL(req.url ?? "/", "http://localhost");
-				} catch {
+				const rawTarget = req.url ?? "/";
+				const rejectBadTarget = () => {
 					if (entryGate.enabled) {
 						res.writeHead(404, {
 							"Content-Type": "text/plain; charset=utf-8",
@@ -302,12 +305,28 @@ const main = async () => {
 						res.writeHead(400, { "content-type": "text/plain" });
 						res.end("Bad Request");
 					}
+				};
+				// Reject protocol-relative (`//host/path`), backslash (`/\host/path`), and non-origin-form targets
+				// so routing and HTTP audit logging always observe one canonical pathname.
+				if (
+					!rawTarget.startsWith("/") ||
+					rawTarget.startsWith("//") ||
+					rawTarget.startsWith("/\\")
+				) {
+					rejectBadTarget();
+					return;
+				}
+				let url: URL;
+				try {
+					url = new URL(rawTarget, "http://localhost");
+				} catch {
+					rejectBadTarget();
 					return;
 				}
 				if (entryGate.handleRequest(req, res, url, isLoopback(req))) {
 					return;
 				}
-				auditHttpRequest(req, res);
+				auditHttpRequest(req, res, url.pathname);
 				for (const [key, value] of Object.entries(SECURITY_HEADERS)) {
 					res.setHeader(key, value);
 				}

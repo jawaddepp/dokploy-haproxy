@@ -115,6 +115,7 @@ describe("haproxyTuningSchema & persistence", () => {
 		}
 		for (const badDefaults of [
 			"compression offload",
+			"compression minsize-res 4294967296",
 			"option httplog",
 			"option forwardfor",
 			"maxpipes 100",
@@ -351,12 +352,15 @@ describe("edge traffic limits", () => {
 		expect(compat.customGlobal).toEqual(["\t# legacy note", "tune.maxrewrite 4096"]);
 	});
 
-	it("redacts the exact path, cookie, and sensitive set-header values from generated configuration in the dashboard", async () => {
+	it("redacts the exact path, cookie, header, health-check, and ACL sensitive values from generated configuration in the dashboard", async () => {
 		const stdout = [
 			"    acl __stealth_magic_path path -m str -- /testSecret123 /testSecret123/",
 			"    acl __stealth_valid_cookie req.cook(__dokploy_gate) -m str -- localCookie123",
 			'    http-request set-header Authorization "Bearer secretJwtToken"',
+			'    http-request add-header X-Api-Key "addedSecretKey"',
 			'    http-response set-header X-Api-Key "superSecretApiKey"',
+			'    http-check send meth GET uri /health ver HTTP/1.1 hdr Host api.local hdr Authorization "Bearer hcSecret" hdr X-Probe ok',
+			'    acl m_0_0 req.hdr(X-Api-Key) -m str -- "aclSecretVal"',
 			"    http-request set-header X-Forwarded-Proto https",
 			"    http-request silent-drop unless __stealth_valid_cookie",
 		].join("\n");
@@ -367,13 +371,14 @@ describe("edge traffic limits", () => {
 		const redacted = await readGeneratedHaproxyConfig();
 		expect(redacted).toContain("silent-drop unless __stealth_valid_cookie");
 		expect(redacted).toContain("http-request set-header X-Forwarded-Proto https");
-		expect(redacted?.match(/\[REDACTED\]/g)).toHaveLength(4);
+		expect(redacted).toContain("hdr X-Probe ok");
+		expect(redacted?.match(/\[REDACTED\]/g)).toHaveLength(7);
 		expect(redacted).not.toMatch(
-			/testSecret123|localCookie123|secretJwtToken|superSecretApiKey/,
+			/testSecret123|localCookie123|secretJwtToken|addedSecretKey|superSecretApiKey|hcSecret|aclSecretVal/,
 		);
 	});
 
-	it("ignores invalid static traefik.yml tuning keys without blocking writes, refuses overwriting malformed haproxy-tuning.yml, and returns effective merged config", async () => {
+	it("ignores Object.prototype keys and invalid static traefik.yml tuning keys without blocking writes, refuses overwriting malformed haproxy-tuning.yml, and returns effective merged config", async () => {
 		const dir = mkdtempSync(path.join(tmpdir(), "dokploy-hp-test-"));
 		tempDirs.push(dir);
 
@@ -381,6 +386,8 @@ describe("edge traffic limits", () => {
 			path.join(dir, "traefik.yml"),
 			[
 				"haproxy:",
+				"  toString: evil",
+				"  constructor: evil",
 				"  maxconn: 5555",
 				"  tlsMinVersion: TLSv1.0",
 				"  customGlobal:",
@@ -411,14 +418,31 @@ describe("edge traffic limits", () => {
 		expect(readFileSync(tuningFile, "utf8")).toBe("trustedProxies: [");
 	});
 
-	it("propagates remote cat exit status via exec cat and uses LC_ALL=C for permission checks", async () => {
+	it("propagates remote cat exit status via exec cat, uses LC_ALL=C for permission checks, and verifies remote writes via base64 + byte length", async () => {
 		const spy = vi
 			.spyOn(processUtils, "execAsyncRemote")
 			.mockResolvedValue({ stdout: "maxconn: 9000\n", stderr: "" });
 		const cfg = await readHaproxyTuning("srv-remote-1");
 		expect(cfg.maxconn).toBe(9000);
-		const commands = spy.mock.calls.map((c) => c[1]);
-		expect(commands.some((cmd) => cmd.includes("then exec cat "))).toBe(true);
-		expect(commands.some((cmd) => cmd.includes("LC_ALL=C ls -ld"))).toBe(true);
+		const readCommands = spy.mock.calls.map((c) => c[1]);
+		expect(readCommands.some((cmd) => cmd.includes("then exec cat "))).toBe(
+			true,
+		);
+		expect(readCommands.some((cmd) => cmd.includes("LC_ALL=C ls -ld"))).toBe(
+			true,
+		);
+
+		spy.mockClear();
+		spy.mockResolvedValue({ stdout: "", stderr: "" });
+		await writeHaproxyTuning(
+			{ ...DEFAULT_HAPROXY_TUNING, maxconn: 15000 },
+			"srv-remote-1",
+		);
+		const writeCommands = spy.mock.calls.map((c) => c[1]);
+		expect(
+			writeCommands.some(
+				(cmd) => cmd.includes("base64 -d") && cmd.includes("wc -c"),
+			),
+		).toBe(true);
 	});
 });

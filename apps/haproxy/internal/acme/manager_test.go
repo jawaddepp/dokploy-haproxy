@@ -1,6 +1,8 @@
 package acme
 
 import (
+	"context"
+	"encoding/base64"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -180,7 +182,19 @@ func TestSyncRetainsLastGoodStoreOnUnexpectedTruncation(t *testing.T) {
 			"letsencrypt": {ACME: &config.ACMEConfig{Email: "ops@example.org", Storage: storePath}},
 		},
 	}
-	// Seed valid store with a real self-signed cert
+	dyn := config.NewDynamicConfig()
+	dyn.HTTP.Routers["r1@file"] = &config.HTTPRouter{
+		EntryPoints: []string{"websecure"},
+		Rule:        "Host(`alpha.example.org`)",
+		TLS:         &config.RouterTLS{CertResolver: "letsencrypt"},
+	}
+	dyn.HTTP.Routers["r2@file"] = &config.HTTPRouter{
+		EntryPoints: []string{"websecure"},
+		Rule:        "Host(`beta.example.org`)",
+		TLS:         &config.RouterTLS{CertResolver: "letsencrypt"},
+	}
+
+	// Generate a real self-signed cert/key pair and seed acme.json with 2 real certificates.
 	if err := os.MkdirAll(mgr.certsDir, 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -191,21 +205,74 @@ func TestSyncRetainsLastGoodStoreOnUnexpectedTruncation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	b64 := strings.TrimSpace(string(pemBytes))
-	_ = b64
-	// Seed lastGoodStores directly with a valid cert entry and verify 0-byte truncation is treated as degraded.
-	mgr.lastGoodStores[storePath] = traefikAcmeStore{
+	parts := strings.SplitN(string(pemBytes), "-----BEGIN EC PRIVATE KEY-----", 2)
+	if len(parts) != 2 {
+		t.Fatalf("expected combined cert+key in default.pem")
+	}
+	certB64 := base64.StdEncoding.EncodeToString([]byte(strings.TrimSpace(parts[0]) + "\n"))
+	keyB64 := base64.StdEncoding.EncodeToString([]byte("-----BEGIN EC PRIVATE KEY-----" + parts[1]))
+	initialStore := traefikAcmeStore{
 		"letsencrypt": {
-			Certificates: []*traefikStoredCert{{Domain: traefikDomain{Main: "keep.example.org"}}},
+			Certificates: []*traefikStoredCert{
+				{Domain: traefikDomain{Main: "alpha.example.org"}, Certificate: certB64, Key: keyB64},
+				{Domain: traefikDomain{Main: "beta.example.org"}, Certificate: certB64, Key: keyB64},
+			},
 		},
 	}
+	if err := saveAcmeStore(storePath, initialStore); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mgr.SyncStaticAndCustom(static, dyn); err != nil {
+		t.Fatalf("initial SyncStaticAndCustom failed: %v", err)
+	}
+	// Drain notifyCh from healthy initial sync.
+	select {
+	case <-mgr.notifyCh:
+	default:
+	}
+	if mgr.Summary().ACME != 2 {
+		t.Fatalf("expected 2 installed ACME certs, got %d", mgr.Summary().ACME)
+	}
+
+	// Unexpectedly truncate acme.json to 0 bytes.
 	if err := os.WriteFile(storePath, []byte{}, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := mgr.SyncStaticAndCustom(static, config.NewDynamicConfig()); err == nil {
-		t.Fatalf("expected degraded error when previously populated acme.json is unexpectedly truncated to 0 bytes")
+	if _, err := mgr.SyncStaticAndCustom(static, dyn); err == nil {
+		t.Fatalf("expected degraded error when previously populated acme.json is truncated to 0 bytes")
 	}
-	if _, ok := mgr.lastGoodStores[storePath]; !ok || len(mgr.lastGoodStores[storePath]["letsencrypt"].Certificates) != 1 {
-		t.Fatalf("expected lastGoodStores snapshot to be preserved after unexpected truncation")
+	if mgr.Summary().ACME != 2 {
+		t.Fatalf("expected both live ACME certs preserved during truncation, got %d", mgr.Summary().ACME)
+	}
+	// Degraded sync must NOT wake notifyCh.
+	select {
+	case <-mgr.notifyCh:
+		t.Fatalf("degraded SyncStaticAndCustom must not wake background ACME loop")
+	default:
+	}
+	// Background reconcileACME MUST also refuse to overwrite the truncated store.
+	mgr.reconcileACME(context.Background())
+	rawAfter, err := os.ReadFile(storePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rawAfter) != 0 {
+		t.Fatalf("reconcileACME must never overwrite truncated acme.json, got %q", string(rawAfter))
+	}
+}
+
+func TestAppendCrtListEntryPropagatesReadError(t *testing.T) {
+	dir := t.TempDir()
+	// Make crtListPath a directory so os.ReadFile returns EISDIR (non-ENOENT error).
+	badPath := filepath.Join(dir, "crt-list-dir")
+	if err := os.MkdirAll(badPath, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	mgr := NewManager(Options{
+		CertsDir:    filepath.Join(dir, "certs"),
+		CrtListPath: badPath,
+	})
+	if _, err := mgr.appendCrtListEntry(filepath.Join(dir, "certs", "a.pem"), []string{"a.example.org"}); err == nil {
+		t.Fatalf("expected appendCrtListEntry to propagate non-ENOENT read error")
 	}
 }

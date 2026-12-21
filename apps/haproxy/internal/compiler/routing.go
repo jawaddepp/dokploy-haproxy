@@ -69,8 +69,8 @@ func literalRoutes(clauses []rule.Clause) []mapRoute {
 
 func validMapHost(host string) bool {
 	// field(1,:) cannot return a colon, making it an unambiguous separator
-	// even for a malformed Host header. Never accept map comments or spaces.
-	return ValidateHostname(host) && !strings.Contains(host, ":")
+	// even for a malformed Host header. Never accept brackets, colons, map comments or spaces.
+	return ValidateHostname(host) && !strings.ContainsAny(host, ":[]")
 }
 
 type routeBlock struct {
@@ -106,7 +106,7 @@ func (p *routePlan) addRoutes(routes []mapRoute, backend string) {
 	}
 }
 
-func (p *routePlan) addACL(clauses []rule.Clause, lines []string, cond, backend string) {
+func (p *routePlan) addACL(clauses []rule.Clause, lines []string, conds []string, backend string) {
 	if hosts, ok := extractClauseConstrainedHosts(clauses); ok {
 		for _, h := range hosts {
 			p.blocked[h] = true
@@ -118,11 +118,17 @@ func (p *routePlan) addACL(clauses []rule.Clause, lines []string, cond, backend 
 	for _, line := range lines {
 		fmt.Fprintf(&sb, "    %s\n", line)
 	}
-	fmt.Fprintf(&sb, "    use_backend %s", backend)
-	if cond != "" {
-		fmt.Fprintf(&sb, " if %s", cond)
+	if len(conds) == 0 {
+		fmt.Fprintf(&sb, "    use_backend %s\n", backend)
+	} else {
+		for _, cond := range conds {
+			if cond == "" {
+				fmt.Fprintf(&sb, "    use_backend %s\n", backend)
+			} else {
+				fmt.Fprintf(&sb, "    use_backend %s if %s\n", backend, cond)
+			}
+		}
 	}
-	sb.WriteByte('\n')
 	p.blocks = append(p.blocks, routeBlock{acl: sb.String()})
 }
 

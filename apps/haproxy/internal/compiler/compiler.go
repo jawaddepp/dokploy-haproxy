@@ -332,7 +332,7 @@ func Compile(static *config.StaticConfig, dynamic *config.DynamicConfig, tuning 
 		epTCP := filterTCPRoutersForEP(tcpRouters, epName)
 
 		isHTTPS := isSecureEntryPoint(epName, ep, epHTTP)
-		hasTCPPassthrough := hasPassthroughTCPRouters(epTCP)
+		hasTCPPassthrough := hasValidPassthroughTCPRouters(epTCP, dynamic, reservedPanelHosts)
 
 		// Pure TCP entrypoint (no HTTP routers, has TCP routers)
 		if len(epHTTP) == 0 && len(epTCP) > 0 {
@@ -343,7 +343,10 @@ func Compile(static *config.StaticConfig, dynamic *config.DynamicConfig, tuning 
 		// Multiplexed TLS SNI passthrough + HTTPS HTTP frontend on same port (e.g. :443)
 		httpBindAddr := bindAddr
 		isSNIMultiplex := false
-		extProxyEnabled, trustedProxyProtocolIPs := extractExternalProxyProtocol(ep)
+		extProxyEnabled, trustedProxyProtocolIPs, invalidProxyIPs := extractExternalProxyProtocol(ep)
+		if len(invalidProxyIPs) > 0 {
+			res.Warnings = append(res.Warnings, fmt.Sprintf("entrypoint %s ignored invalid proxyProtocol.trustedIPs: %s", epName, strings.Join(invalidProxyIPs, ", ")))
+		}
 		if isHTTPS && hasTCPPassthrough {
 			sniSock := fmt.Sprintf("abns@%s_%s", opts.SNISocketPrefix, SafeID("sni", epName))
 			writeSNIMultiplexFrontend(&sb, &backendBlocks, compiledBackends, epName, bindAddr, sniSock, epTCP, dynamic, ep, limits, reservedPanelHosts, opts, res)
@@ -371,9 +374,9 @@ func Compile(static *config.StaticConfig, dynamic *config.DynamicConfig, tuning 
 		}
 
 		hasQUIC := false
-		// Suppress direct UDP QUIC when the entrypoint enforces external TCP PROXY protocol TrustedIPs,
-		// because UDP QUIC does not carry PROXY headers and would be rejected by trusted_proxy_protocol.
-		allowQUIC := http3Enabled && ep.HTTP3 != nil && len(trustedProxyProtocolIPs) == 0
+		// Suppress direct UDP QUIC whenever external TCP PROXY protocol is enabled (TrustedIPs or Insecure),
+		// because UDP QUIC does not carry PROXY headers. Internal SNI multiplexing keeps QUIC enabled.
+		allowQUIC := http3Enabled && ep.HTTP3 != nil && !extProxyEnabled
 		if isHTTPS {
 			fmt.Fprintf(&sb, "    bind %s%s%s ssl crt-list %s%s alpn h2,http/1.1 http-hardening dokploy\n", httpBindAddr, tfoOpt, proxyOpt, opts.CrtListPath, strictSNIOpt)
 			if allowQUIC {
@@ -570,6 +573,7 @@ func Compile(static *config.StaticConfig, dynamic *config.DynamicConfig, tuning 
 			})
 		}
 
+		usedReservedPanelGuard := false
 		for idx, sr := range epHTTP {
 			// A router with explicit TLS config must never be served in plaintext on a non-TLS entrypoint.
 			if !isHTTPS && sr.router.TLS != nil {
@@ -590,7 +594,7 @@ func Compile(static *config.StaticConfig, dynamic *config.DynamicConfig, tuning 
 				}
 			}
 			var clauses []rule.Clause
-			var cond string
+			var conds []string
 			var aclLines []string
 			if len(routes) > 0 {
 				if isUntrustedProvider && routesClaimReservedHost(routes, reservedPanelHosts) {
@@ -607,8 +611,18 @@ func Compile(static *config.StaticConfig, dynamic *config.DynamicConfig, tuning 
 					res.Warnings = append(res.Warnings, fmt.Sprintf("router %s (%s) skipped: cannot claim reserved Dokploy panel host", sr.name, sr.router.Provider))
 					continue
 				}
-				if routes = literalRoutes(clauses); len(routes) == 0 {
-					cond, aclLines, err = buildACLCondition(fmt.Sprintf("r%d", idx), clauses, false)
+				if routes = literalRoutes(clauses); len(routes) > 0 {
+					if isUntrustedProvider && routesClaimReservedHost(routes, reservedPanelHosts) {
+						res.Warnings = append(res.Warnings, fmt.Sprintf("router %s (%s) skipped: cannot claim reserved Dokploy panel host", sr.name, sr.router.Provider))
+						continue
+					}
+				} else {
+					extraGuard := ""
+					if isUntrustedProvider && len(reservedPanelHosts) > 0 && clausesNeedPanelHostGuard(clauses) {
+						extraGuard = "!__reserved_panel_host"
+						usedReservedPanelGuard = true
+					}
+					conds, aclLines, err = buildACLCondition(fmt.Sprintf("r%d", idx), clauses, false, extraGuard)
 					if err != nil {
 						res.Warnings = append(res.Warnings, fmt.Sprintf("router %s ACL error: %v", sr.name, err))
 						continue
@@ -629,9 +643,19 @@ func Compile(static *config.StaticConfig, dynamic *config.DynamicConfig, tuning 
 			if len(routes) > 0 {
 				plan.addRoutes(routes, beID)
 			} else {
-				plan.addACL(clauses, aclLines, cond, beID)
+				plan.addACL(clauses, aclLines, conds, beID)
 			}
 			res.RouterCount++
+		}
+		if usedReservedPanelGuard {
+			var resHosts []string
+			for h := range reservedPanelHosts {
+				if tok, err := EscapeToken(h); err == nil && tok != "" {
+					resHosts = append(resHosts, tok)
+				}
+			}
+			sort.Strings(resHosts)
+			writeChunkedHostACL(&sb, "__reserved_panel_host", resHosts, 32)
 		}
 		plan.write(&sb, acmeRule, strings.TrimRight(opts.MapsDir, "/")+"/"+feID, res)
 		sb.WriteString("    default_backend be_default_404\n\n")
@@ -866,7 +890,7 @@ func compileHTTPBackend(
 		needsRateStick = true
 		rateLimitMax = rt.HAProxy.RateLimitRate
 		if rt.HAProxy.RateLimitPeriod != "" {
-			ratePeriod = SanitizeDuration(rt.HAProxy.RateLimitPeriod, "10s")
+			ratePeriod = SanitizePositiveDuration(rt.HAProxy.RateLimitPeriod, "10s")
 		}
 	}
 	for _, item := range resolvedMWs {
@@ -878,7 +902,7 @@ func compileHTTPBackend(
 				rateLimitMax = item.mw.RateLimit.Burst
 			}
 			if item.mw.RateLimit.Period != "" {
-				ratePeriod = SanitizeDuration(item.mw.RateLimit.Period, "1s")
+				ratePeriod = SanitizePositiveDuration(item.mw.RateLimit.Period, "1s")
 			} else {
 				ratePeriod = "1s"
 			}
@@ -1025,52 +1049,7 @@ func compileHTTPBackend(
 		return nil
 	}
 
-	// PassHostHeader=false rewrites Host header to each target server's authority.
-	// When multiple distinct server authorities exist, select the target server deterministically via
-	// round-robin before rewriting Host and pin it via use-server so every backend receives its own Host.
-	var passHostUseServers []string
-	if svc.LoadBalancer != nil && svc.LoadBalancer.PassHostHeader != nil && !*svc.LoadBalancer.PassHostHeader {
-		distinctHosts := false
-		for i := 1; i < len(servers); i++ {
-			if servers[i].hostHeader != servers[0].hostHeader {
-				distinctHosts = true
-				break
-			}
-		}
-		if !distinctHosts || len(servers) == 1 {
-			if hostTok, err := EscapeLogFormatToken(servers[0].hostHeader); err == nil && hostTok != "" {
-				fmt.Fprintf(sb, "    http-request set-header Host %s\n", hostTok)
-			}
-		} else {
-			n := len(servers)
-			// HAProxy variable names only permit [A-Za-z0-9_.]; replace hyphens from SafeID.
-			rrVar := "proc." + strings.ReplaceAll(SafeID("rr", beID), "-", "_")
-			// Initialize proc.rr once so var(...),add(1),mod(n) evaluates cleanly on the first request,
-			// then resolve a concrete healthy target index into txn.srv so Host and use-server always match.
-			fmt.Fprintf(sb, "    http-request set-var(%s) int(0) unless { var(%s) -m found }\n", rrVar, rrVar)
-			fmt.Fprintf(sb, "    http-request set-var(txn.rr) var(%s),add(1),mod(%d)\n", rrVar, n)
-			fmt.Fprintf(sb, "    http-request set-var(%s) var(txn.rr)\n", rrVar)
-			for i := range servers {
-				fmt.Fprintf(sb, "    http-request set-var(txn.srv) int(%d) if { var(txn.rr) -m int eq %d } { srv_is_up(s%d) }\n", i, i, i)
-			}
-			for i := range servers {
-				fmt.Fprintf(sb, "    http-request set-var(txn.srv) int(%d) if !{ var(txn.srv) -m found } { srv_is_up(s%d) }\n", i, i)
-			}
-			// Fallback Host if all backend servers are currently down.
-			if hostTok, err := EscapeLogFormatToken(servers[0].hostHeader); err == nil && hostTok != "" {
-				fmt.Fprintf(sb, "    http-request set-header Host %s\n", hostTok)
-			}
-			for i, srv := range servers {
-				srvName := fmt.Sprintf("s%d", i)
-				if hostTok, err := EscapeLogFormatToken(srv.hostHeader); err == nil && hostTok != "" {
-					fmt.Fprintf(sb, "    http-request set-header Host %s if { var(txn.srv) -m int eq %d }\n", hostTok, i)
-					passHostUseServers = append(passHostUseServers, fmt.Sprintf("    use-server %s if { var(txn.srv) -m int eq %d }\n", srvName, i))
-				}
-			}
-		}
-	}
-
-	// Sticky cookie
+	// Resolve sticky cookie name before PassHostHeader=false so multi-server selection honors sticky sessions.
 	stickyCookieName := ""
 	if svc.LoadBalancer != nil && svc.LoadBalancer.Sticky != nil && svc.LoadBalancer.Sticky.Cookie != nil {
 		sc := svc.LoadBalancer.Sticky.Cookie
@@ -1099,6 +1078,52 @@ func compileHTTPBackend(
 		}
 	}
 
+	// PassHostHeader=false rewrites Host header to each target server's authority.
+	// When multiple distinct server authorities exist:
+	// - Disable redispatch so a connection failure on one server never sends its Host to another authority.
+	// - Honor sticky.cookie first when healthy, then select lock-free via rand(n) with srv_is_up fallback.
+	var passHostUseServers []string
+	if svc.LoadBalancer != nil && svc.LoadBalancer.PassHostHeader != nil && !*svc.LoadBalancer.PassHostHeader {
+		distinctHosts := false
+		for i := 1; i < len(servers); i++ {
+			if servers[i].hostHeader != servers[0].hostHeader {
+				distinctHosts = true
+				break
+			}
+		}
+		if !distinctHosts || len(servers) == 1 {
+			if hostTok, err := EscapeLogFormatToken(servers[0].hostHeader); err == nil && hostTok != "" {
+				fmt.Fprintf(sb, "    http-request set-header Host %s\n", hostTok)
+			}
+		} else {
+			n := len(servers)
+			sb.WriteString("    no option redispatch\n")
+			if stickyCookieName != "" {
+				for i := range servers {
+					fmt.Fprintf(sb, "    http-request set-var(txn.srv) int(%d) if { req.cook(%s) -m str -- s%d } { srv_is_up(s%d) }\n", i, stickyCookieName, i, i)
+				}
+			}
+			fmt.Fprintf(sb, "    http-request set-var(txn.rr) rand(%d) unless { var(txn.srv) -m found }\n", n)
+			for i := range servers {
+				fmt.Fprintf(sb, "    http-request set-var(txn.srv) int(%d) if !{ var(txn.srv) -m found } { var(txn.rr) -m int eq %d } { srv_is_up(s%d) }\n", i, i, i)
+			}
+			for i := range servers {
+				fmt.Fprintf(sb, "    http-request set-var(txn.srv) int(%d) if !{ var(txn.srv) -m found } { srv_is_up(s%d) }\n", i, i)
+			}
+			// Fallback Host if all backend servers are currently down.
+			if hostTok, err := EscapeLogFormatToken(servers[0].hostHeader); err == nil && hostTok != "" {
+				fmt.Fprintf(sb, "    http-request set-header Host %s\n", hostTok)
+			}
+			for i, srv := range servers {
+				srvName := fmt.Sprintf("s%d", i)
+				if hostTok, err := EscapeLogFormatToken(srv.hostHeader); err == nil && hostTok != "" {
+					fmt.Fprintf(sb, "    http-request set-header Host %s if { var(txn.srv) -m int eq %d }\n", hostTok, i)
+					passHostUseServers = append(passHostUseServers, fmt.Sprintf("    use-server %s if { var(txn.srv) -m int eq %d }\n", srvName, i))
+				}
+			}
+		}
+	}
+
 	// Health check
 	hasHealthCheck := false
 	hcInter := "10s"
@@ -1119,6 +1144,9 @@ func compileHTTPBackend(
 			hostHdr := hc.Hostname
 			if hostHdr == "" {
 				hostHdr = servers[0].host
+				if strings.Contains(hostHdr, ":") && !strings.HasPrefix(hostHdr, "[") {
+					hostHdr = "[" + hostHdr + "]"
+				}
 			}
 			if tok, err := EscapeToken(hostHdr); err == nil && tok != "" {
 				checkCmd += " hdr Host " + tok
@@ -1141,10 +1169,10 @@ func compileHTTPBackend(
 			sb.WriteString(checkCmd + "\n")
 			sb.WriteString("    http-check expect status 200-399\n")
 			if hc.Interval != "" {
-				hcInter = SanitizeDuration(hc.Interval, "10s")
+				hcInter = SanitizePositiveDuration(hc.Interval, "10s")
 			}
 			if hc.Timeout != "" {
-				fmt.Fprintf(sb, "    timeout check %s\n", SanitizeDuration(hc.Timeout, "5s"))
+				fmt.Fprintf(sb, "    timeout check %s\n", SanitizePositiveDuration(hc.Timeout, "5s"))
 			}
 		}
 	}
@@ -1191,7 +1219,13 @@ func compileHTTPBackend(
 			line += " proto h2"
 		}
 		if srv.weight > 0 || srv.hasWeight {
-			line += fmt.Sprintf(" weight %d", srv.weight)
+			w := srv.weight
+			if w < 0 {
+				w = 0
+			} else if w > 256 {
+				w = 256
+			}
+			line += fmt.Sprintf(" weight %d", w)
 		}
 		maxConn := *tuning.MaxServerConn
 		if svc.HAProxy != nil && svc.HAProxy.MaxConn > 0 {
@@ -1355,20 +1389,29 @@ func emitMiddlewareDirectives(
 
 	if mw.StripPrefix != nil && len(mw.StripPrefix.Prefixes) > 0 {
 		// Sort longest prefix first for deterministic matching; stop after first prefix match.
-		prefixes := append([]string(nil), mw.StripPrefix.Prefixes...)
-		sort.Slice(prefixes, func(i, j int) bool { return len(prefixes[i]) > len(prefixes[j]) })
+		seenPfx := make(map[string]bool, len(mw.StripPrefix.Prefixes))
 		var validPrefixes []string
-		for _, pfx := range prefixes {
+		for _, pfx := range mw.StripPrefix.Prefixes {
 			pfx = strings.TrimRight(strings.TrimSpace(pfx), "/")
-			if pfx != "" && pfx != "/" && !HasControlChars(pfx) {
+			if pfx != "" && pfx != "/" && !HasControlChars(pfx) && !seenPfx[pfx] {
+				seenPfx[pfx] = true
 				validPrefixes = append(validPrefixes, pfx)
 			}
 		}
+		sort.Slice(validPrefixes, func(i, j int) bool {
+			if len(validPrefixes[i]) != len(validPrefixes[j]) {
+				return len(validPrefixes[i]) > len(validPrefixes[j])
+			}
+			return validPrefixes[i] < validPrefixes[j]
+		})
 		multi := len(validPrefixes) > 1
 		// HAProxy variable names only permit [A-Za-z0-9_.]; replace hyphens from SafeID.
 		spVar := strings.ReplaceAll(SafeID("sp", mwName), "-", "_")
 		if multi {
-			// Select matching prefix index exclusively from the original path before rewriting headers/path,
+			// Clear any previous value so repeated invocations of the same StripPrefix middleware
+			// inside a Chain always evaluate against the current path rather than stale state.
+			fmt.Fprintf(sb, "    http-request unset-var(txn.%s)\n", spVar)
+			// Select matching prefix index exclusively from the current path before rewriting headers/path,
 			// so incoming client X-Forwarded-Prefix headers can never bypass prefix stripping.
 			for pIdx, pfx := range validPrefixes {
 				pfxTok, err2 := EscapeToken(pfx)
@@ -1625,12 +1668,24 @@ func emitHeadersMiddleware(sb *strings.Builder, mwName string, h *config.Headers
 					}
 				}
 				if len(escaped) > 0 {
-					fmt.Fprintf(sb, "    acl %s req.hdr(Origin) -m str -- %s\n", corsACL, strings.Join(escaped, " "))
+					for i := 0; i < len(escaped); i += 32 {
+						end := i + 32
+						if end > len(escaped) {
+							end = len(escaped)
+						}
+						fmt.Fprintf(sb, "    acl %s req.hdr(Origin) -m str -- %s\n", corsACL, strings.Join(escaped[i:end], " "))
+					}
 					matchedAny = true
 				}
 			}
 			if len(originRegexes) > 0 {
-				fmt.Fprintf(sb, "    acl %s req.hdr(Origin) -m reg -- %s\n", corsACL, strings.Join(originRegexes, " "))
+				for i := 0; i < len(originRegexes); i += 32 {
+					end := i + 32
+					if end > len(originRegexes) {
+						end = len(originRegexes)
+					}
+					fmt.Fprintf(sb, "    acl %s req.hdr(Origin) -m reg -- %s\n", corsACL, strings.Join(originRegexes[i:end], " "))
+				}
 				matchedAny = true
 			}
 			if matchedAny {
@@ -1722,7 +1777,7 @@ func writeTCPFrontend(
 		}
 		if node, err := rule.Parse(tr.router.Rule); err == nil {
 			if clauses, err := rule.ToDNF(node); err == nil {
-				if cond, _, err := buildACLCondition("probe", clauses, true); err == nil && cond != "" {
+				if conds, _, err := buildACLCondition("probe", clauses, true, ""); err == nil && len(conds) > 0 {
 					needsSNIInspect = true
 				}
 			}
@@ -1733,7 +1788,10 @@ func writeTCPFrontend(
 	fmt.Fprintf(sb, "frontend %s\n", feID)
 	sb.WriteString("    mode tcp\n")
 	sb.WriteString("    no log\n")
-	extProxyEnabled, trustedProxyProtocolIPs := extractExternalProxyProtocol(ep)
+	extProxyEnabled, trustedProxyProtocolIPs, invalidProxyIPs := extractExternalProxyProtocol(ep)
+	if len(invalidProxyIPs) > 0 {
+		res.Warnings = append(res.Warnings, fmt.Sprintf("tcp entrypoint %s ignored invalid proxyProtocol.trustedIPs: %s", epName, strings.Join(invalidProxyIPs, ", ")))
+	}
 	proxyOpt := ""
 	if extProxyEnabled {
 		proxyOpt = " accept-proxy"
@@ -1778,7 +1836,7 @@ func writeTCPFrontend(
 			compiled[beID] = true
 			res.TCPCount++
 		}
-		cond, acls, err := buildACLCondition(fmt.Sprintf("t%d", idx), clauses, !terminatesTLS)
+		conds, acls, err := buildACLCondition(fmt.Sprintf("t%d", idx), clauses, !terminatesTLS, "")
 		if err != nil {
 			res.Warnings = append(res.Warnings, fmt.Sprintf("tcp router %s ACL error: %v", tr.name, err))
 			continue
@@ -1786,13 +1844,15 @@ func writeTCPFrontend(
 		for _, line := range acls {
 			fmt.Fprintf(sb, "    %s\n", line)
 		}
-		if cond == "" {
+		if len(conds) == 0 {
 			if !hasDefault {
 				fmt.Fprintf(sb, "    default_backend %s\n", beID)
 				hasDefault = true
 			}
 		} else {
-			fmt.Fprintf(sb, "    use_backend %s if %s\n", beID, cond)
+			for _, cond := range conds {
+				fmt.Fprintf(sb, "    use_backend %s if %s\n", beID, cond)
+			}
 		}
 	}
 	sb.WriteString("\n")
@@ -1815,7 +1875,7 @@ func writeSNIMultiplexFrontend(
 	fmt.Fprintf(sb, "frontend %s\n", feID)
 	sb.WriteString("    mode tcp\n")
 	sb.WriteString("    no log\n")
-	extProxyEnabled, trustedProxyProtocolIPs := extractExternalProxyProtocol(ep)
+	extProxyEnabled, trustedProxyProtocolIPs, _ := extractExternalProxyProtocol(ep)
 	proxyOpt := ""
 	if extProxyEnabled {
 		proxyOpt = " accept-proxy"
@@ -1829,34 +1889,7 @@ func writeSNIMultiplexFrontend(
 	sb.WriteString("    tcp-request inspect-delay 5s\n")
 	sb.WriteString("    tcp-request content accept if { req_ssl_hello_type 1 }\n")
 
-	// Collect all trusted @file HTTP/TCP hosts and panel hosts so untrusted docker/swarm passthrough
-	// routers can never hijack :443 TLS traffic belonging to @file applications or Dokploy.
-	reservedFileSNIs := make(map[string]bool, len(reservedPanelHosts))
-	for h := range reservedPanelHosts {
-		reservedFileSNIs[h] = true
-	}
-	if dynamic != nil && dynamic.HTTP != nil {
-		for _, rt := range dynamic.HTTP.Routers {
-			if rt != nil && (rt.Provider == "" || rt.Provider == "file") {
-				for _, h := range rule.ExtractHosts(rt.Rule) {
-					if norm := NormalizeHostASCII(h); norm != "" {
-						reservedFileSNIs[norm] = true
-					}
-				}
-			}
-		}
-	}
-	if dynamic != nil && dynamic.TCP != nil {
-		for _, rt := range dynamic.TCP.Routers {
-			if rt != nil && (rt.Provider == "" || rt.Provider == "file") {
-				for _, h := range rule.ExtractHosts(rt.Rule) {
-					if norm := NormalizeHostASCII(h); norm != "" && norm != "*" {
-						reservedFileSNIs[norm] = true
-					}
-				}
-			}
-		}
-	}
+	reservedFileSNIs := collectReservedFileSNIs(dynamic, reservedPanelHosts)
 
 	for idx, tr := range routers {
 		if tr.router.TLS == nil || !tr.router.TLS.Passthrough {
@@ -1889,15 +1922,17 @@ func writeSNIMultiplexFrontend(
 			compiled[beID] = true
 			res.TCPCount++
 		}
-		cond, acls, err := buildACLCondition(fmt.Sprintf("sni%d", idx), clauses, true)
+		conds, acls, err := buildACLCondition(fmt.Sprintf("sni%d", idx), clauses, true, "")
 		if err != nil {
 			continue
 		}
 		for _, line := range acls {
 			fmt.Fprintf(sb, "    %s\n", line)
 		}
-		if cond != "" {
-			fmt.Fprintf(sb, "    use_backend %s if %s\n", beID, cond)
+		for _, cond := range conds {
+			if cond != "" {
+				fmt.Fprintf(sb, "    use_backend %s if %s\n", beID, cond)
+			}
 		}
 	}
 
@@ -1950,8 +1985,10 @@ func compileTCPBackend(sb *strings.Builder, beID string, rt *config.TCPRouter, d
 	return nil
 }
 
-// buildACLCondition turns a DNF clause list into HAProxy `acl` declarations and a single `if` expression.
-func buildACLCondition(prefix string, clauses []rule.Clause, isTCP bool) (string, []string, error) {
+// buildACLCondition turns a DNF clause list into chunked HAProxy `acl` declarations
+// and one or more `if` condition chunks split cleanly at OR boundaries so no line exceeds HAProxy's 64-word limit.
+// When extraGuard is non-empty, it is ANDed into every clause (including tautology clauses).
+func buildACLCondition(prefix string, clauses []rule.Clause, isTCP bool, extraGuard string) ([]string, []string, error) {
 	var aclLines []string
 	var orParts []string
 	aclCounter := 0
@@ -1959,9 +1996,9 @@ func buildACLCondition(prefix string, clauses []rule.Clause, isTCP bool) (string
 	for _, clause := range clauses {
 		var andParts []string
 		for _, lit := range clause {
-			expr, alwaysTrue, err := matcherToHAProxyACL(lit.Matcher, isTCP)
+			exprs, alwaysTrue, err := matcherToHAProxyACL(lit.Matcher, isTCP)
 			if err != nil {
-				return "", nil, err
+				return nil, nil, err
 			}
 			if alwaysTrue {
 				if lit.Negated {
@@ -1971,237 +2008,285 @@ func buildACLCondition(prefix string, clauses []rule.Clause, isTCP bool) (string
 			}
 			aclName := fmt.Sprintf("acl_%s_%d", prefix, aclCounter)
 			aclCounter++
-			aclLines = append(aclLines, fmt.Sprintf("acl %s %s", aclName, expr))
+			for _, expr := range exprs {
+				aclLines = append(aclLines, fmt.Sprintf("acl %s %s", aclName, expr))
+			}
 			if lit.Negated {
 				andParts = append(andParts, "!"+aclName)
 			} else {
 				andParts = append(andParts, aclName)
 			}
 		}
+		if extraGuard != "" {
+			andParts = append(andParts, extraGuard)
+		}
 		if len(andParts) == 0 {
 			// Tautology clause makes whole OR always true
-			return "", nil, nil
+			return nil, nil, nil
+		}
+		if len(andParts) > 50 {
+			return nil, nil, fmt.Errorf("route clause exceeds HAProxy ACL argument budget (%d terms)", len(andParts))
 		}
 		orParts = append(orParts, strings.Join(andParts, " "))
 	}
 
-	return strings.Join(orParts, " || "), aclLines, nil
+	// Pack OR clauses into chunks staying safely below HAProxy's 64-word parser limit
+	// (`use_backend <name> if` consumes 3 words; keep each condition chunk <= 44 words).
+	const maxCondWords = 44
+	var condChunks []string
+	var cur []string
+	curWords := 0
+	for _, part := range orParts {
+		w := len(strings.Fields(part))
+		addWords := w
+		if len(cur) > 0 {
+			addWords += 1 // "||"
+		}
+		if len(cur) > 0 && curWords+addWords > maxCondWords {
+			condChunks = append(condChunks, strings.Join(cur, " || "))
+			cur = []string{part}
+			curWords = w
+		} else {
+			cur = append(cur, part)
+			curWords += addWords
+		}
+	}
+	if len(cur) > 0 {
+		condChunks = append(condChunks, strings.Join(cur, " || "))
+	}
+	return condChunks, aclLines, nil
 }
 
-func matcherToHAProxyACL(m *rule.Node, isTCP bool) (string, bool, error) {
+func chunkACLValues(prefix string, vals []string) []string {
+	const chunkSize = 32
+	if len(vals) == 0 {
+		return nil
+	}
+	var out []string
+	for i := 0; i < len(vals); i += chunkSize {
+		end := i + chunkSize
+		if end > len(vals) {
+			end = len(vals)
+		}
+		out = append(out, prefix+strings.Join(vals[i:end], " "))
+	}
+	return out
+}
+
+func matcherToHAProxyACL(m *rule.Node, isTCP bool) ([]string, bool, error) {
 	name := strings.ToLower(m.Name)
 	switch name {
 	case "host":
 		if len(m.Args) == 0 {
-			return "", false, fmt.Errorf("Host() requires at least 1 argument")
+			return nil, false, fmt.Errorf("Host() requires at least 1 argument")
 		}
 		var vals []string
 		for _, a := range m.Args {
 			tok, err := EscapeToken(NormalizeHostASCII(a))
 			if err != nil {
-				return "", false, err
+				return nil, false, err
 			}
 			vals = append(vals, tok)
 		}
-		return "req.hdr(host),host_only,lower -m str -- " + strings.Join(vals, " "), false, nil
+		return chunkACLValues("req.hdr(host),host_only,lower -m str -- ", vals), false, nil
 
 	case "hostregexp":
 		if len(m.Args) == 0 {
-			return "", false, fmt.Errorf("HostRegexp() requires at least 1 argument")
+			return nil, false, fmt.Errorf("HostRegexp() requires at least 1 argument")
 		}
 		var vals []string
 		for _, a := range m.Args {
 			conv := rule.ConvertTraefikRegexp(strings.TrimSpace(a))
 			if _, rxErr := regexp.Compile(conv); rxErr != nil {
-				return "", false, fmt.Errorf("HostRegexp() invalid regex %q: %w", a, rxErr)
+				return nil, false, fmt.Errorf("HostRegexp() invalid regex %q: %w", a, rxErr)
 			}
 			tok, err := EscapeToken(conv)
 			if err != nil {
-				return "", false, err
+				return nil, false, err
 			}
 			vals = append(vals, tok)
 		}
-		return "req.hdr(host),host_only,lower -m reg -i -- " + strings.Join(vals, " "), false, nil
+		return chunkACLValues("req.hdr(host),host_only,lower -m reg -i -- ", vals), false, nil
 
 	case "hostsni":
 		if len(m.Args) == 0 {
-			return "", false, fmt.Errorf("HostSNI() requires at least 1 argument")
+			return nil, false, fmt.Errorf("HostSNI() requires at least 1 argument")
 		}
 		var vals []string
 		for _, a := range m.Args {
 			h := NormalizeHostASCII(a)
 			if h == "*" {
-				return "", true, nil
+				return nil, true, nil
 			}
 			tok, err := EscapeToken(h)
 			if err != nil {
-				return "", false, err
+				return nil, false, err
 			}
 			vals = append(vals, tok)
 		}
 		if isTCP {
-			return "req.ssl_sni -i -- " + strings.Join(vals, " "), false, nil
+			return chunkACLValues("req.ssl_sni -i -- ", vals), false, nil
 		}
-		return "ssl_fc_sni -i -- " + strings.Join(vals, " "), false, nil
+		return chunkACLValues("ssl_fc_sni -i -- ", vals), false, nil
 
 	case "hostsniregexp":
 		if len(m.Args) == 0 {
-			return "", false, fmt.Errorf("HostSNIRegexp() requires at least 1 argument")
+			return nil, false, fmt.Errorf("HostSNIRegexp() requires at least 1 argument")
 		}
 		var vals []string
 		for _, a := range m.Args {
 			conv := rule.ConvertTraefikRegexp(strings.TrimSpace(a))
 			if _, rxErr := regexp.Compile(conv); rxErr != nil {
-				return "", false, fmt.Errorf("HostSNIRegexp() invalid regex %q: %w", a, rxErr)
+				return nil, false, fmt.Errorf("HostSNIRegexp() invalid regex %q: %w", a, rxErr)
 			}
 			tok, err := EscapeToken(conv)
 			if err != nil {
-				return "", false, err
+				return nil, false, err
 			}
 			vals = append(vals, tok)
 		}
 		if isTCP {
-			return "req.ssl_sni -m reg -i -- " + strings.Join(vals, " "), false, nil
+			return chunkACLValues("req.ssl_sni -m reg -i -- ", vals), false, nil
 		}
-		return "ssl_fc_sni -m reg -i -- " + strings.Join(vals, " "), false, nil
+		return chunkACLValues("ssl_fc_sni -m reg -i -- ", vals), false, nil
 
 	case "pathprefix":
 		if len(m.Args) == 0 {
-			return "", false, fmt.Errorf("PathPrefix() requires at least 1 argument")
+			return nil, false, fmt.Errorf("PathPrefix() requires at least 1 argument")
 		}
 		var vals []string
 		for _, a := range m.Args {
 			if a == "/" {
-				return "", true, nil
+				return nil, true, nil
 			}
 			tok, err := EscapeToken(a)
 			if err != nil {
-				return "", false, err
+				return nil, false, err
 			}
 			vals = append(vals, tok)
 		}
-		return "path_beg -- " + strings.Join(vals, " "), false, nil
+		return chunkACLValues("path_beg -- ", vals), false, nil
 
 	case "path":
 		if len(m.Args) == 0 {
-			return "", false, fmt.Errorf("Path() requires at least 1 argument")
+			return nil, false, fmt.Errorf("Path() requires at least 1 argument")
 		}
 		var vals []string
 		for _, a := range m.Args {
 			tok, err := EscapeToken(a)
 			if err != nil {
-				return "", false, err
+				return nil, false, err
 			}
 			vals = append(vals, tok)
 		}
-		return "path -m str -- " + strings.Join(vals, " "), false, nil
+		return chunkACLValues("path -m str -- ", vals), false, nil
 
 	case "pathregexp":
 		if len(m.Args) == 0 {
-			return "", false, fmt.Errorf("PathRegexp() requires at least 1 argument")
+			return nil, false, fmt.Errorf("PathRegexp() requires at least 1 argument")
 		}
 		var vals []string
 		for _, a := range m.Args {
 			conv := rule.ConvertTraefikRegexp(a)
 			if _, rxErr := regexp.Compile(conv); rxErr != nil {
-				return "", false, fmt.Errorf("PathRegexp() invalid regex %q: %w", a, rxErr)
+				return nil, false, fmt.Errorf("PathRegexp() invalid regex %q: %w", a, rxErr)
 			}
 			tok, err := EscapeToken(conv)
 			if err != nil {
-				return "", false, err
+				return nil, false, err
 			}
 			vals = append(vals, tok)
 		}
-		return "path_reg -- " + strings.Join(vals, " "), false, nil
+		return chunkACLValues("path_reg -- ", vals), false, nil
 
 	case "method":
 		if len(m.Args) == 0 {
-			return "", false, fmt.Errorf("Method() requires at least 1 argument")
+			return nil, false, fmt.Errorf("Method() requires at least 1 argument")
 		}
 		var vals []string
 		for _, a := range m.Args {
 			tok, err := EscapeToken(strings.ToUpper(strings.TrimSpace(a)))
 			if err != nil {
-				return "", false, err
+				return nil, false, err
 			}
 			vals = append(vals, tok)
 		}
-		return "method -- " + strings.Join(vals, " "), false, nil
+		return chunkACLValues("method -- ", vals), false, nil
 
 	case "header", "headers":
 		if len(m.Args) != 2 || !ValidateHeaderName(m.Args[0]) {
-			return "", false, fmt.Errorf("Header(s)() requires valid header name and value")
+			return nil, false, fmt.Errorf("Header(s)() requires valid header name and value")
 		}
 		valTok, err := EscapeToken(m.Args[1])
 		if err != nil {
-			return "", false, err
+			return nil, false, err
 		}
-		return fmt.Sprintf("req.hdr(%s) -m str -- %s", m.Args[0], valTok), false, nil
+		return []string{fmt.Sprintf("req.hdr(%s) -m str -- %s", m.Args[0], valTok)}, false, nil
 
 	case "headerregexp", "headersregexp":
 		if len(m.Args) != 2 || !ValidateHeaderName(m.Args[0]) {
-			return "", false, fmt.Errorf("Header(s)Regexp() requires valid header name and regex")
+			return nil, false, fmt.Errorf("Header(s)Regexp() requires valid header name and regex")
 		}
 		if _, rxErr := regexp.Compile(m.Args[1]); rxErr != nil {
-			return "", false, fmt.Errorf("Header(s)Regexp() invalid regex %q: %w", m.Args[1], rxErr)
+			return nil, false, fmt.Errorf("Header(s)Regexp() invalid regex %q: %w", m.Args[1], rxErr)
 		}
 		valTok, err := EscapeToken(m.Args[1])
 		if err != nil {
-			return "", false, err
+			return nil, false, err
 		}
-		return fmt.Sprintf("req.hdr(%s) -m reg -- %s", m.Args[0], valTok), false, nil
+		return []string{fmt.Sprintf("req.hdr(%s) -m reg -- %s", m.Args[0], valTok)}, false, nil
 
 	case "query":
 		k, v, hasVal, err := parseQueryMatcherArgs(m.Args, true)
 		if err != nil {
-			return "", false, err
+			return nil, false, err
 		}
 		safeKey, err1 := SanitizeFetchArg(k)
 		if err1 != nil {
-			return "", false, fmt.Errorf("invalid Query() key: %w", err1)
+			return nil, false, fmt.Errorf("invalid Query() key: %w", err1)
 		}
 		if !hasVal {
-			return fmt.Sprintf("urlp(%s) -m found", safeKey), false, nil
+			return []string{fmt.Sprintf("urlp(%s) -m found", safeKey)}, false, nil
 		}
 		vTok, err2 := EscapeToken(v)
 		if err2 != nil {
-			return "", false, fmt.Errorf("invalid Query() value: %w", err2)
+			return nil, false, fmt.Errorf("invalid Query() value: %w", err2)
 		}
-		return fmt.Sprintf("urlp(%s) -m str -- %s", safeKey, vTok), false, nil
+		return []string{fmt.Sprintf("urlp(%s) -m str -- %s", safeKey, vTok)}, false, nil
 
 	case "queryregexp":
 		k, v, _, err := parseQueryMatcherArgs(m.Args, false)
 		if err != nil {
-			return "", false, err
+			return nil, false, err
 		}
 		safeKey, err1 := SanitizeFetchArg(k)
 		if err1 != nil {
-			return "", false, fmt.Errorf("invalid QueryRegexp() key: %w", err1)
+			return nil, false, fmt.Errorf("invalid QueryRegexp() key: %w", err1)
 		}
 		if _, rxErr := regexp.Compile(v); rxErr != nil {
-			return "", false, fmt.Errorf("QueryRegexp() invalid regex %q: %w", v, rxErr)
+			return nil, false, fmt.Errorf("QueryRegexp() invalid regex %q: %w", v, rxErr)
 		}
 		vTok, err2 := EscapeToken(v)
 		if err2 != nil {
-			return "", false, fmt.Errorf("invalid QueryRegexp() value: %w", err2)
+			return nil, false, fmt.Errorf("invalid QueryRegexp() value: %w", err2)
 		}
-		return fmt.Sprintf("urlp(%s) -m reg -- %s", safeKey, vTok), false, nil
+		return []string{fmt.Sprintf("urlp(%s) -m reg -- %s", safeKey, vTok)}, false, nil
 
 	case "clientip":
 		if len(m.Args) == 0 {
-			return "", false, fmt.Errorf("ClientIP() requires at least 1 argument")
+			return nil, false, fmt.Errorf("ClientIP() requires at least 1 argument")
 		}
 		var vals []string
 		for _, a := range m.Args {
 			if !ValidateIPOrCIDR(a) {
-				return "", false, fmt.Errorf("invalid IP/CIDR %q", a)
+				return nil, false, fmt.Errorf("invalid IP/CIDR %q", a)
 			}
 			vals = append(vals, strings.TrimSpace(a))
 		}
-		return "src " + strings.Join(vals, " "), false, nil
+		return chunkACLValues("src ", vals), false, nil
 
 	default:
-		return "", false, fmt.Errorf("unsupported matcher %q", m.Name)
+		return nil, false, fmt.Errorf("unsupported matcher %q", m.Name)
 	}
 }
 
@@ -2375,15 +2460,6 @@ func isSecureEntryPoint(epName string, ep *config.EntryPoint, routers []sortedRo
 	}
 	for _, sr := range routers {
 		if sr.router.TLS != nil {
-			return true
-		}
-	}
-	return false
-}
-
-func hasPassthroughTCPRouters(routers []sortedTCPRouter) bool {
-	for _, tr := range routers {
-		if tr.router.TLS != nil && tr.router.TLS.Passthrough {
 			return true
 		}
 	}
@@ -2734,19 +2810,78 @@ func writeChunkedHostACL(sb *strings.Builder, aclName string, hosts []string, ch
 	}
 }
 
-func extractExternalProxyProtocol(ep *config.EntryPoint) (enabled bool, trustedIPs []string) {
+func extractExternalProxyProtocol(ep *config.EntryPoint) (enabled bool, trustedIPs []string, invalidIPs []string) {
 	if ep == nil || ep.ProxyProtocol == nil {
-		return false, nil
+		return false, nil, nil
 	}
 	if ep.ProxyProtocol.Insecure {
-		return true, nil
+		return true, nil, nil
 	}
 	for _, cidr := range ep.ProxyProtocol.TrustedIPs {
 		if ValidateIPOrCIDR(cidr) {
 			trustedIPs = append(trustedIPs, strings.TrimSpace(cidr))
+		} else if strings.TrimSpace(cidr) != "" {
+			invalidIPs = append(invalidIPs, strings.TrimSpace(cidr))
 		}
 	}
-	return len(trustedIPs) > 0, trustedIPs
+	return len(trustedIPs) > 0, trustedIPs, invalidIPs
+}
+
+func collectReservedFileSNIs(dynamic *config.DynamicConfig, reservedPanelHosts map[string]bool) map[string]bool {
+	reservedFileSNIs := make(map[string]bool, len(reservedPanelHosts))
+	for h := range reservedPanelHosts {
+		reservedFileSNIs[h] = true
+	}
+	if dynamic != nil && dynamic.HTTP != nil {
+		for _, rt := range dynamic.HTTP.Routers {
+			if rt != nil && (rt.Provider == "" || rt.Provider == "file") {
+				for _, h := range rule.ExtractHosts(rt.Rule) {
+					if norm := NormalizeHostASCII(h); norm != "" {
+						reservedFileSNIs[norm] = true
+					}
+				}
+			}
+		}
+	}
+	if dynamic != nil && dynamic.TCP != nil {
+		for _, rt := range dynamic.TCP.Routers {
+			if rt != nil && (rt.Provider == "" || rt.Provider == "file") {
+				for _, h := range rule.ExtractHosts(rt.Rule) {
+					if norm := NormalizeHostASCII(h); norm != "" && norm != "*" {
+						reservedFileSNIs[norm] = true
+					}
+				}
+			}
+		}
+	}
+	return reservedFileSNIs
+}
+
+func hasValidPassthroughTCPRouters(routers []sortedTCPRouter, dynamic *config.DynamicConfig, reservedPanelHosts map[string]bool) bool {
+	var reservedFileSNIs map[string]bool
+	for _, tr := range routers {
+		if tr.router == nil || tr.router.TLS == nil || !tr.router.TLS.Passthrough {
+			continue
+		}
+		if tr.router.Provider != "docker" && tr.router.Provider != "swarm" {
+			return true
+		}
+		node, err := rule.Parse(tr.router.Rule)
+		if err != nil {
+			continue
+		}
+		clauses, err := rule.ToDNF(node)
+		if err != nil {
+			continue
+		}
+		if reservedFileSNIs == nil {
+			reservedFileSNIs = collectReservedFileSNIs(dynamic, reservedPanelHosts)
+		}
+		if validateUntrustedSNIPassthrough(clauses, reservedFileSNIs) == "" {
+			return true
+		}
+	}
+	return false
 }
 
 func collectReservedPanelHosts(dynamic *config.DynamicConfig) map[string]bool {
@@ -2786,6 +2921,25 @@ func routesClaimReservedHost(routes []mapRoute, reserved map[string]bool) bool {
 	return false
 }
 
+func clausesNeedPanelHostGuard(clauses []rule.Clause) bool {
+	if len(clauses) == 0 {
+		return true
+	}
+	for _, clause := range clauses {
+		hasPositiveHost := false
+		for _, lit := range clause {
+			if !lit.Negated && lit.Matcher != nil && strings.EqualFold(lit.Matcher.Name, "host") && len(lit.Matcher.Args) > 0 {
+				hasPositiveHost = true
+				break
+			}
+		}
+		if !hasPositiveHost {
+			return true
+		}
+	}
+	return false
+}
+
 func clausesClaimReservedHost(clauses []rule.Clause, reserved map[string]bool) bool {
 	if len(reserved) == 0 {
 		return false
@@ -2802,7 +2956,14 @@ func clausesClaimReservedHost(clauses []rule.Clause, reserved map[string]bool) b
 						return true
 					}
 				}
-			case "hostregexp":
+			case "hostsni":
+				for _, arg := range lit.Matcher.Args {
+					norm := NormalizeHostASCII(arg)
+					if norm == "*" || reserved[norm] {
+						return true
+					}
+				}
+			case "hostregexp", "hostsniregexp":
 				for _, arg := range lit.Matcher.Args {
 					conv := rule.ConvertTraefikRegexp(strings.TrimSpace(arg))
 					rx, err := regexp.Compile("(?i)" + conv)
@@ -2811,6 +2972,33 @@ func clausesClaimReservedHost(clauses []rule.Clause, reserved map[string]bool) b
 					}
 					for host := range reserved {
 						if rx.MatchString(host) {
+							return true
+						}
+					}
+				}
+			case "header", "headers":
+				if len(lit.Matcher.Args) == 2 && strings.EqualFold(strings.TrimSpace(lit.Matcher.Args[0]), "host") {
+					val := strings.TrimSpace(lit.Matcher.Args[1])
+					hostOnly := val
+					if h, _, err := net.SplitHostPort(val); err == nil {
+						if strings.Contains(h, ":") {
+							hostOnly = "[" + h + "]"
+						} else {
+							hostOnly = h
+						}
+					}
+					if reserved[NormalizeHostASCII(val)] || reserved[NormalizeHostASCII(hostOnly)] {
+						return true
+					}
+				}
+			case "headerregexp", "headersregexp":
+				if len(lit.Matcher.Args) == 2 && strings.EqualFold(strings.TrimSpace(lit.Matcher.Args[0]), "host") {
+					rx, err := regexp.Compile("(?i)" + strings.TrimSpace(lit.Matcher.Args[1]))
+					if err != nil {
+						return true
+					}
+					for host := range reserved {
+						if rx.MatchString(host) || rx.MatchString(host+":80") || rx.MatchString(host+":443") {
 							return true
 						}
 					}
@@ -2930,21 +3118,7 @@ func collectNonPanelConfiguredHosts(static *config.StaticConfig, dynamic *config
 	if dynamic == nil || dynamic.HTTP == nil {
 		return nil
 	}
-	panelHosts := make(map[string]bool)
-	for _, rt := range dynamic.HTTP.Routers {
-		if rt == nil || rt.Rule == "" {
-			continue
-		}
-		svcKey, svc, ok := config.ResolveServiceRef(dynamic.HTTP.Services, rt.Service, rt.Provider)
-		if !ok || !isDokployPanelBackend(svcKey, svc) {
-			continue
-		}
-		for _, h := range rule.ExtractHosts(rt.Rule) {
-			if norm := NormalizeHostASCII(h); norm != "" {
-				panelHosts[norm] = true
-			}
-		}
-	}
+	panelHosts := collectReservedPanelHosts(dynamic)
 
 	seen := make(map[string]bool)
 	var hosts []string
@@ -2952,9 +3126,11 @@ func collectNonPanelConfiguredHosts(static *config.StaticConfig, dynamic *config
 		if rt == nil || rt.Rule == "" {
 			continue
 		}
-		svcKey, svc, ok := config.ResolveServiceRef(dynamic.HTTP.Services, rt.Service, rt.Provider)
-		if ok && isDokployPanelBackend(svcKey, svc) {
-			continue
+		if rt.Provider == "" || rt.Provider == "file" {
+			svcKey, svc, ok := config.ResolveServiceRef(dynamic.HTTP.Services, rt.Service, rt.Provider)
+			if ok && isDokployPanelBackend(svcKey, svc) {
+				continue
+			}
 		}
 		for _, h := range rule.ExtractHosts(rt.Rule) {
 			norm := NormalizeHostASCII(h)

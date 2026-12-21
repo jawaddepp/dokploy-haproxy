@@ -4,7 +4,7 @@ import { applyWSSHandler } from "@trpc/server/adapters/ws";
 import { WebSocketServer } from "ws";
 import { appRouter } from "../api/root";
 import { createTRPCContext } from "../api/trpc";
-import { parseWssRequestUrl } from "./utils";
+import { handleWssConnection, parseWssRequestUrl } from "./utils";
 
 export const setupDrawerLogsWebSocketServer = (
 	server: http.Server<typeof http.IncomingMessage, typeof http.ServerResponse>,
@@ -39,7 +39,7 @@ export const setupDrawerLogsWebSocketServer = (
 		}
 	});
 
-	wssTerm.on("connection", async (ws, req) => {
+	handleWssConnection(wssTerm, "drawer-logs", async (ws, req) => {
 		const _url = parseWssRequestUrl(req);
 		if (!_url) {
 			ws.close(1008, "Invalid request URL");

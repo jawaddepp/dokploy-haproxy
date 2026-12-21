@@ -16,15 +16,32 @@ import (
 // This test can be cross-compiled with go test -c and run inside the pinned
 // HAProxy image. It uses a local fallback certificate and no external services.
 func TestHAProxy351(t *testing.T) {
+	requireVersion := strings.TrimSpace(os.Getenv("HAPROXY_REQUIRE_VERSION"))
+	if requireVersion == "" && os.Getenv("CI") == "true" {
+		requireVersion = strings.TrimSpace(os.Getenv("HAPROXY_VERSION"))
+		if requireVersion == "" {
+			requireVersion = "3.5.1"
+		}
+	}
 	binary, err := exec.LookPath("haproxy")
 	if err != nil {
+		if requireVersion != "" {
+			t.Fatalf("HAProxy %s is required in CI but binary is not on PATH", requireVersion)
+		}
 		t.Skip("HAProxy is not on PATH")
 	}
 	out, err := exec.Command(binary, "-v").CombinedOutput()
 	if err != nil {
 		t.Fatalf("haproxy -v: %v: %s", err, out)
 	}
-	if !strings.Contains(string(out), "version 3.5.1-") {
+	expectedPrefix := "version 3.5.1-"
+	if requireVersion != "" {
+		expectedPrefix = "version " + requireVersion + "-"
+	}
+	if !strings.Contains(string(out), expectedPrefix) {
+		if requireVersion != "" {
+			t.Fatalf("requires HAProxy %s, found %s", requireVersion, out)
+		}
 		t.Skipf("requires HAProxy 3.5.1, found %s", out)
 	}
 	t.Setenv("DOKPLOY_ENTRY_PATH", "LocalEntry123")
@@ -121,11 +138,13 @@ func TestHAProxy351(t *testing.T) {
 					cidrs[i] = fmt.Sprintf("10.1.%d.0/24", i)
 				}
 				dyn.HTTP.Middlewares["strip-api-v2"] = &config.HTTPMiddleware{StripPrefix: &config.StripPrefixMW{Prefixes: []string{"/api", "/v2"}}}
+				dyn.HTTP.Middlewares["strip-twice"] = &config.HTTPMiddleware{Chain: &config.ChainMW{Middlewares: []string{"strip-api-v2", "strip-api-v2"}}}
 				dyn.HTTP.Middlewares["allow60"] = &config.HTTPMiddleware{IPAllowList: &config.IPAllowListMW{SourceRange: cidrs}}
 				dyn.HTTP.Middlewares["redir8443"] = &config.HTTPMiddleware{RedirectScheme: &config.RedirectSchemeMW{Scheme: "https", Port: "8443", Permanent: true}}
 				dyn.HTTP.Services["multi"] = &config.HTTPService{
 					LoadBalancer: &config.HTTPLoadBalancer{
 						PassHostHeader: &passHost,
+						Sticky:         &config.StickyConfig{Cookie: &config.StickyCookie{Name: "SESSION"}},
 						Servers: []config.HTTPServer{
 							{URL: "http://127.0.0.1:9991"},
 							{URL: "http://127.0.0.2:9991"},
@@ -133,10 +152,24 @@ func TestHAProxy351(t *testing.T) {
 					},
 				}
 				dyn.HTTP.Routers["multi-web"] = &config.HTTPRouter{
-					Rule: "Host(\"multi.test\")", EntryPoints: []string{"web"}, Middlewares: []string{"strip-api-v2", "allow60"}, Service: "multi",
+					Rule: "Host(\"multi.test\")", EntryPoints: []string{"web"}, Middlewares: []string{"strip-twice", "allow60"}, Service: "multi",
 				}
 				dyn.HTTP.Routers["multi-tls"] = &config.HTTPRouter{
 					Rule: "Host(\"multi.test\")", EntryPoints: []string{"websecure"}, Middlewares: []string{"redir8443"}, Service: "multi", TLS: &config.RouterTLS{},
+				}
+				bigIPs := make([]string, 65)
+				for i := range bigIPs {
+					bigIPs[i] = fmt.Sprintf("`10.9.%d.1`", i)
+				}
+				bigOR := make([]string, 35)
+				for i := range bigOR {
+					bigOR[i] = fmt.Sprintf("PathRegexp(`^/route%d/`)", i)
+				}
+				dyn.HTTP.Routers["big-acl"] = &config.HTTPRouter{
+					Rule: fmt.Sprintf("ClientIP(%s)", strings.Join(bigIPs, ", ")), EntryPoints: []string{"web"}, Service: "ping@internal",
+				}
+				dyn.HTTP.Routers["big-or"] = &config.HTTPRouter{
+					Rule: strings.Join(bigOR, " || "), EntryPoints: []string{"web"}, Service: "ping@internal",
 				}
 				dyn.TCP.Services["sni"] = &config.TCPService{LoadBalancer: &config.TCPLoadBalancer{Servers: []config.TCPServer{{Address: "127.0.0.1:8443"}}}}
 				dyn.TCP.Routers["sni"] = &config.TCPRouter{EntryPoints: []string{"websecure"}, Rule: "HostSNI(\"sni.test\")", Service: "sni", TLS: &config.TCPRouterTLS{Passthrough: true}}

@@ -161,7 +161,12 @@ func (m *Manager) Summary() api.CertSummary {
 // Returns true if crt-list.txt changed (indicating HAProxy should reload or already had certs updated).
 func (m *Manager) SyncStaticAndCustom(static *config.StaticConfig, dynamic *config.DynamicConfig) (bool, error) {
 	m.mu.Lock()
-	defer m.mu.Unlock()
+	muLocked := true
+	defer func() {
+		if muLocked {
+			m.mu.Unlock()
+		}
+	}()
 
 	if err := os.MkdirAll(m.certsDir, 0o700); err != nil {
 		return false, err
@@ -295,44 +300,22 @@ func (m *Manager) SyncStaticAndCustom(static *config.StaticConfig, dynamic *conf
 
 	for _, storePath := range sortedStorages {
 		m.storeMu.Lock()
-		store, err := loadAcmeStoreStrict(storePath)
-		// Guard against a transient 0-byte/whitespace read on a previously populated acme.json
-		// (e.g. non-atomic external rewrite) while preserving normal empty-file bootstrap.
-		if err == nil && len(store) == 0 {
-			if prev, hadPrev := m.lastGoodStores[storePath]; hadPrev && len(prev) > 0 {
-				for attempt := 0; attempt < 3; attempt++ {
-					m.storeMu.Unlock()
-					time.Sleep(50 * time.Millisecond)
-					m.storeMu.Lock()
-					retryStore, retryErr := loadAcmeStoreStrict(storePath)
-					if retryErr != nil {
-						err = retryErr
-						break
-					}
-					if len(retryStore) > 0 {
-						store = retryStore
-						break
-					}
-				}
-				if err == nil && len(store) == 0 {
-					err = fmt.Errorf("unexpected empty/truncated acme store (previously held %d resolver entries)", len(prev))
-				}
-			}
-		}
-		m.storeMu.Unlock()
+		store, err := m.loadAcmeStoreGuardedLocked(storePath, true)
 		if err != nil {
-			// Retain previous valid store snapshot on transient read/JSON parse error so live customer TLS certs are NEVER evicted.
+			// Retain previous valid store snapshot on transient read/JSON parse/truncation error so live customer TLS certs are NEVER evicted.
 			storeDegraded = true
 			msg := fmt.Sprintf("unreadable acme store %s (retaining previous certificates): %v", storePath, err)
 			log.Printf("[acme] %s", msg)
 			syncErrMsgs = append(syncErrMsgs, msg)
 			prev, hasPrev := m.lastGoodStores[storePath]
+			m.storeMu.Unlock()
 			if !hasPrev {
 				continue
 			}
 			store = prev
 		} else {
 			m.lastGoodStores[storePath] = store
+			m.storeMu.Unlock()
 		}
 		resNames := make([]string, 0, len(store))
 		for rn := range store {
@@ -450,16 +433,22 @@ func (m *Manager) SyncStaticAndCustom(static *config.StaticConfig, dynamic *conf
 		m.lastCrtHash = hash
 	}
 
+	// Release m.mu before performing runtime socket I/O so status endpoints and ACME loop are never blocked.
+	pusher := m.pusher
+	crtListPath := m.crtListPath
+	m.mu.Unlock()
+	muLocked = false
+
 	// If existing cert file content rotated under the same filename (e.g. renewal serial 101 -> 202)
 	// while crt-list.txt remained textually identical, push live updates via Runtime API first
 	// and request a HAProxy reload whenever runtime push is unavailable or fails.
 	needsReload := crtListChanged
 	if anyPemChanged && !crtListChanged {
-		if m.pusher == nil || len(updatedCerts) == 0 {
+		if pusher == nil || len(updatedCerts) == 0 {
 			needsReload = true
 		} else {
 			for _, uc := range updatedCerts {
-				if pushErr := m.pusher.PushCertZeroReload(uc.path, m.crtListPath, uc.pemBytes, uc.sniNames); pushErr != nil {
+				if pushErr := pusher.PushCertZeroReload(uc.path, crtListPath, uc.pemBytes, uc.sniNames); pushErr != nil {
 					log.Printf("[acme] runtime cert update for %s failed (%v); requesting hitless reload", uc.path, pushErr)
 					needsReload = true
 					break
@@ -468,10 +457,12 @@ func (m *Manager) SyncStaticAndCustom(static *config.StaticConfig, dynamic *conf
 		}
 	}
 
-	// Wake background ACME loop to issue any missing certs
-	select {
-	case m.notifyCh <- struct{}{}:
-	default:
+	// Wake background ACME loop to issue any missing certs ONLY when store loaded cleanly.
+	if !storeDegraded {
+		select {
+		case m.notifyCh <- struct{}{}:
+		default:
+		}
 	}
 
 	if len(syncErrMsgs) > 0 {
@@ -551,7 +542,7 @@ func (m *Manager) reconcileACME(ctx context.Context) {
 			return entry.store, entry.err
 		}
 		m.storeMu.Lock()
-		st, err := loadAcmeStoreStrict(path)
+		st, err := m.loadAcmeStoreGuardedLocked(path, false)
 		m.storeMu.Unlock()
 		storeCache[path] = storeCacheEntry{store: st, err: err}
 		return st, err
@@ -596,7 +587,7 @@ func (m *Manager) reconcileACME(ctx context.Context) {
 
 func (m *Manager) obtainAndInstallCert(ctx context.Context, resolverName string, acmeCfg *config.ACMEConfig, mainDomain string, sans []string) error {
 	m.storeMu.Lock()
-	store, err := loadAcmeStoreStrict(acmeCfg.Storage)
+	store, err := m.loadAcmeStoreGuardedLocked(acmeCfg.Storage, false)
 	m.storeMu.Unlock()
 	if err != nil {
 		return fmt.Errorf("load acme store %s: %w", acmeCfg.Storage, err)
@@ -689,10 +680,10 @@ func (m *Manager) obtainAndInstallCert(ctx context.Context, resolverName string,
 		user.Registration = reg
 		rs.Account.Registration = reg
 		m.storeMu.Lock()
-		_ = withAcmeStoreLock(acmeCfg.Storage, func() error {
-			latestStore, loadErr := loadAcmeStoreStrict(acmeCfg.Storage)
+		accSaveErr := withAcmeStoreLock(acmeCfg.Storage, func() error {
+			latestStore, loadErr := m.loadAcmeStoreGuardedLocked(acmeCfg.Storage, false)
 			if loadErr != nil {
-				return fmt.Errorf("refusing to overwrite unreadable acme store: %w", loadErr)
+				return fmt.Errorf("refusing to overwrite unreadable/truncated acme store: %w", loadErr)
 			}
 			latestRS := latestStore[resolverName]
 			if latestRS == nil {
@@ -700,9 +691,16 @@ func (m *Manager) obtainAndInstallCert(ctx context.Context, resolverName string,
 				latestStore[resolverName] = latestRS
 			}
 			latestRS.Account = rs.Account
-			return saveAcmeStore(acmeCfg.Storage, latestStore)
+			if err := saveAcmeStore(acmeCfg.Storage, latestStore); err != nil {
+				return err
+			}
+			m.lastGoodStores[acmeCfg.Storage] = latestStore
+			return nil
 		})
 		m.storeMu.Unlock()
+		if accSaveErr != nil {
+			return fmt.Errorf("save acme account: %w", accSaveErr)
+		}
 	}
 
 	domains := append([]string{mainDomain}, sans...)
@@ -724,9 +722,9 @@ func (m *Manager) obtainAndInstallCert(ctx context.Context, resolverName string,
 	}
 	m.storeMu.Lock()
 	saveErr := withAcmeStoreLock(acmeCfg.Storage, func() error {
-		latestStore, loadErr := loadAcmeStoreStrict(acmeCfg.Storage)
+		latestStore, loadErr := m.loadAcmeStoreGuardedLocked(acmeCfg.Storage, false)
 		if loadErr != nil {
-			return fmt.Errorf("refusing to overwrite unreadable acme store: %w", loadErr)
+			return fmt.Errorf("refusing to overwrite unreadable/truncated acme store: %w", loadErr)
 		}
 		latestRS := latestStore[resolverName]
 		if latestRS == nil {
@@ -737,7 +735,11 @@ func (m *Manager) obtainAndInstallCert(ctx context.Context, resolverName string,
 			latestRS.Account = rs.Account
 		}
 		upsertStoredCert(latestRS, stored)
-		return saveAcmeStore(acmeCfg.Storage, latestStore)
+		if err := saveAcmeStore(acmeCfg.Storage, latestStore); err != nil {
+			return err
+		}
+		m.lastGoodStores[acmeCfg.Storage] = latestStore
+		return nil
 	})
 	m.storeMu.Unlock()
 	if saveErr != nil {
@@ -766,11 +768,17 @@ func (m *Manager) obtainAndInstallCert(ctx context.Context, resolverName string,
 			// HAProxy's runtime `set ssl cert` updates PEM bytes but keeps the old in-memory crt-list
 			// SNI filter. Perform a hitless reload so the new SANs take effect immediately.
 			if reloadErr := m.pusher.ForceReload(); reloadErr != nil {
+				m.mu.Lock()
+				m.lastCrtHash = ""
+				m.mu.Unlock()
 				return fmt.Errorf("reload for updated SANs failed: %w", reloadErr)
 			}
 		} else if pushErr := m.pusher.PushCertZeroReload(outPath, m.crtListPath, combined, sniNames); pushErr != nil {
 			log.Printf("[acme] runtime socket push failed (%v); falling back to hitless reload", pushErr)
 			if reloadErr := m.pusher.ForceReload(); reloadErr != nil {
+				m.mu.Lock()
+				m.lastCrtHash = ""
+				m.mu.Unlock()
 				return fmt.Errorf("push cert failed (%v) and fallback reload failed: %w", pushErr, reloadErr)
 			}
 		}
@@ -781,7 +789,10 @@ func (m *Manager) obtainAndInstallCert(ctx context.Context, resolverName string,
 func (m *Manager) appendCrtListEntry(certPath string, sniNames []string) (existingSNIChanged bool, err error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	raw, _ := os.ReadFile(m.crtListPath)
+	raw, readErr := os.ReadFile(m.crtListPath)
+	if readErr != nil && !os.IsNotExist(readErr) {
+		return false, fmt.Errorf("read crt-list %s: %w", m.crtListPath, readErr)
+	}
 	rawLines := strings.Split(strings.TrimSpace(string(raw)), "\n")
 	var lines []string
 	for _, l := range rawLines {
@@ -1348,6 +1359,33 @@ func buildDNSProvider(name string) (challenge.Provider, error) {
 	default:
 		return nil, fmt.Errorf("unsupported lightweight DNS provider %q (supported: cloudflare, digitalocean, hetzner, porkbun, namecheap, godaddy, duckdns, bunny, ovh, pdns, rfc2136, exec, httpreq)", name)
 	}
+}
+
+// loadAcmeStoreGuardedLocked reads acme.json with m.storeMu held and refuses unexpected
+// 0-byte/whitespace truncation whenever m.lastGoodStores previously held resolver entries,
+// while still allowing clean initial empty-file bootstrap.
+func (m *Manager) loadAcmeStoreGuardedLocked(storePath string, retryOnEmpty bool) (traefikAcmeStore, error) {
+	store, err := loadAcmeStoreStrict(storePath)
+	if err == nil && len(store) == 0 {
+		if prev, hadPrev := m.lastGoodStores[storePath]; hadPrev && len(prev) > 0 {
+			if retryOnEmpty {
+				for attempt := 0; attempt < 3; attempt++ {
+					m.storeMu.Unlock()
+					time.Sleep(50 * time.Millisecond)
+					m.storeMu.Lock()
+					retryStore, retryErr := loadAcmeStoreStrict(storePath)
+					if retryErr != nil {
+						return nil, retryErr
+					}
+					if len(retryStore) > 0 {
+						return retryStore, nil
+					}
+				}
+			}
+			return nil, fmt.Errorf("unexpected empty/truncated acme store (previously held %d resolver entries)", len(prev))
+		}
+	}
+	return store, err
 }
 
 // loadAcmeStoreStrict distinguishes a missing file (valid initial bootstrap: empty store, nil error)

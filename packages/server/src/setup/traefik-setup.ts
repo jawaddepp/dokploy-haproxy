@@ -112,26 +112,63 @@ const withForwardedProxyEnv = (
 	return list;
 };
 
-const isHostKernelLimitError = (error: unknown): boolean => {
+type KernelLimitKind = "sysctl" | "ulimit" | "both";
+
+const classifyHostKernelLimitError = (
+	error: unknown,
+): KernelLimitKind | null => {
 	const msg = error instanceof Error ? error.message : String(error);
-	return /rlimit|ulimit|sysctl|operation not permitted|not allowed/i.test(msg);
+	if (!/rlimit|ulimit|sysctl|operation not permitted|not allowed/i.test(msg)) {
+		return null;
+	}
+	const hasSysctl = /sysctl/i.test(msg);
+	const hasUlimit = /rlimit|ulimit|nofile/i.test(msg);
+	if (hasSysctl && !hasUlimit) return "sysctl";
+	if (hasUlimit && !hasSysctl) return "ulimit";
+	return "both";
 };
 
 const stripKernelLimitsFromContainerOptions = (
 	settings: ContainerCreateOptions,
+	kind: KernelLimitKind = "both",
 ): ContainerCreateOptions => ({
 	...settings,
 	HostConfig: settings.HostConfig
 		? {
 				...settings.HostConfig,
-				Ulimits: undefined,
-				Sysctls: undefined,
+				Ulimits:
+					kind === "ulimit" || kind === "both"
+						? undefined
+						: settings.HostConfig.Ulimits,
+				Sysctls:
+					kind === "sysctl" || kind === "both"
+						? undefined
+						: settings.HostConfig.Sysctls,
 			}
 		: undefined,
 });
 
+const nextContainerKernelFallback = (
+	settings: ContainerCreateOptions,
+	error: unknown,
+): ContainerCreateOptions | null => {
+	const kind = classifyHostKernelLimitError(error);
+	if (!kind) return null;
+	const hasUlimits = Boolean(settings.HostConfig?.Ulimits);
+	const hasSysctls = Boolean(settings.HostConfig?.Sysctls);
+	if (!hasUlimits && !hasSysctls) return null;
+	if (kind === "sysctl" && hasSysctls) {
+		return stripKernelLimitsFromContainerOptions(settings, "sysctl");
+	}
+	if (kind === "ulimit" && hasUlimits) {
+		return stripKernelLimitsFromContainerOptions(settings, "ulimit");
+	}
+	return stripKernelLimitsFromContainerOptions(settings, "both");
+};
+
 const stripKernelLimitsFromServiceOptions = (
 	settings: CreateServiceOptions,
+	kind: KernelLimitKind = "both",
 ): CreateServiceOptions => ({
 	...settings,
 	TaskTemplate:
@@ -142,12 +179,83 @@ const stripKernelLimitsFromServiceOptions = (
 					...settings.TaskTemplate,
 					ContainerSpec: {
 						...settings.TaskTemplate.ContainerSpec,
-						Ulimits: undefined,
-						Sysctls: undefined,
+						Ulimits:
+							kind === "ulimit" || kind === "both"
+								? undefined
+								: settings.TaskTemplate.ContainerSpec.Ulimits,
+						Sysctls:
+							kind === "sysctl" || kind === "both"
+								? undefined
+								: settings.TaskTemplate.ContainerSpec.Sysctls,
 					},
 				}
 			: settings.TaskTemplate,
 });
+
+const nextServiceKernelFallback = (
+	settings: CreateServiceOptions,
+	error: unknown,
+): CreateServiceOptions | null => {
+	const kind = classifyHostKernelLimitError(error);
+	if (!kind) return null;
+	const containerSpec =
+		settings.TaskTemplate && "ContainerSpec" in settings.TaskTemplate
+			? settings.TaskTemplate.ContainerSpec
+			: undefined;
+	const hasUlimits = Boolean(containerSpec?.Ulimits);
+	const hasSysctls = Boolean(containerSpec?.Sysctls);
+	if (!hasUlimits && !hasSysctls) return null;
+	if (kind === "sysctl" && hasSysctls) {
+		return stripKernelLimitsFromServiceOptions(settings, "sysctl");
+	}
+	if (kind === "ulimit" && hasUlimits) {
+		return stripKernelLimitsFromServiceOptions(settings, "ulimit");
+	}
+	return stripKernelLimitsFromServiceOptions(settings, "both");
+};
+
+const detectSwarmKernelLimitRejection = async (
+	docker: Awaited<ReturnType<typeof getRemoteDocker>>,
+	serviceName: string,
+	sinceMs: number,
+): Promise<Error | null> => {
+	if (typeof (docker as { listTasks?: unknown }).listTasks !== "function") {
+		return null;
+	}
+	for (let attempt = 0; attempt < 4; attempt++) {
+		await sleep(1000);
+		let tasks: Array<{
+			UpdatedAt?: string;
+			Status?: { State?: string; Err?: string };
+		}>;
+		try {
+			tasks = (await docker.listTasks({
+				filters: JSON.stringify({ service: [serviceName] }),
+			})) as typeof tasks;
+		} catch {
+			return null;
+		}
+		const recent = tasks.filter((task) => {
+			if (!task.UpdatedAt) return true;
+			const ts = Date.parse(task.UpdatedAt);
+			return Number.isNaN(ts) || ts >= sinceMs - 2000;
+		});
+		if (recent.some((task) => task.Status?.State === "running")) {
+			return null;
+		}
+		const rejected = recent.find(
+			(task) =>
+				(task.Status?.State === "rejected" ||
+					task.Status?.State === "failed") &&
+				task.Status?.Err &&
+				classifyHostKernelLimitError(task.Status.Err) !== null,
+		);
+		if (rejected?.Status?.Err) {
+			return new Error(rejected.Status.Err);
+		}
+	}
+	return null;
+};
 
 const recreateStandaloneTraefik = async ({
 	env,
@@ -247,34 +355,38 @@ const recreateStandaloneTraefik = async ({
 	let created: Container | undefined;
 	let movedAside = false;
 	let activeSettings = settings;
-	const createAndConnect = async (opts: ContainerCreateOptions) => {
+	const createOnly = async (opts: ContainerCreateOptions) => {
 		const container = await docker.createContainer(opts);
 		created = container;
+		return container;
+	};
+	const connectOtherNetworks = async (container: Container) => {
 		for (const [, endpoint] of otherNetworks) {
 			await docker.getNetwork(endpoint.NetworkID).connect({
 				Container: container.id,
 				EndpointConfig: { Aliases: endpoint.Aliases },
 			});
 		}
-		return container;
+	};
+	const createWithKernelFallback = async () => {
+		while (true) {
+			try {
+				return await createOnly(activeSettings);
+			} catch (createErr) {
+				const fallback = nextContainerKernelFallback(activeSettings, createErr);
+				if (!fallback) {
+					throw createErr;
+				}
+				activeSettings = fallback;
+			}
+		}
 	};
 	try {
 		// Created first so an interrupted update can be detected.
-		// Fall back gracefully without elevated ulimits/sysctls on restricted hosts (LXC/rootless/low fs.nr_open).
-		try {
-			created = await createAndConnect(activeSettings);
-		} catch (createErr) {
-			if (
-				(activeSettings.HostConfig?.Ulimits ||
-					activeSettings.HostConfig?.Sysctls) &&
-				isHostKernelLimitError(createErr)
-			) {
-				activeSettings = stripKernelLimitsFromContainerOptions(activeSettings);
-				created = await createAndConnect(activeSettings);
-			} else {
-				throw createErr;
-			}
-		}
+		// Fall back selectively (ulimits vs sysctls) on restricted hosts (LXC/rootless/low fs.nr_open)
+		// without retrying createContainer if a subsequent network.connect fails.
+		created = await createWithKernelFallback();
+		await connectOtherNetworks(created);
 		if (current) {
 			await docker
 				.getContainer(PREVIOUS_PROXY_CONTAINER_NAME)
@@ -286,21 +398,21 @@ const recreateStandaloneTraefik = async ({
 			await sleep(5000);
 		}
 		await created.rename({ name: containerName });
-		try {
-			await created.start();
-		} catch (startErr) {
-			if (
-				(activeSettings.HostConfig?.Ulimits ||
-					activeSettings.HostConfig?.Sysctls) &&
-				isHostKernelLimitError(startErr)
-			) {
-				await created.remove({ force: true }).catch(() => {});
-				activeSettings = stripKernelLimitsFromContainerOptions(activeSettings);
-				created = await createAndConnect(activeSettings);
-				await created.rename({ name: containerName });
+		while (true) {
+			try {
 				await created.start();
-			} else {
-				throw startErr;
+				break;
+			} catch (startErr) {
+				const fallback = nextContainerKernelFallback(activeSettings, startErr);
+				if (!fallback) {
+					throw startErr;
+				}
+				await created.remove({ force: true }).catch(() => {});
+				created = undefined;
+				activeSettings = fallback;
+				created = await createWithKernelFallback();
+				await connectOtherNetworks(created);
+				await created.rename({ name: containerName });
 			}
 		}
 		await waitUntilStable(created, proxyLabel);
@@ -569,58 +681,129 @@ export const initializeTraefikService = async ({
 		}
 	}
 
-	if (existing) {
-		const updateOpts = {
-			version: Number.parseInt(existing.Version.Index, 10),
-			...settings,
+	const dokployNetId = await docker
+		.getNetwork("dokploy-network")
+		.inspect()
+		.then((info: { Id?: string }) => info?.Id)
+		.catch(() => undefined);
+
+	const mergePreservedNetworks = (
+		base: CreateServiceOptions,
+		sourceNetworks?: Array<{ Target?: string; Aliases?: string[] }>,
+	): CreateServiceOptions => {
+		if (!sourceNetworks || sourceNetworks.length === 0) return base;
+		const extras = sourceNetworks.filter(
+			(net): net is { Target: string; Aliases?: string[] } =>
+				typeof net?.Target === "string" &&
+				net.Target.length > 0 &&
+				net.Target !== "dokploy-network" &&
+				net.Target !== dokployNetId,
+		);
+		if (extras.length === 0) return base;
+		return {
+			...base,
 			TaskTemplate: {
-				...settings.TaskTemplate,
-				ForceUpdate: (existing.Spec?.TaskTemplate?.ForceUpdate ?? 0) + 1,
+				...base.TaskTemplate,
+				Networks: [...(base.TaskTemplate?.Networks ?? []), ...extras],
 			},
 		};
-		try {
-			await service.update(updateOpts);
-		} catch (err) {
-			if ((proxyUlimits || proxySysctls) && isHostKernelLimitError(err)) {
-				const fallback = stripKernelLimitsFromServiceOptions(settings);
+	};
+
+	const reconcileSwarmRuntimeKernelRejection = async (
+		currentOpts: CreateServiceOptions,
+		sinceMs: number,
+	) => {
+		let activeOpts = currentOpts;
+		let checkSince = sinceMs;
+		while (true) {
+			const spec =
+				activeOpts.TaskTemplate && "ContainerSpec" in activeOpts.TaskTemplate
+					? activeOpts.TaskTemplate.ContainerSpec
+					: undefined;
+			if (!spec?.Ulimits && !spec?.Sysctls) return;
+			const rejection = await detectSwarmKernelLimitRejection(
+				docker,
+				appName,
+				checkSince,
+			);
+			if (!rejection) return;
+			const fallback = nextServiceKernelFallback(activeOpts, rejection);
+			if (!fallback) return;
+			const refreshed: any = await service.inspect();
+			activeOpts = fallback;
+			checkSince = Date.now();
+			await service.update({
+				version: Number.parseInt(refreshed.Version.Index, 10),
+				...activeOpts,
+				TaskTemplate: {
+					...activeOpts.TaskTemplate,
+					ForceUpdate: (refreshed.Spec?.TaskTemplate?.ForceUpdate ?? 0) + 1,
+				},
+			});
+		}
+	};
+
+	if (existing) {
+		let activeOpts = mergePreservedNetworks(
+			settings,
+			existing.Spec?.TaskTemplate?.Networks,
+		);
+		let versionIndex = Number.parseInt(existing.Version.Index, 10);
+		let forceUpdate = (existing.Spec?.TaskTemplate?.ForceUpdate ?? 0) + 1;
+		let sinceMs = Date.now();
+		while (true) {
+			try {
+				sinceMs = Date.now();
 				await service.update({
-					version: Number.parseInt(existing.Version.Index, 10),
-					...fallback,
+					version: versionIndex,
+					...activeOpts,
 					TaskTemplate: {
-						...fallback.TaskTemplate,
-						ForceUpdate: (existing.Spec?.TaskTemplate?.ForceUpdate ?? 0) + 1,
+						...activeOpts.TaskTemplate,
+						ForceUpdate: forceUpdate,
 					},
 				});
-			} else {
-				throw err;
+				break;
+			} catch (err) {
+				const fallback = nextServiceKernelFallback(activeOpts, err);
+				if (!fallback) {
+					throw err;
+				}
+				activeOpts = fallback;
 			}
 		}
+		await reconcileSwarmRuntimeKernelRejection(activeOpts, sinceMs);
 		console.log(`${proxyLabel} Updated ✅`);
 		return;
 	}
 
+	let legacyNetworks: Array<{ Target?: string; Aliases?: string[] }> | undefined;
 	// Remove legacy Swarm service before binding host ports 80/443 on the new HAProxy Swarm service.
 	if (appName !== LEGACY_TRAEFIK_CONTAINER_NAME) {
 		const legacy = docker.getService(LEGACY_TRAEFIK_CONTAINER_NAME);
-		const legacyExists = await legacy
-			.inspect()
-			.then(() => true)
-			.catch(() => false);
-		if (legacyExists) {
+		const legacyInfo: any = await legacy.inspect().catch(() => null);
+		if (legacyInfo) {
+			legacyNetworks = legacyInfo.Spec?.TaskTemplate?.Networks;
 			await legacy.remove();
 			await sleep(5000);
 		}
 	}
 
-	try {
-		await docker.createService(settings);
-	} catch (err) {
-		if ((proxyUlimits || proxySysctls) && isHostKernelLimitError(err)) {
-			await docker.createService(stripKernelLimitsFromServiceOptions(settings));
-		} else {
-			throw err;
+	let activeOpts = mergePreservedNetworks(settings, legacyNetworks);
+	let sinceMs = Date.now();
+	while (true) {
+		try {
+			sinceMs = Date.now();
+			await docker.createService(activeOpts);
+			break;
+		} catch (err) {
+			const fallback = nextServiceKernelFallback(activeOpts, err);
+			if (!fallback) {
+				throw err;
+			}
+			activeOpts = fallback;
 		}
 	}
+	await reconcileSwarmRuntimeKernelRejection(activeOpts, sinceMs);
 	console.log(`${proxyLabel} Started ✅`);
 };
 

@@ -320,9 +320,13 @@ func (m *Manager) Apply(cfgContent, hash string, maps map[string]string) (reload
 	// Snapshot active server IPs before SIGUSR2 so `init-addr last,libc,none` keeps IPs with zero DNS stall.
 	m.dumpServerState()
 
-	prevWorkerPID, _ := m.currentWorkerPID()
+	prevWorkerPID, gotPrevPID := m.currentWorkerPID()
 	m.mu.Lock()
 	wasRunning := m.cmd != nil && m.cmd.Process != nil
+	if wasRunning && !gotPrevPID && m.activeWorkerPID > 0 {
+		prevWorkerPID = m.activeWorkerPID
+		gotPrevPID = true
+	}
 	if !wasRunning {
 		if err := m.startLocked(); err != nil {
 			m.lastError = err.Error()
@@ -347,6 +351,12 @@ func (m *Manager) Apply(cfgContent, hash string, maps map[string]string) (reload
 		m.validationWarnings = valWarnings
 		m.mu.Unlock()
 	} else {
+		if !gotPrevPID || prevWorkerPID <= 0 {
+			m.lastError = "haproxy reload aborted: unable to verify active worker PID before SIGUSR2"
+			m.mu.Unlock()
+			restorePrevious()
+			return false, errors.New("haproxy reload aborted: unable to verify active worker PID before SIGUSR2")
+		}
 		// Hitless Master-Worker reload: HAProxy transfers listening FDs seamlessly via expose-fd listeners.
 		sigErr := m.cmd.Process.Signal(syscall.SIGUSR2)
 		if sigErr != nil {
@@ -503,12 +513,20 @@ func (m *Manager) ForceReload() error {
 	defer m.applyMu.Unlock()
 
 	m.dumpServerState()
-	prevPID, _ := m.currentWorkerPID()
+	prevPID, gotPrevPID := m.currentWorkerPID()
 
 	m.mu.Lock()
 	if m.cmd == nil || m.cmd.Process == nil {
 		m.mu.Unlock()
 		return errors.New("haproxy is not running")
+	}
+	if !gotPrevPID && m.activeWorkerPID > 0 {
+		prevPID = m.activeWorkerPID
+		gotPrevPID = true
+	}
+	if !gotPrevPID || prevPID <= 0 {
+		m.mu.Unlock()
+		return errors.New("haproxy force-reload aborted: unable to verify active worker PID")
 	}
 	if err := m.cmd.Process.Signal(syscall.SIGUSR2); err != nil {
 		m.mu.Unlock()
@@ -639,6 +657,7 @@ func (m *Manager) Supervise(ctx context.Context) {
 		}
 		m.applyMu.Lock()
 		m.mu.Lock()
+		restarted := false
 		if m.cmd == nil && m.lastHash != "" {
 			log.Printf("[haproxy] master process down; restarting with last known good config")
 			if err := m.startLocked(); err != nil {
@@ -648,12 +667,20 @@ func (m *Manager) Supervise(ctx context.Context) {
 					backoff *= 2
 				}
 			} else {
+				restarted = true
 				backoff = 1 * time.Second
 			}
 		} else {
 			backoff = 1 * time.Second
 		}
 		m.mu.Unlock()
+		if restarted {
+			if pid, ok := m.waitForWorkerActivation(0, 4*time.Second); ok {
+				m.mu.Lock()
+				m.activeWorkerPID = pid
+				m.mu.Unlock()
+			}
+		}
 		m.applyMu.Unlock()
 	}
 }
@@ -750,7 +777,14 @@ func (m *Manager) PushCertZeroReload(certPath, crtListPath string, pemBytes []by
 		return fmt.Errorf("commit ssl cert failed: %s", strings.TrimSpace(commitOut))
 	}
 
-	if !alreadyExists {
+	needCrtListAdd := !alreadyExists
+	if alreadyExists {
+		// Verify runtime crt-list membership in case a previous call committed the cert slot but failed to add it.
+		if listOut, listErr := m.RuntimeCommand("show ssl crt-list " + crtListPath); listErr == nil && !strings.Contains(listOut, certPath) {
+			needCrtListAdd = true
+		}
+	}
+	if needCrtListAdd {
 		line := certPath
 		if len(sniDomains) > 0 {
 			line += " " + strings.Join(sniDomains, " ")

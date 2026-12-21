@@ -26,6 +26,7 @@ import {
 	TRAEFIK_SSL_PORT,
 	TRAEFIK_VERSION,
 } from "@dokploy/server/setup/traefik-setup";
+import { quote } from "shell-quote";
 import slug from "slugify";
 import { Client } from "ssh2";
 import { recreateDirectory } from "../utils/filesystem/directory";
@@ -810,23 +811,29 @@ export const installRClone = () => `
 
 export const createTraefikInstance = () => {
 	const proxyImage = getProxyImageName();
+	const quotedProxyImage = quote([proxyImage]);
 	const proxyName = PROXY_CONTAINER_NAME;
 	const proxyLabel = PROXY_ENGINE === "haproxy" ? "HAProxy" : "Traefik";
 	const proxyVersion =
 		PROXY_ENGINE === "haproxy" ? HAPROXY_VERSION : TRAEFIK_VERSION;
 	const command = `
 		# Pre-verify/pull proxy image BEFORE stopping any existing proxy so failures never leave the server without a proxy.
-		if ! $SUDO_CMD docker image inspect "${proxyImage}" > /dev/null 2>&1; then
-			$SUDO_CMD docker pull "${proxyImage}"
+		if ! $SUDO_CMD docker image inspect ${quotedProxyImage} > /dev/null 2>&1; then
+			$SUDO_CMD docker pull ${quotedProxyImage}
 		fi
 
-	    # Migrate legacy Swarm service if present
+		DOKPLOY_NET_ID=$($SUDO_CMD docker network inspect --format '{{.Id}}' dokploy-network 2>/dev/null || true)
+		EXTRA_PROXY_NETS=""
+
+	    # Migrate legacy Swarm service if present (preserving any extra user networks)
 		if $SUDO_CMD docker service inspect dokploy-traefik > /dev/null 2>&1; then
+			EXTRA_PROXY_NETS="$EXTRA_PROXY_NETS $($SUDO_CMD docker service inspect --format '{{range .Spec.TaskTemplate.Networks}}{{.Target}} {{end}}' dokploy-traefik 2>/dev/null || true)"
 			echo "Migrating legacy Traefik service to standalone ${proxyLabel}..."
 			$SUDO_CMD docker service rm dokploy-traefik
 			sleep 8
 		fi
 		if $SUDO_CMD docker service inspect ${proxyName} > /dev/null 2>&1; then
+			EXTRA_PROXY_NETS="$EXTRA_PROXY_NETS $($SUDO_CMD docker service inspect --format '{{range .Spec.TaskTemplate.Networks}}{{.Target}} {{end}}' ${proxyName} 2>/dev/null || true)"
 			echo "Migrating ${proxyLabel} service to Standalone..."
 			$SUDO_CMD docker service rm ${proxyName}
 			sleep 8
@@ -835,6 +842,7 @@ export const createTraefikInstance = () => {
 		${
 			proxyName !== LEGACY_TRAEFIK_CONTAINER_NAME
 				? `if $SUDO_CMD docker container inspect ${LEGACY_TRAEFIK_CONTAINER_NAME} > /dev/null 2>&1; then
+			EXTRA_PROXY_NETS="$EXTRA_PROXY_NETS $($SUDO_CMD docker inspect --format '{{range $k, $v := .NetworkSettings.Networks}}{{if ne $k "dokploy-network"}}{{$k}} {{end}}{{end}}' ${LEGACY_TRAEFIK_CONTAINER_NAME} 2>/dev/null || true)"
 			echo "Stopping legacy ${LEGACY_TRAEFIK_CONTAINER_NAME} container before starting ${proxyName}..."
 			$SUDO_CMD docker stop ${LEGACY_TRAEFIK_CONTAINER_NAME} >/dev/null 2>&1 || true
 			$SUDO_CMD docker rm ${LEGACY_TRAEFIK_CONTAINER_NAME} >/dev/null 2>&1 || true
@@ -851,43 +859,55 @@ export const createTraefikInstance = () => {
 			fi
 		else
 			# Create the ${proxyName} container directly on dokploy-network with both proxy aliases.
-			# Build arguments via POSIX positional parameters (no eval) so sysctl values with spaces stay intact.
-			set -- -d \\
-				--name ${proxyName} \\
-				--restart always \\
-				--network dokploy-network \\
-				--network-alias ${HAPROXY_CONTAINER_NAME} \\
-				--network-alias ${LEGACY_TRAEFIK_CONTAINER_NAME} \\
-				-v /etc/dokploy/traefik/traefik.yml:/etc/traefik/traefik.yml \\
-				-v /etc/dokploy/traefik/dynamic:/etc/dokploy/traefik/dynamic \\
-				-v /var/run/docker.sock:/var/run/docker.sock \\
-				-p ${TRAEFIK_SSL_PORT}:${TRAEFIK_SSL_PORT} \\
-				-p ${TRAEFIK_PORT}:${TRAEFIK_PORT} \\
-				-p ${TRAEFIK_HTTP3_PORT}:${TRAEFIK_HTTP3_PORT}/udp
-			${
-				PROXY_ENGINE === "haproxy" && HAPROXY_NOFILE > 0
-					? `for cand in ${HAPROXY_NOFILE} 524288 262144 65536; do
-				if $SUDO_CMD docker run --rm --entrypoint /bin/true --ulimit "nofile=\${cand}:\${cand}" "${proxyImage}" >/dev/null 2>&1; then
-					set -- --ulimit "nofile=\${cand}:\${cand}" "$@"
-					break
-				fi
-			done`
-					: ""
-			}
-			${
-				PROXY_ENGINE === "haproxy" &&
-				Object.keys(HAPROXY_CONTAINER_SYSCTLS).length > 0
-					? `if [ "\${DOKPLOY_SKIP_SYSCTL:-0}" != "1" ]; then
-				${Object.entries(HAPROXY_CONTAINER_SYSCTLS)
-					.map(
-						([k, v]) =>
-							`if $SUDO_CMD docker run --rm --entrypoint /bin/true --sysctl "${k}=${v}" "${proxyImage}" >/dev/null 2>&1; then set -- --sysctl "${k}=${v}" "$@"; fi`,
-					)
-					.join("\n\t\t\t\t")}
-			fi`
-					: ""
-			}
-			$SUDO_CMD docker run "$@" "${proxyImage}"
+			# Build arguments via POSIX positional parameters in a subshell (no eval, no parent $@ mutation) so sysctl values with spaces stay intact.
+			(
+				set -- -d \\
+					--name ${proxyName} \\
+					--restart always \\
+					--network dokploy-network \\
+					--network-alias ${HAPROXY_CONTAINER_NAME} \\
+					--network-alias ${LEGACY_TRAEFIK_CONTAINER_NAME} \\
+					-v /etc/dokploy/traefik/traefik.yml:/etc/traefik/traefik.yml \\
+					-v /etc/dokploy/traefik/dynamic:/etc/dokploy/traefik/dynamic \\
+					-v /var/run/docker.sock:/var/run/docker.sock \\
+					-p ${TRAEFIK_SSL_PORT}:${TRAEFIK_SSL_PORT} \\
+					-p ${TRAEFIK_PORT}:${TRAEFIK_PORT} \\
+					-p ${TRAEFIK_HTTP3_PORT}:${TRAEFIK_HTTP3_PORT}/udp
+				${
+					PROXY_ENGINE === "haproxy" && HAPROXY_NOFILE > 0
+						? `for cand in ${HAPROXY_NOFILE} 524288 262144 65536; do
+					if [ "$cand" -gt ${HAPROXY_NOFILE} ] 2>/dev/null; then
+						continue
+					fi
+					if $SUDO_CMD docker run --rm --entrypoint /bin/true --ulimit "nofile=\${cand}:\${cand}" ${quotedProxyImage} >/dev/null 2>&1; then
+						set -- --ulimit "nofile=\${cand}:\${cand}" "$@"
+						break
+					fi
+				done`
+						: ""
+				}
+				${
+					PROXY_ENGINE === "haproxy" &&
+					Object.keys(HAPROXY_CONTAINER_SYSCTLS).length > 0
+						? `if [ "\${DOKPLOY_SKIP_SYSCTL:-0}" != "1" ]; then
+					${Object.entries(HAPROXY_CONTAINER_SYSCTLS)
+						.map(
+							([k, v]) =>
+								`if $SUDO_CMD docker run --rm --entrypoint /bin/true --sysctl "${k}=${v}" ${quotedProxyImage} >/dev/null 2>&1; then set -- --sysctl "${k}=${v}" "$@"; fi`,
+						)
+						.join("\n\t\t\t\t\t")}
+				fi`
+						: ""
+				}
+				$SUDO_CMD docker run "$@" ${quotedProxyImage}
+			)
+
+			EXTRA_PROXY_NETS="$(printf '%s\\n' $EXTRA_PROXY_NETS | awk -v skip_id="$DOKPLOY_NET_ID" 'NF && $0 != "dokploy-network" && $0 != skip_id && !seen[$0]++')"
+			if [ -n "$EXTRA_PROXY_NETS" ]; then
+				for net_name in $EXTRA_PROXY_NETS; do
+					$SUDO_CMD docker network connect "$net_name" ${proxyName} >/dev/null 2>&1 || true
+				done
+			fi
 
 			echo "${proxyLabel} version ${proxyVersion} installed ✅"
 		fi

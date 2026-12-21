@@ -110,9 +110,38 @@ func TestWatcherRejectsInvalidServerSchemeAndBracketsIPv6(t *testing.T) {
 					"traefik.enable": "true",
 					"traefik.http.routers.good.rule": "Host(` + "`good.test`" + `)",
 					"traefik.http.services.good.loadbalancer.server.scheme": "H2C",
-					"traefik.http.services.good.loadbalancer.server.port": "9000"
+					"traefik.http.services.good.loadbalancer.server.port": "9000",
+					"traefik.tcp.routers.goodtcp.rule": "HostSNI(` + "`tcp.test`" + `)",
+					"traefik.tcp.services.goodtcp.loadbalancer.server.port": "5432"
 				},
 				"NetworkSettings": {"Networks": {"dokploy-network": {"GlobalIPv6Address": "fd00::10"}}}
+			}
+		]`))
+	})
+	mux.HandleFunc("/services", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`[
+			{
+				"ID": "svc-internal",
+				"Spec": {
+					"Name": "secret-db",
+					"Labels": {
+						"traefik.enable": "true",
+						"traefik.http.routers.secret.rule": "Host(` + "`secret.test`" + `)"
+					},
+					"TaskTemplate": {"Networks": [{"Target": "net-int-id"}]}
+				}
+			},
+			{
+				"ID": "svc-public",
+				"Spec": {
+					"Name": "public-api",
+					"Labels": {
+						"traefik.enable": "true",
+						"traefik.http.routers.pub.rule": "Host(` + "`pub.test`" + `)"
+					},
+					"TaskTemplate": {"Networks": [{"Target": "net-pub-id"}]}
+				}
 			}
 		]`))
 	})
@@ -129,7 +158,21 @@ func TestWatcherRejectsInvalidServerSchemeAndBracketsIPv6(t *testing.T) {
 		SocketPath:     sock,
 		DefaultNetwork: "dokploy-network",
 		EnableDocker:   true,
+		EnableSwarm:    true,
 	})
+	// Serve both public and internal networks from /networks
+	mux2 := http.NewServeMux()
+	mux2.HandleFunc("/networks", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`[
+			{"Id":"net-pub-id","Name":"dokploy-network","Internal":false},
+			{"Id":"net-int-id","Name":"db-internal","Internal":true}
+		]`))
+	})
+	mux2.HandleFunc("/containers/json", mux.ServeHTTP)
+	mux2.HandleFunc("/services", mux.ServeHTTP)
+	srv.Handler = mux2
+
 	dyn, errs := w.Discover(context.Background())
 	if len(errs) != 0 {
 		t.Fatalf("unexpected errors: %v", errs)
@@ -143,5 +186,15 @@ func TestWatcherRejectsInvalidServerSchemeAndBracketsIPv6(t *testing.T) {
 	}
 	if got := goodSvc.LoadBalancer.Servers[0].URL; got != "h2c://[fd00::10]:9000" {
 		t.Fatalf("expected h2c://[fd00::10]:9000, got %q", got)
+	}
+	goodTCP := dyn.TCP.Services["goodtcp@docker"]
+	if goodTCP == nil || goodTCP.LoadBalancer == nil || len(goodTCP.LoadBalancer.Servers) != 1 || goodTCP.LoadBalancer.Servers[0].Address != "[fd00::10]:5432" {
+		t.Fatalf("expected bracketed IPv6 TCP server [fd00::10]:5432, got %+v", goodTCP)
+	}
+	if _, leaked := dyn.HTTP.Routers["secret@swarm"]; leaked {
+		t.Fatalf("Swarm service on internal:true network must never be exposed")
+	}
+	if _, ok := dyn.HTTP.Routers["pub@swarm"]; !ok {
+		t.Fatalf("expected Swarm service on dokploy-network to be discovered")
 	}
 }

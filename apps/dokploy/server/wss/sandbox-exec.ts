@@ -13,7 +13,22 @@ import { type RawData, type WebSocket, WebSocketServer } from "ws";
 import { z } from "zod";
 import { apiExecSandbox, SANDBOX_DEFAULTS } from "@/server/db/schema";
 import { hasPlanOverWss, isSignInBlockedOverWss } from "./plan";
-import { auditWssConnection, parseWssRequestUrl } from "./utils";
+import {
+	auditWssConnection,
+	handleWssConnection,
+	parseWssRequestUrl,
+} from "./utils";
+
+const MAX_PENDING_MESSAGES = 16;
+const MAX_PENDING_BYTES = 64 * 1024;
+
+const rawDataByteLength = (raw: RawData): number => {
+	if (Buffer.isBuffer(raw)) return raw.byteLength;
+	if (Array.isArray(raw)) {
+		return raw.reduce((total, chunk) => total + chunk.byteLength, 0);
+	}
+	return raw.byteLength;
+};
 
 const execMessage = apiExecSandbox.omit({ sandboxId: true }).extend({
 	type: z.literal("exec"),
@@ -48,7 +63,7 @@ export const setupSandboxExecWebSocketServer = (
 		}
 	});
 
-	wss.on("connection", async (ws, req) => {
+	handleWssConnection(wss, "sandbox-exec", async (ws, req) => {
 		const url = parseWssRequestUrl(req);
 		if (!url) {
 			ws.close(1008, "Invalid request URL");
@@ -119,6 +134,9 @@ export const setupSandboxExecWebSocketServer = (
 					ws.close(4003, "Not authorized");
 					return;
 				}
+				if (ws.readyState !== ws.OPEN) {
+					return;
+				}
 				const { sandbox } = access;
 				execAudit = {
 					source: "wss",
@@ -176,8 +194,24 @@ export const setupSandboxExecWebSocketServer = (
 
 		let authorized = false;
 		const pending: RawData[] = [];
+		let pendingBytes = 0;
+		ws.once("close", () => {
+			pending.length = 0;
+			pendingBytes = 0;
+		});
 		ws.on("message", (raw) => {
 			if (!authorized) {
+				const size = rawDataByteLength(raw);
+				if (
+					pending.length >= MAX_PENDING_MESSAGES ||
+					pendingBytes + size > MAX_PENDING_BYTES
+				) {
+					pending.length = 0;
+					pendingBytes = 0;
+					ws.close(1008, "Too many pending messages");
+					return;
+				}
+				pendingBytes += size;
 				pending.push(raw);
 				return;
 			}
@@ -187,12 +221,20 @@ export const setupSandboxExecWebSocketServer = (
 		const access = await authorize();
 		auditWssConnection(ws, req, access ?? {});
 		if (!access) {
+			pending.length = 0;
+			pendingBytes = 0;
 			ws.close(4003, "Not authorized");
+			return;
+		}
+		if (ws.readyState !== ws.OPEN) {
+			pending.length = 0;
+			pendingBytes = 0;
 			return;
 		}
 
 		authorized = true;
 		send(ws, { type: "ready", sandboxId });
+		pendingBytes = 0;
 		for (const raw of pending.splice(0)) {
 			void handle(raw);
 		}

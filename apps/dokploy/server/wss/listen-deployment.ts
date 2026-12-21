@@ -8,11 +8,15 @@ import {
 } from "@dokploy/server";
 import { encodeBase64 } from "@dokploy/server/utils/docker/utils";
 import { readValidDirectory } from "@dokploy/server/wss/utils";
-import { Client } from "ssh2";
+import { Client, type ClientChannel } from "ssh2";
 import { WebSocketServer } from "ws";
 import { assertDeploymentAccess } from "../api/utils/deployment-access";
 import { hasPlanOverWss, isSignInBlockedOverWss } from "./plan";
-import { auditWssConnection, parseWssRequestUrl } from "./utils";
+import {
+	auditWssConnection,
+	handleWssConnection,
+	parseWssRequestUrl,
+} from "./utils";
 
 export const setupDeploymentLogsWebSocketServer = (
 	server: http.Server<typeof http.IncomingMessage, typeof http.ServerResponse>,
@@ -40,7 +44,7 @@ export const setupDeploymentLogsWebSocketServer = (
 		}
 	});
 
-	wssTerm.on("connection", async (ws, req) => {
+	handleWssConnection(wssTerm, "listen-deployment", async (ws, req) => {
 		const url = parseWssRequestUrl(req);
 		if (!url) {
 			ws.close(1008, "Invalid request URL");
@@ -103,6 +107,9 @@ export const setupDeploymentLogsWebSocketServer = (
 
 		let tailProcess: ReturnType<typeof spawn> | null = null;
 		let sshClient: Client | null = null;
+		let sshStream: ClientChannel | null = null;
+		let sshDestroyTimer: ReturnType<typeof setTimeout> | null = null;
+		let closed = false;
 
 		// `killed` is set once a signal is sent, not when the process exits.
 		const isTailRunning = () =>
@@ -121,6 +128,40 @@ export const setupDeploymentLogsWebSocketServer = (
 					tailProcess!.kill("SIGKILL");
 				}
 			}, 1000);
+		};
+
+		const clearSshDestroyTimer = () => {
+			if (sshDestroyTimer) {
+				clearTimeout(sshDestroyTimer);
+				sshDestroyTimer = null;
+			}
+		};
+
+		const closeSshSession = () => {
+			closed = true;
+			if (sshStream) {
+				try {
+					sshStream.signal?.("TERM");
+				} catch {}
+				try {
+					sshStream.close();
+				} catch {}
+				sshStream = null;
+			}
+			if (sshClient) {
+				const clientRef = sshClient;
+				try {
+					clientRef.end();
+				} catch {}
+				if (!sshDestroyTimer) {
+					sshDestroyTimer = setTimeout(() => {
+						sshDestroyTimer = null;
+						try {
+							clientRef.destroy?.();
+						} catch {}
+					}, 1000);
+				}
+			}
 		};
 
 		try {
@@ -142,20 +183,34 @@ export const setupDeploymentLogsWebSocketServer = (
 				}
 
 				sshClient = new Client();
+				ws.once("close", closeSshSession);
 				sshClient
+					.on("close", clearSshDestroyTimer)
 					.on("ready", () => {
+						if (closed || ws.readyState !== ws.OPEN) {
+							closeSshSession();
+							return;
+						}
 						const encodedPath = encodeBase64(logPath);
 						const command = `tail -n +1 -f "$(echo '${encodedPath}' | base64 -d)"`;
 
-						sshClient!.exec(command, (err, stream) => {
+						sshClient!.exec(command, { pty: true }, (err, stream) => {
 							if (err) {
-								sshClient!.end();
+								closeSshSession();
 								ws.close();
 								return;
 							}
+							if (closed || ws.readyState !== ws.OPEN) {
+								sshStream = stream;
+								closeSshSession();
+								return;
+							}
+							sshStream = stream;
 							stream
 								.on("close", () => {
-									sshClient!.end();
+									sshStream = null;
+									clearSshDestroyTimer();
+									sshClient?.end();
 									ws.close();
 								})
 								.on("data", (data: string) => {
@@ -171,6 +226,7 @@ export const setupDeploymentLogsWebSocketServer = (
 						});
 					})
 					.on("error", (err) => {
+						clearSshDestroyTimer();
 						if (ws.readyState === ws.OPEN) {
 							ws.send(`SSH error: ${err.message}`);
 							ws.close();
@@ -185,12 +241,6 @@ export const setupDeploymentLogsWebSocketServer = (
 						username: server.username,
 						privateKey: server.sshKey?.privateKey,
 					});
-
-				ws.on("close", () => {
-					if (sshClient) {
-						sshClient.end();
-					}
-				});
 			} else {
 				if (IS_CLOUD) {
 					ws.send("This feature is not available in the cloud version.");
@@ -233,9 +283,7 @@ export const setupDeploymentLogsWebSocketServer = (
 		} catch (error) {
 			// Clean up resources on error
 			stopTailProcess();
-			if (sshClient) {
-				sshClient.end();
-			}
+			closeSshSession();
 			if (ws.readyState === ws.OPEN) {
 				// @ts-expect-error
 				const errorMessage = error?.message as unknown as string;

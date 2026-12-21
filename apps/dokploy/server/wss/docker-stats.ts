@@ -12,9 +12,14 @@ import { WebSocketServer } from "ws";
 import { canAccessDockerOverWss, isServiceContainerName } from "./authorize";
 import { findServiceAppName } from "./container-ownership";
 import { hasPlanOverWss, isSignInBlockedOverWss } from "./plan";
-import { parseWssRequestUrl } from "./utils";
+import { handleWssConnection, parseWssRequestUrl } from "./utils";
 
 type AppType = "application" | "stack" | "docker-compose";
+const VALID_APP_TYPES = new Set<AppType>([
+	"application",
+	"stack",
+	"docker-compose",
+]);
 
 // Swarm task names are "<service>.<slot>.<taskId>"; the manager's local
 // `docker ps` only sees containers scheduled on this host, so a task running
@@ -88,7 +93,7 @@ export const setupDockerStatsMonitoringSocketServer = (
 		}
 	});
 
-	wssTerm.on("connection", async (ws, req) => {
+	handleWssConnection(wssTerm, "docker-stats", async (ws, req) => {
 		const url = parseWssRequestUrl(req);
 		if (!url) {
 			ws.close(1008, "Invalid request URL");
@@ -101,10 +106,12 @@ export const setupDockerStatsMonitoringSocketServer = (
 			return;
 		}
 		const appName = url.searchParams.get("appName");
-		const appType = (url.searchParams.get("appType") || "application") as
-			| "application"
-			| "stack"
-			| "docker-compose";
+		const rawAppType = url.searchParams.get("appType") || "application";
+		if (!VALID_APP_TYPES.has(rawAppType as AppType)) {
+			ws.close(4000, "Invalid appType");
+			return;
+		}
+		const appType = rawAppType as AppType;
 		const serviceId = url.searchParams.get("serviceId");
 		const { user, session } = await validateRequest(req);
 		if (!(await hasPlanOverWss(user, session))) {

@@ -27,3 +27,33 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - run: pnpm server:build
       - run: pnpm ${{ matrix.job }}
+
+  verify-haproxy:
+    name: Verify HAProxy Control Plane & Installer
+    runs-on: ubuntu-latest
+    env:
+      HAPROXY_VERSION: "3.5.1"
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Verify installer and network profile scripts
+        run: |
+          sh -n install.sh
+          bash -n scripts/build-haproxy.sh
+          sh apps/haproxy/scripts/network_test.sh
+
+      - name: Run Go vet, unit tests, and HAProxy 3.5.1 -dW validation
+        run: |
+          tmp_dir="$(mktemp -d)"
+          trap 'rm -rf "$tmp_dir"' EXIT
+          docker run --rm -v "$PWD/apps/haproxy:/src" -v "$tmp_dir:/out" -w /src golang:1.27.5-alpine \
+            sh -c 'go vet ./... && go test -count=1 ./... && CGO_ENABLED=0 go test -c -o /out/ctrl.test ./cmd/dokploy-haproxy-ctrl'
+          docker run --rm \
+            -e CI=true \
+            -e "HAPROXY_VERSION=${HAPROXY_VERSION}" \
+            --entrypoint /ctrl.test \
+            -v "$tmp_dir/ctrl.test:/ctrl.test:ro" \
+            "haproxy:${HAPROXY_VERSION}-alpine" \
+            -test.v -test.run TestHAProxy351

@@ -54,8 +54,9 @@ type controller struct {
 	lastGoodFileTuning *config.TuningConfig
 	currentDyn         *config.DynamicConfig
 	currentTune        config.TuningConfig
-	warnings       []string
-	reconcileCh    chan struct{}
+	warnings           []string
+	pendingCertReload  bool
+	reconcileCh        chan struct{}
 	retryTimerMu   sync.Mutex
 	retryTimer     *time.Timer
 	retryBackoff   time.Duration
@@ -247,6 +248,12 @@ func (c *controller) reconcile(ctx context.Context) {
 		log.Printf("[ctrl] certificate sync error: %v", certErr)
 		warnings = append(warnings, "cert sync: "+certErr.Error())
 	}
+	c.mu.Lock()
+	if certsChanged {
+		c.pendingCertReload = true
+	}
+	needCertReload := c.pendingCertReload
+	c.mu.Unlock()
 
 	// Load optional Edge Ghost Mode / Stealth Entry Gate credentials from host-mounted secret files.
 	stealthPath, stealthCookie, stealthDrop, stealthWebhooks := loadStealthGateConfig()
@@ -295,17 +302,23 @@ func (c *controller) reconcile(ctx context.Context) {
 	warnings = append(warnings, c.haproxyMgr.ValidationWarnings()...)
 	c.setMeta(merged, tuning, nextFileTuning, fileTuningOK, warnings)
 	if reloaded {
+		c.mu.Lock()
+		c.pendingCertReload = false
+		c.mu.Unlock()
 		c.resetRetry()
 		log.Printf("[ctrl] HAProxy reloaded (routers=%d mapHosts=%d backends=%d tcp=%d lua=%v hash=%s)",
 			compiled.RouterCount, compiled.MapHostCount, compiled.BackendCount, compiled.TCPCount, compiled.UsesLua, compiled.Hash[:12])
-	} else if certsChanged {
-		// Config hash didn't change, but crt-list or PEM contents changed (e.g., cert renewal/upload/delete).
+	} else if needCertReload {
+		// Config hash didn't change, but crt-list or PEM contents changed (or a prior cert reload failed).
 		if err := c.haproxyMgr.ForceReload(); err != nil {
 			log.Printf("[ctrl] HAProxy cert reload error: %v", err)
 			warnings = append(warnings, "cert reload: "+err.Error())
 			c.setWarnings(warnings)
 			c.scheduleRetry(ctx)
 		} else {
+			c.mu.Lock()
+			c.pendingCertReload = false
+			c.mu.Unlock()
 			c.resetRetry()
 			log.Printf("[ctrl] HAProxy hitless-reloaded for updated certificates")
 		}

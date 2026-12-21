@@ -12,6 +12,7 @@ import { canAccessTerminalOverWss } from "./authorize";
 import { hasPlanOverWss, isSignInBlockedOverWss } from "./plan";
 import {
 	auditWssConnection,
+	handleWssConnection,
 	parseResizeMessage,
 	parseTerminalSize,
 	parseWssRequestUrl,
@@ -96,7 +97,12 @@ export const setupTerminalWebSocketServer = (
 		}
 	});
 
-	wssTerm.on("connection", async (ws, req) => {
+	handleWssConnection(wssTerm, "terminal", async (ws, req) => {
+		const safeSend = (data: string) => {
+			if (ws.readyState === ws.OPEN) {
+				ws.send(data);
+			}
+		};
 		const url = parseWssRequestUrl(req);
 		if (!url) {
 			ws.close(1008, "Invalid request URL");
@@ -196,7 +202,9 @@ export const setupTerminalWebSocketServer = (
 			const { ipAddress: host, port, username, sshKey, sshKeyId } = server;
 
 			if (!sshKeyId) {
-				throw new Error("No SSH key available for this server");
+				safeSend("No SSH key available for this server\n");
+				ws.close(4000, "No SSH key configured");
+				return;
 			}
 
 			connectionDetails = {
@@ -211,19 +219,21 @@ export const setupTerminalWebSocketServer = (
 
 		const conn = new Client();
 		ws.once("close", () => conn.destroy());
-		let _stdout = "";
-		let _stderr = "";
 
-		ws.send("Connecting...\n");
+		safeSend("Connecting...\n");
 
 		conn
 			.once("ready", () => {
+				if (ws.readyState !== ws.OPEN) {
+					conn.destroy();
+					return;
+				}
 				// Clear terminal content once connected
-				ws.send("\x1bc");
+				safeSend("\x1bc");
 
 				conn.shell({ cols, rows }, (err, stream) => {
 					if (err) {
-						ws.send(`SSH shell error: ${err.message}`);
+						safeSend(`SSH shell error: ${err.message}`);
 						ws.close();
 						conn.end();
 						return;
@@ -231,17 +241,15 @@ export const setupTerminalWebSocketServer = (
 
 					stream
 						.on("close", (code: number, _signal: string) => {
-							ws.send(`\nContainer closed with code: ${code}\n`);
+							safeSend(`\nContainer closed with code: ${code}\n`);
 							conn.end();
 							ws.close();
 						})
 						.on("data", (data: string) => {
-							_stdout += data.toString();
-							ws.send(data.toString());
+							safeSend(data.toString());
 						})
 						.stderr.on("data", (data) => {
-							_stderr += data.toString();
-							ws.send(data.toString());
+							safeSend(data.toString());
 							console.error("Error: ", data.toString());
 						});
 
@@ -263,7 +271,7 @@ export const setupTerminalWebSocketServer = (
 						} catch (error) {
 							// @ts-ignore
 							const errorMessage = error?.message as unknown as string;
-							ws.send(errorMessage);
+							safeSend(errorMessage || "Terminal input error");
 						}
 					});
 				});
@@ -271,16 +279,19 @@ export const setupTerminalWebSocketServer = (
 			.on("error", (err) => {
 				if (err.level === "client-authentication") {
 					if (isLocalServer) {
-						ws.send(
+						safeSend(
 							`Authentication failed: Please run the command below on your server to allow access. Make sure to run it as the same user as the one configured in connection settings:${COMMAND_TO_ALLOW_LOCAL_ACCESS}\nAfter running the command, reopen this window to reconnect. This procedure is required only once.`,
 						);
 					} else {
-						ws.send(
+						safeSend(
 							`Authentication failed: Unauthorized private SSH key or username.\n❌  Error: ${err.message} ${err.level}`,
 						);
 					}
 				} else {
-					ws.send(`SSH connection error: ${err.message} ❌ `);
+					safeSend(`SSH connection error: ${err.message} ❌ `);
+				}
+				if (ws.readyState === ws.OPEN) {
+					ws.close();
 				}
 				conn.end();
 			})

@@ -38,10 +38,28 @@ func TestAPIRedactsBasicAuthPasswordHashes(t *testing.T) {
 		},
 	}
 
+	dyn.HTTP.Middlewares["hdrs@file"] = &config.HTTPMiddleware{
+		Provider: "file",
+		Headers: &config.HeadersMW{
+			CustomRequestHeaders:  map[string]string{"Authorization": "Bearer reqSecret"},
+			CustomResponseHeaders: map[string]string{"X-Api-Key": "resSecret", "X-Safe": "public"},
+		},
+	}
+	dyn.HTTP.Services["svc@file"] = &config.HTTPService{
+		Provider: "file",
+		LoadBalancer: &config.HTTPLoadBalancer{
+			Servers: []config.HTTPServer{{URL: "http://admin:urlSecret@127.0.0.1:8080"}},
+			HealthCheck: &config.HealthCheckCfg{
+				Path:    "/health",
+				Headers: map[string]string{"Authorization": "Bearer hcSecret", "X-Probe": "ok"},
+			},
+		},
+	}
+
 	srv := NewServer("127.0.0.1:0", &stubProvider{dyn: dyn})
 	handler := srv.Handler()
 
-	for _, ep := range []string{"/api/rawdata", "/api/http/middlewares"} {
+	for _, ep := range []string{"/api/rawdata", "/api/http/middlewares", "/api/http/services"} {
 		rec := httptest.NewRecorder()
 		req := httptest.NewRequest(http.MethodGet, ep, nil)
 		handler.ServeHTTP(rec, req)
@@ -49,10 +67,12 @@ func TestAPIRedactsBasicAuthPasswordHashes(t *testing.T) {
 			t.Fatalf("%s returned status %d", ep, rec.Code)
 		}
 		body := rec.Body.String()
-		if strings.Contains(body, secretHash) || strings.Contains(body, "secretsha1hash") {
-			t.Fatalf("%s leaked password hash in response: %s", ep, body)
+		for _, leaked := range []string{secretHash, "secretsha1hash", "reqSecret", "resSecret", "urlSecret", "hcSecret"} {
+			if strings.Contains(body, leaked) {
+				t.Fatalf("%s leaked %q in response: %s", ep, leaked, body)
+			}
 		}
-		if !strings.Contains(body, "alice:[redacted]") || !strings.Contains(body, "bob:[redacted]") {
+		if ep != "/api/http/services" && (!strings.Contains(body, "alice:[redacted]") || !strings.Contains(body, "bob:[redacted]")) {
 			t.Fatalf("%s expected redacted usernames, got: %s", ep, body)
 		}
 		var parsed any
@@ -91,12 +111,16 @@ func TestRedactGeneratedConfigKeepsGateSecretsPrivate(t *testing.T) {
 		"    acl __stealth_valid_cookie req.cook(__dokploy_gate) -m str -- privateToken\n" +
 		"    http-request set-header Authorization \"Bearer privateBearer\"\n" +
 		"    http-response set-header X-Api-Key \"privateKey\"\n" +
+		"    http-request add-header X-Auth-Token privateAdd\n" +
+		"    http-check send meth GET uri /health ver HTTP/1.1 hdr Host app.test hdr Authorization \"Bearer privateHC\"\n" +
+		"    acl acl_r0_0 req.hdr(X-Secret-Header) -m str -- privateACL\n" +
 		"    http-request set-header X-Forwarded-Proto https\n" +
 		"    http-request silent-drop unless __stealth_valid_cookie\n"
 	got := redactGeneratedConfig(cfg)
-	if strings.Contains(got, "private") || strings.Count(got, "<REDACTED>") != 4 ||
+	if strings.Contains(got, "private") || strings.Count(got, "<REDACTED>") != 7 ||
+		!strings.Contains(got, "hdr Host app.test hdr Authorization <REDACTED>") ||
 		!strings.Contains(got, "http-request set-header X-Forwarded-Proto https") ||
 		!strings.Contains(got, "silent-drop unless __stealth_valid_cookie") {
-		t.Fatalf("configuration must redact stealth + sensitive headers while retaining safe lines, got:\n%s", got)
+		t.Fatalf("configuration must redact stealth + sensitive headers/healthchecks/ACLs while retaining safe lines, got:\n%s", got)
 	}
 }

@@ -323,6 +323,28 @@ func SanitizeDuration(d, fallback string) string {
 	return fallback
 }
 
+// SanitizePositiveDuration enforces a strictly positive (>= 1ms) HAProxy interval,
+// required for directives such as `check inter` and `http_req_rate(...)` where 0s is invalid or degenerate.
+func SanitizePositiveDuration(d, fallback string) string {
+	normalized := SanitizeDuration(d, "")
+	if normalized == "" {
+		return fallback
+	}
+	match := validDurationRe.FindStringSubmatch(normalized)
+	if match == nil {
+		return fallback
+	}
+	unit := match[1]
+	value, err := strconv.ParseUint(strings.TrimSuffix(normalized, unit), 10, 64)
+	if err != nil || value == 0 {
+		return fallback
+	}
+	if unit == "us" && value < 1000 {
+		return fallback
+	}
+	return normalized
+}
+
 func ParseDurationSeconds(d string) int {
 	d = strings.TrimSpace(d)
 	if !validDurationRe.MatchString(d) {
@@ -438,7 +460,16 @@ func ValidateIPOrCIDR(s string) bool {
 
 func ValidateHostname(host string) bool {
 	host = strings.TrimSpace(host)
-	return len(host) > 0 && len(host) <= 253 && validHostnameRe.MatchString(host)
+	if len(host) == 0 || len(host) > 253 || !validHostnameRe.MatchString(host) {
+		return false
+	}
+	if strings.ContainsAny(host, "[]") {
+		if !strings.HasPrefix(host, "[") || !strings.HasSuffix(host, "]") {
+			return false
+		}
+		return net.ParseIP(host[1:len(host)-1]) != nil
+	}
+	return true
 }
 
 func ValidatePortString(p string) bool {
@@ -657,6 +688,10 @@ func SanitizeCustomDefaultsDirective(line string) (string, error) {
 		case "minsize-res":
 			if len(fields) != 3 || !validPositiveIntRe.MatchString(fields[2]) {
 				return "", fmt.Errorf("directive %q requires an integer byte threshold", line)
+			}
+			val, err := strconv.ParseUint(fields[2], 10, 64)
+			if err != nil || val > 10_485_760 {
+				return "", fmt.Errorf("directive %q exceeds maximum 10485760 bytes", line)
 			}
 			return "compression minsize-res " + fields[2], nil
 		case "type":

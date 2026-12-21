@@ -22,9 +22,13 @@ const WEBHOOK_EVENT_HEADERS = [
 	"x-event-key",
 ];
 
-export const auditHttpRequest = (req: IncomingMessage, res: ServerResponse) => {
+export const auditHttpRequest = (
+	req: IncomingMessage,
+	res: ServerResponse,
+	canonicalPathname?: string,
+) => {
 	if (!isAuditStreamEnabled()) return;
-	const pathname = (req.url || "").split("?")[0] ?? "";
+	const pathname = canonicalPathname ?? ((req.url || "").split("?")[0] ?? "");
 	const route = AUDITED_ROUTES.find(([pattern]) => pattern.test(pathname));
 	if (!route) return;
 	const startedAt = Date.now();

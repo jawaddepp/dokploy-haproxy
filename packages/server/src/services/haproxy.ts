@@ -293,7 +293,7 @@ export const isSafeHaproxyDefaultsDirective = (line: string): boolean => {
 		if (sub === "algo")
 			return parts.length === 3 && (parts[2] ?? "").toLowerCase() === "gzip";
 		if (sub === "minsize-res")
-			return parts.length === 3 && POSITIVE_INT_REGEX.test(parts[2] ?? "");
+			return parts.length === 3 && inBounds(parts[2], [0, 10_485_760]);
 		if (sub === "type") return parts.length >= 3;
 		return false;
 	}
@@ -429,12 +429,21 @@ if [ -d ${qDir} ]; then
 fi
 if LC_ALL=C ls -ld -- ${qFile} 2>&1 | grep -qi "permission denied"; then echo "__EACCES__" >&2; exit 13; fi
 exit 0`;
-		const { stdout } = await execAsyncRemote(serverId, cmd);
+		const { stdout } = await execAsyncRemote(
+			serverId,
+			cmd,
+			undefined,
+			undefined,
+			{ timeoutMs: 15_000 },
+		);
 		if (!stdout) {
 			// Distinguish empty existing regular file from missing file via explicit test only when stdout is empty.
 			const check = await execAsyncRemote(
 				serverId,
-				`if [ -f ${qFile} ]; then printf "1"; else printf "0"; fi`,
+				`if [ -L ${qFile} ]; then echo "__SYMLINK__" >&2; exit 2; fi; if [ -f ${qFile} ]; then printf "1"; else printf "0"; fi`,
+				undefined,
+				undefined,
+				{ timeoutMs: 15_000 },
 			);
 			return check.stdout.trim() === "1"
 				? { exists: true, content: "" }
@@ -486,6 +495,7 @@ const readStaticHaproxyLayer = async (
 			// or falsely blames haproxy-tuning.yml.
 			const safeLayer: Record<string, unknown> = {};
 			for (const [key, value] of Object.entries(normalized)) {
+				if (!Object.hasOwn(haproxyTuningSchema.shape, key)) continue;
 				const fieldSchema =
 					haproxyTuningSchema.shape[key as keyof typeof haproxyTuningSchema.shape];
 				if (!fieldSchema) continue;
@@ -580,11 +590,16 @@ export const writeHaproxyTuning = async (
 
 	if (serverId) {
 		const dir = path.dirname(file);
+		const b64 = Buffer.from(yamlStr, "utf8").toString("base64");
+		const expectedBytes = Buffer.byteLength(yamlStr, "utf8");
+		// Write via self-contained base64 decode + exact byte-length check so an abrupt SSH disconnect
+		// can never commit a 0-byte or truncated haproxy-tuning.yml.
 		await execAsyncRemote(
 			serverId,
-			`mkdir -p ${quote([dir])} && (cat > ${quote([tmp])} && mv ${quote([tmp])} ${quote([file])}) || (rm -f ${quote([tmp])}; exit 1)`,
+			`mkdir -p ${quote([dir])} && (printf '%s' ${quote([b64])} | base64 -d > ${quote([tmp])} && [ "$(wc -c < ${quote([tmp])} | tr -d ' ')" = "${expectedBytes}" ] && mv ${quote([tmp])} ${quote([file])}) || (rm -f ${quote([tmp])}; exit 1)`,
 			undefined,
-			yamlStr,
+			undefined,
+			{ timeoutMs: 15_000 },
 		);
 		return effective;
 	}
@@ -687,24 +702,99 @@ const isSensitiveHeaderName = (name: string): boolean => {
 	);
 };
 
+const splitHAProxyTokens = (line: string): string[] => {
+	const tokens: string[] = [];
+	let cur = "";
+	let quoteChar = "";
+	let escaped = false;
+	for (let i = 0; i < line.length; i++) {
+		const ch = line[i] ?? "";
+		if (escaped) {
+			cur += ch;
+			escaped = false;
+			continue;
+		}
+		if (ch === "\\" && quoteChar !== "'") {
+			cur += ch;
+			escaped = true;
+			continue;
+		}
+		if (quoteChar) {
+			cur += ch;
+			if (ch === quoteChar) quoteChar = "";
+			continue;
+		}
+		if (ch === '"' || ch === "'") {
+			quoteChar = ch;
+			cur += ch;
+			continue;
+		}
+		if (ch === " " || ch === "\t") {
+			if (cur.length > 0) {
+				tokens.push(cur);
+				cur = "";
+			}
+			continue;
+		}
+		cur += ch;
+	}
+	if (cur.length > 0) tokens.push(cur);
+	return tokens;
+};
+
 const redactStealthTokensInConfig = (cfg: string): string =>
 	cfg
-		.replace(
-			/^([ \t]*acl[ \t]+(?:__stealth_magic_path|__stealth_valid_cookie)\b.*)$/gm,
-			(line) => {
+		.split("\n")
+		.map((line) => {
+			const trimmed = line.trim();
+			const lower = trimmed.toLowerCase();
+			const indent = line.slice(0, line.length - line.trimStart().length);
+			if (
+				lower.startsWith("acl __stealth_magic_path ") ||
+				lower.startsWith("acl __stealth_valid_cookie ")
+			) {
 				const match = line.match(
-					/^([ \t]*acl[ \t]+(?:__stealth_magic_path|__stealth_valid_cookie)[ \t]+[^\s]+(?:[ \t]+-[a-zA-Z]+)*)[ \t]+.+$/,
+					/^([ \t]*acl[ \t]+(?:__stealth_magic_path|__stealth_valid_cookie)[ \t]+[^\s]+(?:[ \t]+-[a-zA-Z]+)*)[ \t]+.+$/i,
 				);
 				return match ? `${match[1]} [REDACTED]` : line;
-			},
-		)
-		.replace(
-			/^([ \t]*http-(?:request|response)[ \t]+set-header[ \t]+)([^\s]+)([ \t]+.+)$/gm,
-			(line, prefix: string, headerName: string) =>
-				isSensitiveHeaderName(headerName)
-					? `${prefix}${headerName} [REDACTED]`
-					: line,
-		);
+			}
+			if (
+				lower.startsWith("http-request ") ||
+				lower.startsWith("http-response ")
+			) {
+				const match = line.match(
+					/^([ \t]*http-(?:request|response)[ \t]+(?:set-header|add-header|replace-header|replace-value)[ \t]+)([^\s]+)([ \t]+.+)$/i,
+				);
+				if (match?.[2] && isSensitiveHeaderName(match[2])) {
+					return `${match[1]}${match[2]} [REDACTED]`;
+				}
+				return line;
+			}
+			if (lower.startsWith("http-check send ")) {
+				const tokens = splitHAProxyTokens(trimmed);
+				let changed = false;
+				for (let i = 0; i + 2 < tokens.length; i++) {
+					if ((tokens[i] ?? "").toLowerCase() === "hdr") {
+						if (isSensitiveHeaderName(tokens[i + 1] ?? "")) {
+							tokens[i + 2] = "[REDACTED]";
+							changed = true;
+						}
+						i += 2;
+					}
+				}
+				return changed ? `${indent}${tokens.join(" ")}` : line;
+			}
+			if (lower.startsWith("acl ")) {
+				const match = line.match(
+					/^([ \t]*acl[ \t]+[^\s]+[ \t]+(?:req\.)?hdr\(([^)]+)\).*?[ \t]+--[ \t]+).+$/i,
+				);
+				if (match?.[2] && isSensitiveHeaderName(match[2])) {
+					return `${match[1]}[REDACTED]`;
+				}
+			}
+			return line;
+		})
+		.join("\n");
 
 export const getHaproxyRuntimeStatus = async (
 	serverId?: string,

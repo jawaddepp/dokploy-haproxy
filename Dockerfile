@@ -44,10 +44,10 @@ RUN install -m 0755 -d /etc/apt/keyrings \
     && echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/debian ${VERSION_CODENAME} stable" > /etc/apt/sources.list.d/docker.list \
     && apt-get update \
     && apt-get install -y --no-install-recommends docker-ce-cli docker-buildx-plugin docker-compose-plugin \
-    && rm -rf /var/lib/apt/lists/* \
-    && curl -fsSL https://rclone.org/install.sh -o /tmp/rclone-install.sh \
-    && bash /tmp/rclone-install.sh \
-    && rm -f /tmp/rclone-install.sh
+    && rm -rf /var/lib/apt/lists/*
+
+# Copy pinned static multi-arch rclone binary instead of running an unpinned curl|bash installer.
+COPY --from=rclone/rclone:1.73.0 /usr/local/bin/rclone /usr/local/bin/rclone
 
 ARG NIXPACKS_VERSION=1.41.0
 RUN curl -fsSL https://nixpacks.com/install.sh -o /tmp/nixpacks-install.sh \

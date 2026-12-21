@@ -1,3 +1,5 @@
+ARG HAPROXY_VERSION=3.5.1
+
 FROM --platform=$BUILDPLATFORM golang:1.27.5-alpine AS builder
 ARG TARGETOS=linux
 ARG TARGETARCH
@@ -14,7 +16,8 @@ RUN --mount=type=cache,target=/go/pkg/mod \
     CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -trimpath -ldflags="-s -w" \
     -o /out/dokploy-haproxy-ctrl ./cmd/dokploy-haproxy-ctrl
 
-FROM haproxy:3.5.1-alpine AS runtime
+FROM haproxy:${HAPROXY_VERSION}-alpine AS runtime
+ARG HAPROXY_VERSION=3.5.1
 USER root
 
 # The pinned HAProxy image already includes Alpine's system trust store.
@@ -38,7 +41,7 @@ LABEL org.dokploy.proxy.nofile="1048576" \
       org.opencontainers.image.source="https://github.com/jawaddepp/dokploy-haproxy" \
       org.opencontainers.image.licenses="Apache-2.0" \
       org.dokploy.proxy.engine="haproxy" \
-      org.dokploy.proxy.version="3.5.1"
+      org.dokploy.proxy.version="${HAPROXY_VERSION}"
 
 EXPOSE 80 443 443/udp 8080
 

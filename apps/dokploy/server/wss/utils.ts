@@ -11,7 +11,7 @@ import {
 	redactAuditValue,
 	requestAuditFields,
 } from "@dokploy/server";
-import type { WebSocket } from "ws";
+import type { WebSocket, WebSocketServer } from "ws";
 
 /**
  * Validates that the container ID matches Docker's expected format.
@@ -148,15 +148,42 @@ export const setupLocalServerSSHKey = async () => {
 };
 
 /**
- * Safely parses an incoming WebSocket request URL without throwing on malformed
- * request targets or missing/invalid Host headers.
+ * Safely parses an incoming WebSocket request URL (strict origin-form only)
+ * without throwing on malformed request targets or missing/invalid Host headers.
  */
 export const parseWssRequestUrl = (req: IncomingMessage): URL | null => {
+	const raw = req.url ?? "/";
+	if (!raw.startsWith("/") || raw.startsWith("//") || raw.startsWith("/\\")) {
+		return null;
+	}
 	try {
-		return new URL(req.url || "/", "http://localhost");
+		return new URL(raw, "http://localhost");
 	} catch {
 		return null;
 	}
+};
+
+/**
+ * Registers an async WebSocket connection handler that prevents unhandled promise
+ * rejections from tearing down the server and closes stuck sockets cleanly.
+ */
+export const handleWssConnection = (
+	wss: WebSocketServer,
+	label: string,
+	handler: (ws: WebSocket, req: IncomingMessage) => Promise<void>,
+) => {
+	wss.on("connection", (ws, req) => {
+		void Promise.resolve(handler(ws, req)).catch((error) => {
+			console.error(`[wss:${label}] unhandled connection error:`, error);
+			if (ws.readyState === ws.OPEN || ws.readyState === ws.CONNECTING) {
+				try {
+					ws.close(1011, "Internal error");
+				} catch {
+					ws.terminate();
+				}
+			}
+		});
+	});
 };
 
 // 1000 normal, 1001 going away, 1005 closed without a status code.

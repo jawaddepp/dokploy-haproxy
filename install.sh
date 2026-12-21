@@ -243,7 +243,7 @@ enable_tcp_bbr() (
         warn "Cannot install the Linux network profile."
         return 0
     fi
-    if sysctl --system >/dev/null 2>&1; then
+    if sysctl --system >/dev/null 2>&1 || sysctl -p "$cfg" >/dev/null 2>&1; then
         ok "Applied Linux TCP and QUIC network settings."
     else
         warn "Some sysctl settings failed. Check sysctl --system and $cfg."
@@ -252,8 +252,9 @@ enable_tcp_bbr() (
 
 format_host_literal() {
     case "$1" in
-        *:*) printf '[%s]' "$1" ;;
-        *)   printf '%s' "$1" ;;
+        \[*\]) printf '%s' "$1" ;;
+        *:*)   printf '[%s]' "$1" ;;
+        *)     printf '%s' "$1" ;;
     esac
 }
 
@@ -268,8 +269,10 @@ strip_image_ref() {
 
 check_port_conflict() {
     port="$1"
-    # Skip if dokploy-haproxy or dokploy-traefik (standalone or Swarm task) is already running (idempotent re-install)
-    if docker ps --format '{{.Names}}' 2>/dev/null | grep -Eq '^(dokploy-haproxy|dokploy-traefik)(\.|$)'; then
+    # Skip if dokploy-haproxy or dokploy-traefik (standalone or Swarm service/task) is already present (idempotent re-install)
+    if docker ps --format '{{.Names}}' 2>/dev/null | grep -Eq '^(dokploy-haproxy|dokploy-traefik)(\.|$)' || \
+       docker service inspect dokploy-haproxy >/dev/null 2>&1 || \
+       docker service inspect dokploy-traefik >/dev/null 2>&1; then
         return 0
     fi
     if command_exists ss; then
@@ -355,7 +358,7 @@ main() {
     if ! command_exists docker; then
         log "Docker not found — installing Docker Engine..."
         (
-            docker_install_tmp="$(mktemp /tmp/get-docker.XXXXXX.sh)"
+            docker_install_tmp="$(mktemp /tmp/get-docker.XXXXXX)"
             trap 'rm -f "$docker_install_tmp"' EXIT
             trap 'exit 1' HUP INT TERM
             curl -fsSL -o "$docker_install_tmp" https://get.docker.com
@@ -371,7 +374,14 @@ main() {
     check_port_conflict 80
     check_port_conflict 443
 
-    PRIVATE_IP="${PRIVATE_IP:-$(detect_private_ip)}"
+    if [ -n "${PRIVATE_IP:-}" ]; then
+        if ! is_valid_ip "$PRIVATE_IP"; then
+            warn "Ignoring invalid PRIVATE_IP ('${PRIVATE_IP}'); auto-detecting private IP."
+            PRIVATE_IP="$(detect_private_ip)"
+        fi
+    else
+        PRIVATE_IP="$(detect_private_ip)"
+    fi
     PUBLIC_IP="${PUBLIC_IP:-$(detect_public_ip)}"
     ADVERTISE_ADDR="${ADVERTISE_ADDR:-${PRIVATE_IP:-${PUBLIC_IP}}}"
     if ! is_valid_advertise_addr "$ADVERTISE_ADDR"; then
@@ -386,6 +396,16 @@ main() {
             fail "Could not detect a valid server IP for panel routing. Re-run with PUBLIC_IP=<your-server-ip>."
         fi
     fi
+
+    REQ_NOFILE="${HAPROXY_NOFILE:-1048576}"
+    if ! printf '%s\n' "$REQ_NOFILE" | awk '$0 ~ /^[0-9]+$/ { exit 0 } { exit 1 }'; then
+        fail "HAPROXY_NOFILE must be a non-negative integer (got '${REQ_NOFILE}')."
+    fi
+
+    case "$(printf '%s' "${DOKPLOY_ENTRY_ALLOW_WEBHOOKS:-false}" | tr '[:upper:]' '[:lower:]')" in
+        1|true) ALLOW_WEBHOOKS="true" ;;
+        *)      ALLOW_WEBHOOKS="false" ;;
+    esac
 
     enable_tcp_bbr
     log "Server IP detected: public=${PUBLIC_IP} advertise=${ADVERTISE_ADDR}"
@@ -461,63 +481,40 @@ with open(p, "w") as f:
     fi
 
     ENTRY_PATH_CHANGED=0
+    ENTRY_PATH_GENERATED=0
     ENTRY_STAGE_FILE=""
+    trap 'if [ -n "${ENTRY_STAGE_FILE:-}" ]; then rm -f "$ENTRY_STAGE_FILE"; fi' EXIT
+    trap 'exit 1' HUP INT TERM
     if [ -n "${DOKPLOY_ENTRY_PATH:-}" ]; then
         MAGIC_PATH="$(normalize_and_validate_entry_path "$DOKPLOY_ENTRY_PATH")"
         if [ -s "$ENTRY_PATH_FILE" ]; then
             OLD_PATH="$(tr -d '\r\n' < "$ENTRY_PATH_FILE")"
             if [ "$OLD_PATH" != "$MAGIC_PATH" ]; then
                 ENTRY_PATH_CHANGED=1
+                # Stage to a temporary 0600 file and only commit after images are ready and Swarm secret rotation succeeds.
+                ENTRY_STAGE_FILE="$(umask 077 && mktemp "${ENTRY_PATH_FILE}.XXXXXX")"
+                (umask 077 && printf '%s\n' "$MAGIC_PATH" > "$ENTRY_STAGE_FILE")
+                chmod 600 "$ENTRY_STAGE_FILE"
+            else
+                ok "Keeping existing fixed secret entry path from ${ENTRY_PATH_FILE}."
             fi
+        else
+            # ENTRY_PATH_FILE was missing/empty; rotate any pre-existing dokploy_entry_path secret so file & secret stay in sync.
+            ENTRY_PATH_CHANGED=1
+            ENTRY_STAGE_FILE="$(umask 077 && mktemp "${ENTRY_PATH_FILE}.XXXXXX")"
+            (umask 077 && printf '%s\n' "$MAGIC_PATH" > "$ENTRY_STAGE_FILE")
+            chmod 600 "$ENTRY_STAGE_FILE"
         fi
-        # Stage to a temporary 0600 file and only commit to ENTRY_PATH_FILE after Swarm secret rotation succeeds,
-        # so an interrupted rotation leaves ENTRY_PATH_FILE and dokploy_entry_path in sync and safely retryable.
-        ENTRY_STAGE_FILE="$(umask 077 && mktemp "${ENTRY_PATH_FILE}.XXXXXX")"
-        (umask 077 && printf '%s\n' "$MAGIC_PATH" > "$ENTRY_STAGE_FILE")
-        chmod 600 "$ENTRY_STAGE_FILE"
     elif [ -s "$ENTRY_PATH_FILE" ]; then
         MAGIC_PATH="$(normalize_and_validate_entry_path "$(tr -d '\r\n' < "$ENTRY_PATH_FILE")")"
         ok "Reusing existing fixed secret entry path from ${ENTRY_PATH_FILE}."
     else
         MAGIC_PATH="$(rand_magic_path)"
+        ENTRY_PATH_CHANGED=1
+        ENTRY_PATH_GENERATED=1
         ENTRY_STAGE_FILE="$(umask 077 && mktemp "${ENTRY_PATH_FILE}.XXXXXX")"
         (umask 077 && printf '%s\n' "$MAGIC_PATH" > "$ENTRY_STAGE_FILE")
         chmod 600 "$ENTRY_STAGE_FILE"
-        ok "Generated new fixed secret entry path (saved in ${ENTRY_PATH_FILE})."
-    fi
-
-    ensure_docker_secret "dokploy_postgres_password" "$PG_PASS_FILE"
-    ensure_docker_secret "dokploy_better_auth_secret" "$AUTH_SECRET_FILE"
-
-    if [ "$ENTRY_PATH_CHANGED" -eq 1 ] && docker secret inspect dokploy_entry_path >/dev/null 2>&1; then
-        log "Updating dokploy_entry_path secret..."
-        if docker service inspect dokploy >/dev/null 2>&1; then
-            docker service rm dokploy >/dev/null 2>&1 || true
-        fi
-        rm_ok=0
-        r=0
-        while [ "$r" -lt 15 ]; do
-            if docker secret rm dokploy_entry_path >/dev/null 2>&1; then
-                rm_ok=1
-                break
-            fi
-            r=$((r + 1))
-            sleep 1
-        done
-        if [ "$rm_ok" -ne 1 ]; then
-            rm -f "$ENTRY_STAGE_FILE"
-            fail "Could not rotate Docker secret dokploy_entry_path (still in use). Wait a few seconds and re-run."
-        fi
-    fi
-    if [ -n "$ENTRY_STAGE_FILE" ]; then
-        if ! ensure_docker_secret "dokploy_entry_path" "$ENTRY_STAGE_FILE"; then
-            rm -f "$ENTRY_STAGE_FILE"
-            fail "Failed to create Docker secret dokploy_entry_path."
-        fi
-        mv -f "$ENTRY_STAGE_FILE" "$ENTRY_PATH_FILE"
-        chmod 600 "$ENTRY_PATH_FILE"
-    else
-        ensure_docker_secret "dokploy_entry_path" "$ENTRY_PATH_FILE"
     fi
 
     # 3. Write default HAProxy/Traefik config + IP stealth entry router
@@ -591,39 +588,22 @@ http:
           - url: "http://dokploy:3000"
 EOF
 
-    # 4. Pull (or fallback-build) images
+    # 4. Pull (or fallback-build) images and preflight container limits BEFORE rotating secrets or removing live services
     pull_or_build_images
 
-    # 5. Deploy PostgreSQL (internal only, Docker secret password)
-    if ! docker service inspect dokploy-postgres >/dev/null 2>&1; then
-        log "Starting dokploy-postgres service..."
-        docker service create \
-            --name dokploy-postgres \
-            --constraint 'node.role==manager' \
-            --network dokploy-network \
-            --env POSTGRES_USER=dokploy \
-            --env POSTGRES_DB=dokploy \
-            --env POSTGRES_PASSWORD_FILE=/run/secrets/dokploy_postgres_password \
-            --secret dokploy_postgres_password \
-            --mount type=volume,source=dokploy-postgres,target=/var/lib/postgresql/data \
-            postgres:16 >/dev/null
-    else
-        ok "dokploy-postgres service already running."
-    fi
-
-    # 6. Preflight container RLIMIT_NOFILE and network-namespace sysctls BEFORE removing any running proxy
+    # Preflight container RLIMIT_NOFILE and network-namespace sysctls BEFORE removing any running proxy
     # so restricted hosts (low fs.nr_open, LXC, rootless Docker) degrade gracefully without causing downtime.
     PROBE_NOFILE=""
-    req_nofile="${HAPROXY_NOFILE:-1048576}"
-    if printf '%s\n' "$req_nofile" | awk '$0 ~ /^[0-9]+$/ && $0+0 > 0 { exit 0 } { exit 1 }'; then
+    probe_target="$REQ_NOFILE"
+    if [ "$probe_target" -gt 0 ] 2>/dev/null; then
         nr_open="$(cat /proc/sys/fs/nr_open 2>/dev/null || true)"
         if printf '%s\n' "$nr_open" | awk '$0 ~ /^[0-9]+$/ && $0+0 > 0 { exit 0 } { exit 1 }'; then
-            if [ "$req_nofile" -gt "$nr_open" ] 2>/dev/null; then
-                req_nofile="$nr_open"
+            if [ "$probe_target" -gt "$nr_open" ] 2>/dev/null; then
+                probe_target="$nr_open"
             fi
         fi
-        for cand in "$req_nofile" 524288 262144 65536; do
-            if [ "$cand" -gt "$req_nofile" ] 2>/dev/null; then
+        for cand in "$probe_target" 524288 262144 65536; do
+            if [ "$cand" -gt "$probe_target" ] 2>/dev/null; then
                 continue
             fi
             if docker run --rm --entrypoint /bin/true --ulimit "nofile=${cand}:${cand}" "$HAPROXY_IMAGE_FULL" >/dev/null 2>&1; then
@@ -633,8 +613,8 @@ EOF
         done
         if [ -z "$PROBE_NOFILE" ]; then
             warn "Container daemon rejected elevated nofile ulimit; inheriting Docker default (HAProxy will auto-size maxconn)."
-        elif [ "$PROBE_NOFILE" != "${HAPROXY_NOFILE:-1048576}" ]; then
-            warn "Clamped HAProxy nofile ulimit to ${PROBE_NOFILE} to fit host/daemon limits."
+        elif [ "$PROBE_NOFILE" != "$REQ_NOFILE" ]; then
+            warn "Clamped local HAProxy nofile ulimit to ${PROBE_NOFILE} to fit host/daemon limits."
         fi
     fi
 
@@ -649,7 +629,6 @@ EOF
     fi
 
     # Build validated docker run argument list cleanly via POSIX positional parameters (preserves spaces in port range).
-    ALLOW_WEBHOOKS="${DOKPLOY_ENTRY_ALLOW_WEBHOOKS:-false}"
     set -- \
         --name dokploy-haproxy \
         --restart unless-stopped \
@@ -691,18 +670,86 @@ EOF
         fi
     fi
 
-    # Deploy HAProxy 3.5 standalone reverse proxy (ports 80/443/443udp)
+    # 5. Create/rotate Docker Swarm secrets now that images and preflight probes succeeded
+    ensure_docker_secret "dokploy_postgres_password" "$PG_PASS_FILE"
+    ensure_docker_secret "dokploy_better_auth_secret" "$AUTH_SECRET_FILE"
+
+    if [ "$ENTRY_PATH_CHANGED" -eq 1 ] && docker secret inspect dokploy_entry_path >/dev/null 2>&1; then
+        log "Updating dokploy_entry_path secret..."
+        if docker service inspect dokploy >/dev/null 2>&1; then
+            docker service rm dokploy >/dev/null 2>&1 || true
+        fi
+        rm_ok=0
+        r=0
+        while [ "$r" -lt 15 ]; do
+            if docker secret rm dokploy_entry_path >/dev/null 2>&1; then
+                rm_ok=1
+                break
+            fi
+            r=$((r + 1))
+            sleep 1
+        done
+        if [ "$rm_ok" -ne 1 ]; then
+            fail "Could not rotate Docker secret dokploy_entry_path (still in use). Wait a few seconds and re-run."
+        fi
+    fi
+    if [ -n "$ENTRY_STAGE_FILE" ]; then
+        if ! ensure_docker_secret "dokploy_entry_path" "$ENTRY_STAGE_FILE"; then
+            fail "Failed to create Docker secret dokploy_entry_path."
+        fi
+        mv -f "$ENTRY_STAGE_FILE" "$ENTRY_PATH_FILE"
+        ENTRY_STAGE_FILE=""
+        chmod 600 "$ENTRY_PATH_FILE"
+        if [ "$ENTRY_PATH_GENERATED" -eq 1 ]; then
+            ok "Generated new fixed secret entry path (saved in ${ENTRY_PATH_FILE})."
+        fi
+    else
+        ensure_docker_secret "dokploy_entry_path" "$ENTRY_PATH_FILE"
+    fi
+
+    # 6. Deploy PostgreSQL (internal only, Docker secret password)
+    if ! docker service inspect dokploy-postgres >/dev/null 2>&1; then
+        log "Starting dokploy-postgres service..."
+        docker service create \
+            --name dokploy-postgres \
+            --constraint 'node.role==manager' \
+            --network dokploy-network \
+            --env POSTGRES_USER=dokploy \
+            --env POSTGRES_DB=dokploy \
+            --env POSTGRES_PASSWORD_FILE=/run/secrets/dokploy_postgres_password \
+            --secret dokploy_postgres_password \
+            --mount type=volume,source=dokploy-postgres,target=/var/lib/postgresql/data \
+            postgres:16 >/dev/null
+    else
+        ok "dokploy-postgres service already running."
+    fi
+
+    # 7. Deploy HAProxy 3.5 standalone reverse proxy (ports 80/443/443udp), preserving extra user networks
+    DOKPLOY_NET_ID="$(docker network inspect --format '{{.Id}}' dokploy-network 2>/dev/null || true)"
+    EXTRA_PROXY_NETS=""
+    SWARM_PROXY_REMOVED=0
     if docker service inspect dokploy-traefik >/dev/null 2>&1; then
+        EXTRA_PROXY_NETS="${EXTRA_PROXY_NETS} $(docker service inspect --format '{{range .Spec.TaskTemplate.Networks}}{{.Target}} {{end}}' dokploy-traefik 2>/dev/null || true)"
         log "Removing legacy dokploy-traefik Swarm service..."
         docker service rm dokploy-traefik >/dev/null 2>&1 || true
-        sleep 2
+        SWARM_PROXY_REMOVED=1
     fi
     if docker service inspect dokploy-haproxy >/dev/null 2>&1; then
+        EXTRA_PROXY_NETS="${EXTRA_PROXY_NETS} $(docker service inspect --format '{{range .Spec.TaskTemplate.Networks}}{{.Target}} {{end}}' dokploy-haproxy 2>/dev/null || true)"
         log "Removing existing dokploy-haproxy Swarm service..."
         docker service rm dokploy-haproxy >/dev/null 2>&1 || true
-        sleep 2
+        SWARM_PROXY_REMOVED=1
     fi
-    EXTRA_PROXY_NETS=""
+    if [ "$SWARM_PROXY_REMOVED" -eq 1 ]; then
+        w=0
+        while [ "$w" -lt 20 ]; do
+            if ! docker ps --format '{{.Names}}' 2>/dev/null | grep -Eq '^(dokploy-traefik|dokploy-haproxy)\.'; then
+                break
+            fi
+            w=$((w + 1))
+            sleep 1
+        done
+    fi
     if docker ps -a --format '{{.Names}}' | grep -qx 'dokploy-traefik'; then
         EXTRA_PROXY_NETS="${EXTRA_PROXY_NETS} $(docker inspect --format '{{range $k, $v := .NetworkSettings.Networks}}{{if ne $k "dokploy-network"}}{{$k}} {{end}}{{end}}' dokploy-traefik 2>/dev/null || true)"
         log "Removing legacy dokploy-traefik container..."
@@ -714,7 +761,7 @@ EOF
         log "Recreating dokploy-haproxy container with ${HAPROXY_IMAGE_FULL}..."
         docker rm -f dokploy-haproxy >/dev/null 2>&1 || true
     fi
-    EXTRA_PROXY_NETS="$(printf '%s\n' $EXTRA_PROXY_NETS | awk 'NF && !seen[$0]++')"
+    EXTRA_PROXY_NETS="$(printf '%s\n' $EXTRA_PROXY_NETS | awk -v skip_id="$DOKPLOY_NET_ID" 'NF && $0 != "dokploy-network" && $0 != skip_id && !seen[$0]++')"
 
     log "Starting dokploy-haproxy (HAProxy 3.5 with Edge Ghost Mode)..."
     docker run -d "$@" "$HAPROXY_IMAGE_FULL" >/dev/null
@@ -726,7 +773,7 @@ EOF
         done
     fi
 
-    # 7. Deploy Dokploy panel (internal only — NO public port 3000 exposed!)
+    # 8. Deploy Dokploy panel (internal only — NO public port 3000 exposed!)
     if docker service inspect dokploy >/dev/null 2>&1; then
         log "Updating existing dokploy service to ${DOKPLOY_IMAGE}..."
         docker service rm dokploy >/dev/null 2>&1 || true
@@ -753,7 +800,7 @@ EOF
         --env DOKPLOY_PRIVATE_IP="${PRIVATE_IP}" \
         --env DOKPLOY_PROXY_ENGINE=haproxy \
         --env HAPROXY_IMAGE_FULL="${HAPROXY_IMAGE_FULL}" \
-        --env HAPROXY_NOFILE="${PROBE_NOFILE:-0}" \
+        --env HAPROXY_NOFILE="${REQ_NOFILE}" \
         --env DOKPLOY_SKIP_SYSCTL="${DOKPLOY_SKIP_SYSCTL:-0}" \
         --env DOKPLOY_IMAGE="${DOKPLOY_IMAGE_EFFECTIVE_REPO}" \
         --env POSTGRES_PASSWORD_FILE=/run/secrets/dokploy_postgres_password \
@@ -762,12 +809,9 @@ EOF
         --env DOKPLOY_ENTRY_ALLOW_WEBHOOKS="${ALLOW_WEBHOOKS}" \
         "$DOKPLOY_IMAGE" >/dev/null
 
-    # 8. Wait for Dokploy + HAProxy end-to-end readiness (bounded timeouts)
+    # 9. Wait for Dokploy + HAProxy end-to-end readiness (bounded timeouts)
     log "Waiting for Dokploy + HAProxy to initialize database and come online..."
-    URL_HOST="$PUBLIC_IP"
-    case "$URL_HOST" in
-        *:*) URL_HOST="[${URL_HOST}]" ;;
-    esac
+    URL_HOST="$(format_host_literal "$PUBLIC_IP")"
     ready=0
     i=0
     while [ "$i" -lt 45 ]; do

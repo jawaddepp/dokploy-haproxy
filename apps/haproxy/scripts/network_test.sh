@@ -62,5 +62,35 @@ enable_tcp_bbr
 test "$(wc -l < "$tmpdir/applied")" -eq 3
 if grep -Eq 'congestion_control|default_qdisc|ip_local_port_range' "$profile"; then exit 1; fi
 grep -qx 'net.core.somaxconn = 65535' "$profile"
+
+# Kernel /proc/sys/net/ipv4/ip_local_port_range uses a tab separator; verify tab matching too.
+algorithms="reno cubic bbr"
+ports="$(printf '32768\t60999')"
+enable_tcp_bbr
+grep -qx 'net.ipv4.ip_local_port_range = 16384 65535' "$profile"
+test "$(wc -l < "$tmpdir/applied")" -eq 4
+
+# Verify BusyBox/Alpine fallback (`sysctl -p`) when `sysctl --system` is unsupported.
+sysctl() {
+    echo "$*" >> "$tmpdir/calls"
+    case "$1" in
+        --system) return 1 ;;
+        -p) echo applied_p >> "$tmpdir/applied"; return 0 ;;
+        -n) ;;
+        *) return 1 ;;
+    esac
+    case "$2" in
+        net.ipv4.tcp_available_congestion_control) echo "$algorithms" ;;
+        net.ipv4.ip_local_port_range) echo "$ports" ;;
+        net.ipv4.tcp_timestamps) echo 1 ;;
+        net.core.wmem_max) echo 33554432 ;;
+        net.core.netdev_max_backlog) return 1 ;;
+        *) echo 0 ;;
+    esac
+}
+(DOKPLOY_FORCE_SYSCTL=1 enable_tcp_bbr)
+test "$(wc -l < "$tmpdir/applied")" -eq 5
+grep -qx 'applied_p' "$tmpdir/applied"
+
 test "$(find "$tmpdir/sysctl.d" -type f | wc -l)" -eq 1
 echo "Installer network profile passed"
